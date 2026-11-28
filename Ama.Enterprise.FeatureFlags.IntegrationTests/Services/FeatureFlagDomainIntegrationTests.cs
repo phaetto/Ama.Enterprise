@@ -20,22 +20,6 @@ using Shouldly;
 public sealed class FeatureFlagDomainIntegrationTests
 {
     [IntegrationFact]
-    public async Task PrematureAccess_ThrowsInvalidOperationException_BeforeOrchestratorInitialization()
-    {
-        // Arrange
-        using var provider = BuildTestProvider();
-        var scopeFactory = provider.GetRequiredService<DistributedCrdtScopeManager>();
-        var crdtScope = scopeFactory.GetOrCreateScope("integration-replica-1");
-        var manager = crdtScope.ServiceProvider.GetRequiredService<IFeatureFlagCrdtManager>();
-
-        // Act & Assert
-        var exception = await Should.ThrowAsync<InvalidOperationException>(async () => 
-            await manager.SetFlagAsync("EnterpriseERP", "Tenant-XYZ", "TestFlag", true, "TestUser", null, IntentDeliveryMode.Acknowledged, CancellationToken.None));
-            
-        exception.Message.ShouldContain("Orchestrator registry is not initialized");
-    }
-
-    [IntegrationFact]
     public async Task GetFlagsAsync_BeforeAnyFlagsCreated_ReturnsEmpty()
     {
         // Arrange

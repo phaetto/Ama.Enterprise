@@ -47,11 +47,16 @@ internal sealed class PooledOrchestratorCommand : IValueTaskSource
         Volatile.Write(ref pendingLifecycleRefs, 2);
     }
 
-    public void Reset()
+    public void CancelBeforeEnqueue()
+    {
+        Volatile.Write(ref pendingLifecycleRefs, 1);
+    }
+
+    public bool TryReleaseAndReset()
     {
         if (Interlocked.Decrement(ref pendingLifecycleRefs) > 0)
         {
-            return;
+            return false;
         }
 
         Volatile.Write(ref pendingLifecycleRefs, 0);
@@ -63,21 +68,27 @@ internal sealed class PooledOrchestratorCommand : IValueTaskSource
         ExplicitTimestamp = null;
         IsFireAndForget = false;
         CancellationToken = default;
+        return true;
+    }
+
+    public void Reset()
+    {
+        _ = TryReleaseAndReset();
     }
 
     public ValueTask ExecuteAsync() => new ValueTask(this, capturedVersion);
 
-    public void SetResult()
+    public bool SetResult()
     {
         core.SetResult(true);
-        Reset();
+        return TryReleaseAndReset();
     }
 
-    public void SetException(Exception ex)
+    public bool SetException(Exception ex)
     {
         ArgumentNullException.ThrowIfNull(ex);
         core.SetException(ex);
-        Reset();
+        return TryReleaseAndReset();
     }
 
     public void GetResult(short token) => core.GetResult(token);

@@ -77,11 +77,16 @@ public sealed class CrdtShutdownCoordinator : ICrdtShutdownCoordinator, IDisposa
             }
         }
 
+        Task activeFlushTask;
         lock (syncRoot)
         {
-            flushTask ??= ExecuteFlushPipelineAsync(reason, cancellationToken);
-            return flushTask;
+            flushTask ??= ExecuteFlushPipelineAsync(reason);
+            activeFlushTask = flushTask;
         }
+
+        return cancellationToken.CanBeCanceled
+            ? activeFlushTask.WaitAsync(cancellationToken)
+            : activeFlushTask;
     }
 
     /// <inheritdoc />
@@ -96,14 +101,13 @@ public sealed class CrdtShutdownCoordinator : ICrdtShutdownCoordinator, IDisposa
         hostApplicationLifetime?.StopApplication();
     }
 
-    private async Task ExecuteFlushPipelineAsync(string reason, CancellationToken externalCancellationToken)
+    private async Task ExecuteFlushPipelineAsync(string reason)
     {
         var opts = options.Value;
         var timeoutMs = Math.Max(1, opts.ShutdownTimeoutMilliseconds);
 
         using var timeoutCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(timeoutMs));
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(externalCancellationToken, timeoutCts.Token);
-        var token = linkedCts.Token;
+        var token = timeoutCts.Token;
 
         var scopes = scopeManager.GetActiveScopes();
         logger.LogInformation(
@@ -194,13 +198,14 @@ public sealed class CrdtShutdownCoordinator : ICrdtShutdownCoordinator, IDisposa
             orchestrator.InitializationStage == OrchestratorInitializationStage.Initialized)
         {
             var versionVectorManager = scope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
-
-            foreach (var document in documents)
-            {
-                await document.CheckpointAsync(cancellationToken).ConfigureAwait(false);
-            }
-
             var safelyPersistedMap = versionVectorManager.GetFullSnapshot();
+
+            await CrdtCheckpointService.CheckpointActiveDocumentsInBatchesAsync(
+                scope.Storage,
+                orchestrator,
+                cancellationToken,
+                safelyPersistedMap).ConfigureAwait(false);
+
             await scope.Storage.SaveShardVersionVectorMapAsync(scope.ReplicaId, safelyPersistedMap, cancellationToken).ConfigureAwait(false);
 
             var exportedClusterState = scope.ClusterTracker.ExportState();

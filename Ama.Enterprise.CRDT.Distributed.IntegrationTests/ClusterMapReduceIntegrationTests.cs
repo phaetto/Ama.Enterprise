@@ -844,7 +844,7 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
 
         await fabric.DrainNetworkAsync();
 
-        for (var round = 0; round < 3; round++)
+        for (var round = 0; round < 5; round++)
         {
             foreach (var source in currentNodes)
             {

@@ -482,6 +482,43 @@ public sealed class GracefulShutdownIntegrationTests
     }
 
     [IntegrationFact]
+    public async Task CrdtShutdownCoordinator_WhenCallerPassesShutdownTokenOrPreCancelledToken_StillCompletesFlushPipelineForJournalAndCheckpoints()
+    {
+        // Arrange
+        var sp = BuildNode("ReplicaCallerCancelled", opt =>
+        {
+            opt.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
+        }, services =>
+        {
+            services.AddSingleton<MemoryCrdtStorage>();
+            services.Replace(ServiceDescriptor.Scoped<IDistributedCrdtStorage>(provider => provider.GetRequiredService<MemoryCrdtStorage>()));
+        });
+
+        var innerStorage = sp.GetRequiredService<MemoryCrdtStorage>();
+        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("ReplicaCallerCancelled");
+        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
+        await scope.Orchestrator.CreateDocumentAsync("doc-token-test", "shutdown-doc", CancellationToken.None);
+        await scope.Orchestrator.ApplyIntentAsync<ShutdownTestState>("doc-token-test", new MapSetIntent("K", "V"), nameof(ShutdownTestState.DataMap), CancellationToken.None);
+
+        var coordinator = sp.GetRequiredService<ICrdtShutdownCoordinator>();
+
+        // Act - Pass coordinator.ShutdownToken (which becomes cancelled immediately inside FlushAllScopesAsync)
+        await Should.ThrowAsync<OperationCanceledException>(() => coordinator.FlushAllScopesAsync("CallerPassedShutdownToken", coordinator.ShutdownToken));
+
+        // Subsequent await with CancellationToken.None awaits the underlying pipeline completion
+        await coordinator.FlushAllScopesAsync("AwaitUnderlyingPipeline", CancellationToken.None);
+
+        // Assert - The flush pipeline was NOT poisoned by the caller's cancelled token; checkpoints and DVV were saved
+        var compositeKey = CrdtRegistryEntry.GetRegistryKey("shutdown-doc", "doc-token-test");
+        var savedDoc = await innerStorage.LoadDocumentAsync<ShutdownTestState>("default", compositeKey, CancellationToken.None);
+        savedDoc.ShouldNotBeNull();
+        savedDoc!.Value.Data.DataMap.ShouldContainKeyAndValue("K", "V");
+
+        var savedDvv = await innerStorage.LoadShardVersionVectorMapAsync("ReplicaCallerCancelled", CancellationToken.None);
+        savedDvv.ShouldNotBeNull();
+    }
+
+    [IntegrationFact]
     public async Task CrdtShutdownCoordinator_WhenStorageHangsPastShutdownTimeout_AbortsGracefullyWithoutDeadlocking()
     {
         // Arrange
@@ -658,6 +695,36 @@ public sealed class GracefulShutdownIntegrationTests
                 resolvedScopes[(i * callersPerScope) + c].ShouldBeSameAs(firstInstance);
             }
         }
+    }
+
+    [IntegrationFact]
+    public async Task CrdtDocumentOrchestrator_RepeatedFlushAsyncAndShutdownFlush_AfterFireAndForgetWrites_NeverDeadlocks()
+    {
+        // Arrange
+        var sp = BuildNode("ReplicaFlushStress", opt =>
+        {
+            opt.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
+        });
+
+        var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
+        var scope = await scopeManager.GetOrCreateScopeAsync("ReplicaFlushStress", cancellationToken: CancellationToken.None);
+
+        // Act - Interleave fire-and-forget document creations, mutations, topology re-evaluations, and FlushAsync calls
+        for (var i = 0; i < 50; i++)
+        {
+            var docId = $"stress-doc-{i}";
+            await scope.Orchestrator.CreateDocumentAsync(docId, "shutdown-doc", IntentDeliveryMode.FireAndForget, CancellationToken.None);
+            await scope.Orchestrator.ApplyIntentAsync<ShutdownTestState>(docId, new MapSetIntent("Key", $"Val-{i}"), nameof(ShutdownTestState.DataMap), IntentDeliveryMode.FireAndForget, CancellationToken.None);
+            await scope.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.FireAndForget, CancellationToken.None);
+            await scope.Orchestrator.FlushAsync(CancellationToken.None);
+        }
+
+        var coordinator = sp.GetRequiredService<ICrdtShutdownCoordinator>();
+        await coordinator.FlushAllScopesAsync("FlushStressShutdown", CancellationToken.None);
+
+        // Assert
+        var finalState = await scope.Orchestrator.GetDocumentDataAsync<ShutdownTestState>("stress-doc-49", CancellationToken.None);
+        finalState.DataMap.ShouldContainKeyAndValue("Key", "Val-49");
     }
 
     private static IServiceProvider BuildNode(

@@ -18,8 +18,10 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
 {
     private const int MaxPoolSize = 16_384;
 
-    private static readonly AsyncLocal<int> CurrentStripeIndex = new() { Value = -1 };
+    private static readonly AsyncLocal<int> CurrentStripeIndexPlusOne = new();
     private static readonly AsyncLocal<IOrchestratorCommandTarget?> CurrentProcessingTarget = new();
+
+    private static int CurrentStripeIndex => CurrentStripeIndexPlusOne.Value - 1;
 
     private readonly IDistributedCrdtTelemetry telemetry;
     private readonly ILogger<OrchestratorCommandStripePool> logger;
@@ -35,7 +37,7 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
     public int StripeCount { get; }
 
     /// <inheritdoc />
-    public bool IsCurrentThreadStripeProcessor => CurrentStripeIndex.Value >= 0;
+    public bool IsCurrentThreadStripeProcessor => CurrentStripeIndex >= 0;
 
     /// <inheritdoc />
     public int PendingCommandCount => GetTotalQueuedCount() + Volatile.Read(ref activeCommandCount);
@@ -104,7 +106,7 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
             return true;
         }
 
-        var currentStripe = CurrentStripeIndex.Value;
+        var currentStripe = CurrentStripeIndex;
         return currentStripe >= 0 && currentStripe == ComputeStripeIndex(target.ScopeReplicaId);
     }
 
@@ -113,6 +115,11 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
     {
         ArgumentNullException.ThrowIfNull(command);
         var target = command.Target ?? throw new InvalidOperationException("Orchestrator command Target must be assigned before enqueuing.");
+
+        if (!target.IsInitialized && command.Type != OrchestratorCommandType.Initialize)
+        {
+            await target.WaitForInitializationGateAsync().ConfigureAwait(false);
+        }
 
         if (((IOrchestratorCommandStripePool)this).IsCurrentThreadProcessingTarget(target))
         {
@@ -147,7 +154,7 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
         }
         catch
         {
-            command.Reset();
+            command.CancelBeforeEnqueue();
             throw;
         }
 
@@ -180,7 +187,8 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
         ArgumentNullException.ThrowIfNull(command);
         var target = command.Target ?? throw new InvalidOperationException("Orchestrator command Target must be assigned before enqueuing.");
 
-        if (((IOrchestratorCommandStripePool)this).IsCurrentThreadProcessingTarget(target))
+        if (((IOrchestratorCommandStripePool)this).IsCurrentThreadProcessingTarget(target) &&
+            (target.IsInitialized || command.Type == OrchestratorCommandType.Initialize))
         {
             telemetry.RecordOrchestratorCommandEnqueued();
             try
@@ -230,7 +238,7 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
         }
 
         var stripeIndex = ComputeStripeIndex(scopeReplicaId);
-        if (CurrentStripeIndex.Value == stripeIndex)
+        if (CurrentStripeIndex == stripeIndex)
         {
             return;
         }
@@ -261,14 +269,14 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
         {
             if (!written)
             {
-                cmd.Reset();
+                cmd.CancelBeforeEnqueue();
             }
         }
         catch
         {
             if (!written)
             {
-                cmd.Reset();
+                cmd.CancelBeforeEnqueue();
             }
 
             throw;
@@ -307,8 +315,14 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
     private void ReturnCommand(PooledOrchestratorCommand command)
     {
         ArgumentNullException.ThrowIfNull(command);
-        command.Reset();
+        if (command.TryReleaseAndReset())
+        {
+            EnqueueToPool(command);
+        }
+    }
 
+    private void EnqueueToPool(PooledOrchestratorCommand command)
+    {
         if (Interlocked.Increment(ref poolCount) <= MaxPoolSize)
         {
             commandPool.Enqueue(command);
@@ -356,7 +370,12 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
 
                     if (target is not null)
                     {
-                        CurrentStripeIndex.Value = stripeIndex;
+                        if (!target.IsInitialized && cmd.Type != OrchestratorCommandType.Initialize)
+                        {
+                            await target.WaitForInitializationGateAsync().ConfigureAwait(false);
+                        }
+
+                        CurrentStripeIndexPlusOne.Value = stripeIndex + 1;
                         CurrentProcessingTarget.Value = target;
                         try
                         {
@@ -365,7 +384,7 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
                         finally
                         {
                             CurrentProcessingTarget.Value = null;
-                            CurrentStripeIndex.Value = -1;
+                            CurrentStripeIndexPlusOne.Value = 0;
                         }
                     }
 
@@ -375,9 +394,9 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
                     {
                         ReturnCommand(cmd);
                     }
-                    else
+                    else if (cmd.SetResult())
                     {
-                        cmd.SetResult();
+                        EnqueueToPool(cmd);
                     }
                 }
                 catch (OperationCanceledException)
@@ -386,9 +405,9 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
                     {
                         ReturnCommand(cmd);
                     }
-                    else
+                    else if (cmd.SetException(new TaskCanceledException("Orchestrator operation cancelled.")))
                     {
-                        cmd.SetException(new TaskCanceledException("Orchestrator operation cancelled."));
+                        EnqueueToPool(cmd);
                     }
                 }
                 catch (Exception ex)
@@ -399,9 +418,9 @@ public sealed class OrchestratorCommandStripePool : IOrchestratorCommandStripePo
                     {
                         ReturnCommand(cmd);
                     }
-                    else
+                    else if (cmd.SetException(ex))
                     {
-                        cmd.SetException(ex);
+                        EnqueueToPool(cmd);
                     }
                 }
                 finally

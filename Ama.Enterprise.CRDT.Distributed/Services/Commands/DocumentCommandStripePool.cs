@@ -17,7 +17,9 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
 {
     private const int MaxPoolSize = 32_768;
 
-    private static readonly AsyncLocal<int> CurrentStripeIndex = new() { Value = -1 };
+    private static readonly AsyncLocal<int> CurrentStripeIndexPlusOne = new();
+
+    private static int CurrentStripeIndex => CurrentStripeIndexPlusOne.Value - 1;
 
     private readonly IDistributedCrdtTelemetry telemetry;
     private readonly ILogger<DocumentCommandStripePool> logger;
@@ -33,7 +35,7 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
     public int StripeCount { get; }
 
     /// <inheritdoc />
-    public bool IsCurrentThreadStripeProcessor => CurrentStripeIndex.Value >= 0;
+    public bool IsCurrentThreadStripeProcessor => CurrentStripeIndex >= 0;
 
     /// <inheritdoc />
     public int PendingCommandCount => GetTotalQueuedCount() + Volatile.Read(ref activeCommandCount);
@@ -103,8 +105,14 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
     public void ReturnCommand(PooledDocumentCommand command)
     {
         ArgumentNullException.ThrowIfNull(command);
-        command.Reset();
+        if (command.TryReleaseAndReset())
+        {
+            EnqueueToPool(command);
+        }
+    }
 
+    private void EnqueueToPool(PooledDocumentCommand command)
+    {
         if (Interlocked.Increment(ref poolCount) <= MaxPoolSize)
         {
             commandPool.Enqueue(command);
@@ -120,6 +128,11 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
     {
         ArgumentNullException.ThrowIfNull(command);
         var target = command.Target ?? throw new InvalidOperationException("Command Target must be assigned before enqueuing.");
+
+        if (!target.IsInitialized && command.Type != DocumentCommandType.Initialize)
+        {
+            await target.WaitForInitializationGateAsync().ConfigureAwait(false);
+        }
 
         if (IsCurrentThreadStripeProcessor)
         {
@@ -157,7 +170,7 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
         }
         catch
         {
-            command.Reset();
+            command.CancelBeforeEnqueue();
             throw;
         }
 
@@ -171,7 +184,7 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
         ArgumentNullException.ThrowIfNull(command);
         var target = command.Target ?? throw new InvalidOperationException("Command Target must be assigned before enqueuing.");
 
-        if (IsCurrentThreadStripeProcessor)
+        if (IsCurrentThreadStripeProcessor && (target.IsInitialized || command.Type == DocumentCommandType.Initialize))
         {
             var inlineDocId = target.DocumentId;
             telemetry.RecordDocumentCommandEnqueued(inlineDocId);
@@ -251,7 +264,7 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
         disposeCts.Dispose();
     }
 
-    private static async Task FlushStripeAsync(
+    private async Task FlushStripeAsync(
         Channel<PooledDocumentCommand> stripe,
         PooledDocumentCommand cmd,
         CancellationToken cancellationToken)
@@ -276,17 +289,21 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
         {
             if (!written)
             {
-                cmd.Reset();
+                cmd.CancelBeforeEnqueue();
             }
         }
         catch
         {
             if (!written)
             {
-                cmd.Reset();
+                cmd.CancelBeforeEnqueue();
             }
 
             throw;
+        }
+        finally
+        {
+            ReturnCommand(cmd);
         }
     }
 
@@ -330,14 +347,19 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
 
                     if (target is not null)
                     {
-                        CurrentStripeIndex.Value = stripeIndex;
+                        if (!target.IsInitialized && cmd.Type != DocumentCommandType.Initialize)
+                        {
+                            await target.WaitForInitializationGateAsync().ConfigureAwait(false);
+                        }
+
+                        CurrentStripeIndexPlusOne.Value = stripeIndex + 1;
                         try
                         {
                             await target.ExecuteCommandInternalAsync(cmd).ConfigureAwait(false);
                         }
                         finally
                         {
-                            CurrentStripeIndex.Value = -1;
+                            CurrentStripeIndexPlusOne.Value = 0;
                         }
                     }
 
@@ -347,9 +369,9 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
                     {
                         ReturnCommand(cmd);
                     }
-                    else
+                    else if (cmd.SetResult())
                     {
-                        cmd.SetResult();
+                        EnqueueToPool(cmd);
                     }
                 }
                 catch (OperationCanceledException)
@@ -358,9 +380,9 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
                     {
                         ReturnCommand(cmd);
                     }
-                    else
+                    else if (cmd.SetException(new OperationCanceledException("Document operation cancelled.")))
                     {
-                        cmd.SetException(new OperationCanceledException("Document operation cancelled."));
+                        EnqueueToPool(cmd);
                     }
                 }
                 catch (Exception ex)
@@ -371,9 +393,9 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
                     {
                         ReturnCommand(cmd);
                     }
-                    else
+                    else if (cmd.SetException(ex))
                     {
-                        cmd.SetException(ex);
+                        EnqueueToPool(cmd);
                     }
                 }
                 finally

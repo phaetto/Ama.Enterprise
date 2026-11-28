@@ -185,13 +185,22 @@ public sealed class PooledDocumentCommand : IValueTaskSource
     }
 
     /// <summary>
-    /// Resets the command state before returning it to the pool.
+    /// Drops the background worker lifecycle reference when a command fails to enqueue before reaching a stripe channel.
     /// </summary>
-    public void Reset()
+    internal void CancelBeforeEnqueue()
+    {
+        Volatile.Write(ref pendingLifecycleRefs, 1);
+    }
+
+    /// <summary>
+    /// Releases one lifecycle reference and resets the command state only when the final reference is released.
+    /// </summary>
+    /// <returns><see langword="true"/> if this call released the final reference and reset the command for pool reuse; otherwise, <see langword="false"/>.</returns>
+    internal bool TryReleaseAndReset()
     {
         if (Interlocked.Decrement(ref pendingLifecycleRefs) > 0)
         {
-            return;
+            return false;
         }
 
         Volatile.Write(ref pendingLifecycleRefs, 0);
@@ -213,6 +222,15 @@ public sealed class PooledDocumentCommand : IValueTaskSource
 
         ResultSnapshotData = null;
         ResultGlobalState = null;
+        return true;
+    }
+
+    /// <summary>
+    /// Resets the command state before returning it to the pool.
+    /// </summary>
+    public void Reset()
+    {
+        _ = TryReleaseAndReset();
     }
 
     /// <summary>
@@ -222,23 +240,25 @@ public sealed class PooledDocumentCommand : IValueTaskSource
     public ValueTask ExecuteAsync() => new ValueTask(this, capturedVersion);
 
     /// <summary>
-    /// Signals that the command completed.
+    /// Signals that the command completed and releases the worker lifecycle reference.
     /// </summary>
-    public void SetResult()
+    /// <returns><see langword="true"/> if the command was also already released by the caller and is ready to return to the pool; otherwise, <see langword="false"/>.</returns>
+    public bool SetResult()
     {
         core.SetResult(true);
-        Reset();
+        return TryReleaseAndReset();
     }
 
     /// <summary>
-    /// Signals that the command faulted with an exception.
+    /// Signals that the command faulted with an exception and releases the worker lifecycle reference.
     /// </summary>
     /// <param name="ex">The exception that occurred.</param>
-    public void SetException(Exception ex)
+    /// <returns><see langword="true"/> if the command was also already released by the caller and is ready to return to the pool; otherwise, <see langword="false"/>.</returns>
+    public bool SetException(Exception ex)
     {
         ArgumentNullException.ThrowIfNull(ex);
         core.SetException(ex);
-        Reset();
+        return TryReleaseAndReset();
     }
 
     /// <inheritdoc />

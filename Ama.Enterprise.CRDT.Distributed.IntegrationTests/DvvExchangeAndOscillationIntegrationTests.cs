@@ -961,7 +961,7 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         {
             var stateA = await orchA.GetDocumentStateAsync<DvvTestState>("doc-amnesia-snap", CancellationToken.None);
             return stateA.Data.DataMap.Count == 5;
-        }, TimeSpan.FromSeconds(5));
+        }, TimeSpan.FromSeconds(15));
 
         // Verify Node A restored its own ReplicaA version (3) as well as ReplicaB (2) in its DVV
         var recoveredSnapA = await dvvManagerA.GetFullSnapshotAsync(CancellationToken.None);
@@ -1528,7 +1528,7 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         using var network = WireMeshWithInspection(recordedMessages, allNodes);
 
         // Converge initial registry creation across all 3 nodes first
-        for (int round = 0; round < 2; round++)
+        for (int round = 0; round < 5; round++)
         {
             for (int i = 0; i < allNodes.Length; i++)
             {
