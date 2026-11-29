@@ -385,7 +385,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 payload,
                 replicaContext.ReplicaId,
                 documentTypeAlias,
-                logicalScopeId);
+                GetWireScopeId());
             var finalBytes = serializer.SerializeToBytes(wrapper);
 
             await directSender.SendDirectAsync(targetPeerId, finalBytes, cancellationToken).ConfigureAwait(false);

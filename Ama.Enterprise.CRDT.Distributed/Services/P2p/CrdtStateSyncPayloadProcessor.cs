@@ -488,7 +488,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                                     payload,
                                     replicaIdForWire,
                                     docTypeAlias,
-                                    logicalScopeId);
+                                    wireScopeId);
                                 var finalBytes = serializer.SerializeToBytes(snapshotWrapper);
 
                                 await directSender!.SendDirectAsync(senderId, finalBytes, cancellationToken).ConfigureAwait(false);

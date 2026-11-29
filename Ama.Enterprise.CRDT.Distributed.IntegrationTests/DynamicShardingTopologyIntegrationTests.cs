@@ -461,7 +461,6 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
                 await Task.Delay(8);
             }
         });
-
         await Task.Delay(500);
 
         // Act Phase 1: Abruptly blackhole Replica-4's network while it is still listed as Active in IPeerRegistry.
@@ -478,7 +477,6 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
         await Task.WhenAll(writerTasks);
         await readerTask;
 
-        await SyncAllNodesAsync(fabric);
         await SyncAllNodesAsync(fabric);
 
         // Assert - Zero downtime during both the unannounced crash window and the ring rebalancing window

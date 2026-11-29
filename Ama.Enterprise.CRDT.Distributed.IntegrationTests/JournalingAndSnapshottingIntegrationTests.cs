@@ -1313,7 +1313,16 @@ public sealed class JournalingAndSnapshottingIntegrationTests
 
         // Act - Create 15 documents so the system registry shard ("system-document-registry") generates 15 journaled operations,
         // crossing both the soft (5) and hard (10) trim thresholds.
-        for (int i = 0; i < 15; i++)
+        // Hard trim is inline and will not guarantee all of the trim as they keep coming.
+        for (int i = 0; i < 10; i++)
+        {
+            await orchestrator.CreateDocumentAsync($"sharded-doc-{i}", "journal-doc", CancellationToken.None);
+        }
+
+        await Task.Delay(100);
+
+        // Wait for a bit after the inlune hard trim and add the soft trim trigger
+        for (int i = 0; i < 5; i++)
         {
             await orchestrator.CreateDocumentAsync($"sharded-doc-{i}", "journal-doc", CancellationToken.None);
         }

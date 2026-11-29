@@ -381,7 +381,7 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
             "CrdtEviction",
             payload,
             replicaContext.ReplicaId,
-            ScopeId: logicalScopeId);
+            ScopeId: GetWireScopeId(scope));
         var wrapperBytes = serializer.SerializeToBytes(wrapper);
 
         var p2pProtocol = scope.ServiceProvider.GetService<IP2pAlgorithm>();
@@ -491,8 +491,9 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
             return;
         }
 
-        var relayWrapper = string.IsNullOrWhiteSpace(wrapper.ScopeId)
-            ? wrapper with { ScopeId = logicalScopeId }
+        var wireScopeId = GetWireScopeId(scope);
+        var relayWrapper = string.IsNullOrWhiteSpace(wrapper.ScopeId) && !string.IsNullOrWhiteSpace(wireScopeId)
+            ? wrapper with { ScopeId = wireScopeId }
             : wrapper;
         byte[]? serializedRelayBytes = null;
 
@@ -637,6 +638,17 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
         {
             logger.LogDebug(ex, "[{ReplicaId}] Failed to record barrier progress for skipped snapshot {DocumentId}.", scope.ReplicaId, wrapper.DocumentId);
         }
+    }
+
+    private static string? GetWireScopeId(IDistributedCrdtScope scope)
+    {
+        if (!string.IsNullOrWhiteSpace(scope.ScopeId) &&
+            !string.Equals(scope.ScopeId, scope.HostReplicaId, StringComparison.Ordinal))
+        {
+            return scope.ScopeId;
+        }
+
+        return null;
     }
 
     private string ResolveTargetScopeId(CrdtMessageWrapper wrapper)

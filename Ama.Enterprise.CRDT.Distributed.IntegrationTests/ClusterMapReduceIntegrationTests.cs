@@ -864,8 +864,6 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
 
             await fabric.DrainNetworkAsync();
         }
-
-        await Task.Delay(500);
     }
 
     private sealed record TestClusterNode(

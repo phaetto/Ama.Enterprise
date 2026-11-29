@@ -811,4 +811,103 @@ public sealed class ScopeTopologyProviderIntegrationTests
 
         adminEuScopeManager.TryGetScope("us-user", out _).ShouldBeFalse();
     }
+
+    [IntegrationFact]
+    public async Task DefaultHostReplicaScopes_WhenRelayingAcrossMultipleMeshes_ShouldNotStampHostReplicaIdAsWireScopeIdOrSpawnPhantomScopes()
+    {
+        // Arrange: 3 nodes across 2 meshes ("mesh1" and "mesh2") using only their default host replica scopes
+        // ("node-a", "node-b", "node-c") without any dynamic compartment scopes.
+        // Node A (mesh1) <-> Node B (mesh1, mesh2) <-> Node C (mesh2)
+        var peerA = new PeerId(Guid.NewGuid());
+        var peerB = new PeerId(Guid.NewGuid());
+        var peerC = new PeerId(Guid.NewGuid());
+
+        var nodesByPeerId = new Dictionary<Guid, IServiceProvider>();
+
+        IServiceProvider CreateDefaultReplicaNode(string hostReplicaId, PeerId localPeerId, string[] meshes)
+        {
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddDistributedCrdtCore(opt =>
+            {
+                opt.ActiveSyncEnabled = true;
+                opt.ActiveSyncDebounceMilliseconds = 0;
+            });
+            services.AddCrdt()
+                .AddCrdtAotContext(new TopologyTestAotContext())
+                .AddCrdtJsonTypeInfoResolver(TopologyTestJsonContext.Default);
+            services.AddDistributedDocumentType<TopologyTestState>("topo-doc");
+            services.AddDistributedCrdtReplica(hostReplicaId, meshes);
+
+            services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
+            foreach (var m in meshes)
+            {
+                services.AddSingleton(new P2pMeshMetadata(m));
+            }
+
+            var mockSender = new Mock<IDirectMessageSender>();
+            mockSender
+                .Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+                .Returns<PeerId, ReadOnlyMemory<byte>, CancellationToken>(async (targetId, payload, ct) =>
+                {
+                    if (nodesByPeerId.TryGetValue(targetId.Value, out var targetSp))
+                    {
+                        var handler = targetSp.GetKeyedService<IApplicationPayloadHandler>(meshes[0])!;
+                        await handler.HandlePayloadAsync(meshes[0], localPeerId, payload, ct);
+                    }
+                });
+
+            mockSender
+                .Setup(s => s.SendDirectAsync(It.IsAny<string>(), It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+                .Returns<string, PeerId, ReadOnlyMemory<byte>, CancellationToken>(async (mesh, targetId, payload, ct) =>
+                {
+                    if (nodesByPeerId.TryGetValue(targetId.Value, out var targetSp))
+                    {
+                        var handler = targetSp.GetRequiredKeyedService<IApplicationPayloadHandler>(mesh);
+                        await handler.HandlePayloadAsync(mesh, localPeerId, payload, ct);
+                    }
+                });
+
+            services.Replace(ServiceDescriptor.Singleton(mockSender.Object));
+            services.Replace(ServiceDescriptor.Singleton(Mock.Of<IP2pAlgorithm>()));
+
+            var sp = services.BuildServiceProvider();
+            nodesByPeerId[localPeerId.Value] = sp;
+            return sp;
+        }
+
+        var spA = CreateDefaultReplicaNode("node-a", peerA, ["mesh1"]);
+        var spB = CreateDefaultReplicaNode("node-b", peerB, ["mesh1", "mesh2"]);
+        var spC = CreateDefaultReplicaNode("node-c", peerC, ["mesh2"]);
+
+        await spA.GetRequiredService<IPeerRegistry>().AddOrUpdatePeerAsync("mesh1", new PeerNode(peerB, new TcpPeerEndpoint("127.0.0.1", 8001)), PeerStatus.Active, CancellationToken.None);
+        await spB.GetRequiredService<IPeerRegistry>().AddOrUpdatePeerAsync("mesh1", new PeerNode(peerA, new TcpPeerEndpoint("127.0.0.1", 8002)), PeerStatus.Active, CancellationToken.None);
+
+        await spB.GetRequiredService<IPeerRegistry>().AddOrUpdatePeerAsync("mesh2", new PeerNode(peerC, new TcpPeerEndpoint("127.0.0.1", 8003)), PeerStatus.Active, CancellationToken.None);
+        await spC.GetRequiredService<IPeerRegistry>().AddOrUpdatePeerAsync("mesh2", new PeerNode(peerB, new TcpPeerEndpoint("127.0.0.1", 8004)), PeerStatus.Active, CancellationToken.None);
+
+        var scopeA = await spA.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScopeAsync("node-a", cancellationToken: CancellationToken.None);
+        var scopeB = await spB.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScopeAsync("node-b", cancellationToken: CancellationToken.None);
+        var scopeC = await spC.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScopeAsync("node-c", cancellationToken: CancellationToken.None);
+
+        // Act: Node A writes to its default host replica scope ("node-a").
+        // Node B receives it in its default host replica scope ("node-b") and relays it to Node C on "mesh2".
+        await scopeA.Orchestrator.CreateDocumentAsync("default-doc", "topo-doc", CancellationToken.None);
+        await scopeA.Orchestrator.ApplyIntentAsync<TopologyTestState>("default-doc", new MapSetIntent("k1", "v1"), nameof(TopologyTestState.DataMap), CancellationToken.None);
+        await scopeA.Orchestrator.FlushAsync(CancellationToken.None);
+        foreach (var obs in scopeA.ServiceProvider.GetServices<Services.Observers.IDocumentPatchObserver>())
+        {
+            await obs.FlushAsync(CancellationToken.None);
+        }
+
+        // Assert: Node C must receive "default-doc" in its own default host replica scope ("node-c")
+        // and must NOT spawn a phantom "node-c@node-b" (scope "node-b") scope!
+        var scopeManagerC = spC.GetRequiredService<DistributedCrdtScopeManager>();
+        scopeManagerC.TryGetScope("node-b", out _).ShouldBeFalse();
+        scopeManagerC.GetActiveScopes().Count.ShouldBe(1);
+
+        (await scopeC.Orchestrator.DocumentExistsAsync("default-doc", CancellationToken.None)).ShouldBeTrue();
+        var docC = await scopeC.Orchestrator.GetDocumentStateAsync<TopologyTestState>("default-doc", CancellationToken.None);
+        docC.Data.DataMap.ShouldContainKeyAndValue("k1", "v1");
+    }
 }
