@@ -76,11 +76,23 @@ public sealed class ScopeMemoryOverheadIntegrationTests
         using var sp = BuildNode();
         var scopeFactory = sp.GetRequiredService<IDistributedCrdtScopeFactory>();
 
-        // Warmup JIT, string pools, and MS.DI callsite expression compilation for every service resolved in all stages
-        for (int i = 0; i < 5; i++)
+        // Warmup JIT, string pools, and MS.DI callsite expression compilation for every service resolved in all stages.
+        // Note: MS.DI compiles DynamicMethod delegates per top-level GetService(Type) entry point after 2 calls.
+        // We must warmup both the bare CreateScope path and the full DI graph path so background ExpressionResolverBuilder
+        // compilation finishes for every root service before we measure bareUninitializedBytes.
+        for (int i = 0; i < 10; i++)
         {
-            using var warmupScope = scopeFactory.CreateScope("warmup-scope", "HostReplica");
+            using (var bareWarmupScope = scopeFactory.CreateScope("bench-bare-scope", "HostReplica"))
+            {
+                _ = bareWarmupScope.ReplicaId;
+            }
+
+            using var warmupScope = scopeFactory.CreateScope("bench-di-scope", "HostReplica");
             var warmupProvider = warmupScope.ServiceProvider;
+            _ = warmupScope.Orchestrator;
+            _ = warmupScope.ClusterTracker;
+            _ = warmupScope.Storage;
+            _ = warmupScope.EvictionService;
             _ = warmupProvider.GetRequiredService<IDocumentCommandPipeline>();
             _ = warmupProvider.GetRequiredService<IShardVersionVectorManager>();
             _ = warmupProvider.GetRequiredService<IShardDistributionManager>();
@@ -94,7 +106,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
         }
 
         // Wait for background MS.DI ExpressionResolverBuilder compilation to finish
-        await Task.Delay(50);
+        await Task.Delay(100);
 
         // 1. Bare uninitialized scope (constructor resolves Orchestrator, ClusterTracker, Storage, EvictionService)
         long bareUninitializedBytes = MeasureAllocatedBytes(() =>
@@ -800,30 +812,37 @@ public sealed class ScopeMemoryOverheadIntegrationTests
 
     private static long MeasureAllocatedBytes<T>(Func<T> action, int iterations = 25)
     {
-        for (int w = 0; w < 10; w++)
+        for (int w = 0; w < 15; w++)
         {
             _ = action(); // Warmup MS.DI DynamicMethod callsite compilation (triggers after 2+ calls)
         }
 
-        // MS.DI schedules ExpressionResolverBuilder compilation on ThreadPool.QueueUserWorkItem after 2 calls.
-        // Wait for background compilation to complete and verify allocation stability before sampling.
+        // MS.DI schedules ExpressionResolverBuilder compilation on ThreadPool.QueueUserWorkItem after 2 calls,
+        // and tiered JIT / DynamicMethod compilation can take a few consecutive runs to reach steady state.
+        // Wait for 4 consecutive identical allocation measurements before sampling.
         Thread.Sleep(50);
-        for (int s = 0; s < 10; s++)
+        int stableStreak = 0;
+        long lastAlloc = -1;
+        for (int s = 0; s < 40; s++)
         {
-            long b1 = GC.GetAllocatedBytesForCurrentThread();
+            long b = GC.GetAllocatedBytesForCurrentThread();
             _ = action();
-            long a1 = GC.GetAllocatedBytesForCurrentThread() - b1;
+            long a = GC.GetAllocatedBytesForCurrentThread() - b;
 
-            long b2 = GC.GetAllocatedBytesForCurrentThread();
-            _ = action();
-            long a2 = GC.GetAllocatedBytesForCurrentThread() - b2;
-
-            if (a1 == a2)
+            if (a == lastAlloc)
             {
-                break;
+                stableStreak++;
+                if (stableStreak >= 4)
+                {
+                    break;
+                }
             }
-
-            Thread.Sleep(15);
+            else
+            {
+                stableStreak = 0;
+                lastAlloc = a;
+                Thread.Sleep(15);
+            }
         }
 
         GC.Collect();
