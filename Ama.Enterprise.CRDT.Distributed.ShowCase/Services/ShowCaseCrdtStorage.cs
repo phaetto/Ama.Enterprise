@@ -24,6 +24,7 @@ public sealed class ShowCaseCrdtStorage : IDistributedCrdtStorage, IDisposable
     private readonly ICrdtSerializer serializer;
     private readonly ILogger<ShowCaseCrdtStorage> logger;
     private readonly string connectionString;
+    private readonly IDistributedCrdtReadOnlyStorage? seedStorage;
     
     // SQLite allows unlimited concurrent readers, but strictly 1 writer.
     // To prevent the managed Connection Pool from thrashing and throwing "database is locked" errors during heavy Hammer tests,
@@ -33,6 +34,9 @@ public sealed class ShowCaseCrdtStorage : IDistributedCrdtStorage, IDisposable
     private readonly SemaphoreSlim writeLock = new(1, 1);
     private readonly SemaphoreSlim readLock = new(1, 1);
     private bool disposed;
+
+    /// <inheritdoc />
+    public IDistributedCrdtReadOnlyStorage? SeedStorage => seedStorage;
 
     public ShowCaseCrdtStorage(
         ReplicaContext replicaContext,
@@ -44,9 +48,21 @@ public sealed class ShowCaseCrdtStorage : IDistributedCrdtStorage, IDisposable
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
         var safeReplicaId = SanitizeFileName(replicaContext.ReplicaId);
-        this.connectionString = $"Data Source=showcase_crdt_{safeReplicaId}.db;Pooling=True;Default Timeout=60;";
+        var dbFilePath = $"showcase_crdt_{safeReplicaId}.db";
+        var isNewDatabaseFile = !File.Exists(dbFilePath);
+        this.connectionString = $"Data Source={dbFilePath};Pooling=True;Default Timeout=60;";
         
         InitializeDatabase();
+
+        if (isNewDatabaseFile)
+        {
+            var seedDbPath = TryResolveSeedDatabasePath(dbFilePath);
+            if (!string.IsNullOrWhiteSpace(seedDbPath) && File.Exists(seedDbPath))
+            {
+                this.seedStorage = new ReadOnlySqliteSeedStorage(seedDbPath, this.serializer, this.logger);
+                this.logger.LogInformation("Configured read-only SQLite seed storage from '{SeedDatabasePath}' for new replica '{ReplicaId}'.", seedDbPath, replicaContext.ReplicaId);
+            }
+        }
 
         // Establish the dedicated write connection
         this.writeConnection = new SqliteConnection(connectionString);
@@ -887,14 +903,213 @@ public sealed class ShowCaseCrdtStorage : IDistributedCrdtStorage, IDisposable
         return new string(name.Select(ch => invalidChars.Contains(ch) || ch == ':' || ch == '@' ? '_' : ch).ToArray());
     }
 
+    private static string? TryResolveSeedDatabasePath(string currentDbFilePath)
+    {
+        var configuredSeedPath = Environment.GetEnvironmentVariable("AMA_CRDT_SEED_DB");
+        if (!string.IsNullOrWhiteSpace(configuredSeedPath) &&
+            !string.Equals(Path.GetFullPath(configuredSeedPath), Path.GetFullPath(currentDbFilePath), StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(configuredSeedPath))
+        {
+            return configuredSeedPath;
+        }
+
+        return null;
+    }
+
     public void Dispose()
     {
         if (disposed) return;
         disposed = true;
         
+        if (seedStorage is IDisposable disposableSeed)
+        {
+            disposableSeed.Dispose();
+        }
+
         writeConnection.Dispose();
         readConnection.Dispose();
         writeLock.Dispose();
         readLock.Dispose();
+    }
+
+    private sealed class ReadOnlySqliteSeedStorage : IDistributedCrdtReadOnlyStorage, IDisposable
+    {
+        private readonly string seedConnectionString;
+        private readonly ICrdtSerializer serializer;
+        private readonly ILogger logger;
+        private readonly SqliteConnection readConnection;
+        private readonly SemaphoreSlim readLock = new(1, 1);
+        private bool disposed;
+
+        public ReadOnlySqliteSeedStorage(string seedDbFilePath, ICrdtSerializer serializer, ILogger logger)
+        {
+            this.serializer = serializer;
+            this.logger = logger;
+            this.seedConnectionString = $"Data Source={seedDbFilePath};Mode=ReadOnly;Pooling=True;Default Timeout=60;";
+            this.readConnection = new SqliteConnection(this.seedConnectionString);
+            this.readConnection.Open();
+        }
+
+        public async Task<ShardVersionVectorMap?> LoadShardVersionVectorMapAsync(string replicaId, CancellationToken cancellationToken = default)
+        {
+            await readLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                using var command = readConnection.CreateCommand();
+                command.CommandText = "SELECT Payload FROM GlobalDvv WHERE ReplicaId = @RepId UNION ALL SELECT Payload FROM GlobalDvv LIMIT 1";
+                AddParameter(command, "@RepId", replicaId);
+
+                var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                if (result is byte[] bytes)
+                {
+                    return serializer.DeserializeFromBytes<ShardVersionVectorMap>(bytes);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to read global DVV from read-only SQLite seed storage.");
+            }
+            finally
+            {
+                readLock.Release();
+            }
+
+            return null;
+        }
+
+        public async Task<ClusterStateSnapshotDto?> LoadClusterStateAsync(string replicaId, CancellationToken cancellationToken = default)
+        {
+            await readLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                using var command = readConnection.CreateCommand();
+                command.CommandText = "SELECT Payload FROM ClusterState WHERE ReplicaId = @RepId UNION ALL SELECT Payload FROM ClusterState LIMIT 1";
+                AddParameter(command, "@RepId", replicaId);
+
+                var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                if (result is byte[] bytes)
+                {
+                    return serializer.DeserializeFromBytes<ClusterStateSnapshotDto>(bytes);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to read cluster state from read-only SQLite seed storage.");
+            }
+            finally
+            {
+                readLock.Release();
+            }
+
+            return null;
+        }
+
+        public async Task<CrdtDocument<TState>?> LoadDocumentAsync<TState>(string shardId, string documentId, CancellationToken cancellationToken = default) where TState : class, new()
+        {
+            var bytes = await LoadSerializedDocumentAsync(shardId, documentId, cancellationToken).ConfigureAwait(false);
+            return bytes is { Length: > 0 } ? serializer.DeserializeFromBytes<CrdtDocument<TState>>(bytes) : null;
+        }
+
+        public async Task<CrdtDocument<TState>?> LoadDocumentFromAnyShardAsync<TState>(string documentId, CancellationToken cancellationToken = default) where TState : class, new()
+        {
+            var bytes = await LoadSerializedDocumentFromAnyShardAsync(documentId, cancellationToken).ConfigureAwait(false);
+            return bytes is { Length: > 0 } ? serializer.DeserializeFromBytes<CrdtDocument<TState>>(bytes) : null;
+        }
+
+        public async Task<byte[]?> LoadSerializedDocumentAsync(string shardId, string documentId, CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrEmpty(documentId))
+            {
+                return null;
+            }
+
+            await readLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                using var command = readConnection.CreateCommand();
+                command.CommandText = "SELECT Payload FROM Documents WHERE ShardId = @ShardId AND DocumentId = @DocId";
+                AddParameter(command, "@ShardId", shardId);
+                AddParameter(command, "@DocId", documentId);
+
+                var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                if (result is byte[] bytes)
+                {
+                    return bytes;
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to read document '{DocumentId}' from read-only SQLite seed storage.", documentId);
+            }
+            finally
+            {
+                readLock.Release();
+            }
+
+            return null;
+        }
+
+        public async Task<byte[]?> LoadSerializedDocumentFromAnyShardAsync(string documentId, CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrEmpty(documentId))
+            {
+                return null;
+            }
+
+            await readLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                using var command = readConnection.CreateCommand();
+                command.CommandText = "SELECT Payload FROM Documents WHERE DocumentId = @DocId LIMIT 1";
+                AddParameter(command, "@DocId", documentId);
+
+                var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                if (result is byte[] bytes)
+                {
+                    return bytes;
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to read document '{DocumentId}' from any shard in read-only SQLite seed storage.", documentId);
+            }
+            finally
+            {
+                readLock.Release();
+            }
+
+            return null;
+        }
+
+        public async IAsyncEnumerable<JournaledOperation> GetAllJournaledOperationsAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            using var connection = new SqliteConnection(seedConnectionString);
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT Payload FROM Journal ORDER BY ShardId, ShardClock ASC";
+
+            using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (reader["Payload"] is byte[] bytes)
+                {
+                    var op = serializer.DeserializeFromBytes<JournaledOperation>(bytes);
+                    if (op != null)
+                    {
+                        yield return op;
+                    }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+
+            readConnection.Dispose();
+            readLock.Dispose();
+        }
     }
 }

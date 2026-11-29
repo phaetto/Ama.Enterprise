@@ -1490,4 +1490,112 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         var countImmediatelyAfterWrite = await sharedStorage.GetJournalCountAsync("default", CancellationToken.None);
         countImmediatelyAfterWrite.ShouldBeLessThan(5);
     }
+
+    public sealed class ReadOnlySeedMemoryStorageAdapter(IDistributedCrdtReadOnlyStorage sourceStorage, string sourceReplicaId) : IDistributedCrdtReadOnlyStorage
+    {
+        public Task<ShardVersionVectorMap?> LoadShardVersionVectorMapAsync(string replicaId, CancellationToken cancellationToken = default)
+            => sourceStorage.LoadShardVersionVectorMapAsync(sourceReplicaId, cancellationToken);
+
+        public Task<ClusterStateSnapshotDto?> LoadClusterStateAsync(string replicaId, CancellationToken cancellationToken = default)
+            => sourceStorage.LoadClusterStateAsync(sourceReplicaId, cancellationToken);
+
+        public Task<CrdtDocument<TState>?> LoadDocumentAsync<TState>(string shardId, string documentId, CancellationToken cancellationToken = default) where TState : class, new()
+            => sourceStorage.LoadDocumentAsync<TState>(shardId, documentId, cancellationToken);
+
+        public Task<CrdtDocument<TState>?> LoadDocumentFromAnyShardAsync<TState>(string documentId, CancellationToken cancellationToken = default) where TState : class, new()
+            => sourceStorage.LoadDocumentFromAnyShardAsync<TState>(documentId, cancellationToken);
+
+        public Task<byte[]?> LoadSerializedDocumentAsync(string shardId, string documentId, CancellationToken cancellationToken = default)
+            => sourceStorage.LoadSerializedDocumentAsync(shardId, documentId, cancellationToken);
+
+        public Task<byte[]?> LoadSerializedDocumentFromAnyShardAsync(string documentId, CancellationToken cancellationToken = default)
+            => sourceStorage.LoadSerializedDocumentFromAnyShardAsync(documentId, cancellationToken);
+
+        public IAsyncEnumerable<JournaledOperation> GetAllJournaledOperationsAsync(CancellationToken cancellationToken = default)
+            => sourceStorage.GetAllJournaledOperationsAsync(cancellationToken);
+    }
+
+    [IntegrationFact]
+    public async Task CrdtInitializationService_WhenPrimaryStorageIsEmpty_HydratesFromReadOnlySeedStorageAndPersistsToPrimaryStorage()
+    {
+        // Arrange - Populate a seed database on SeedNode with both checkpointed state and uncheckpointed journal operations
+        using var seedSp = (ServiceProvider)BuildNode("SeedReplica", services =>
+        {
+            services.AddSingleton<MemoryCrdtStorage>();
+            services.Replace(ServiceDescriptor.Singleton<IDistributedCrdtStorage>(provider => provider.GetRequiredService<MemoryCrdtStorage>()));
+        });
+
+        var seedDb = seedSp.GetRequiredService<MemoryCrdtStorage>();
+        var seedScope = seedSp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("SeedReplica");
+        await seedScope.Orchestrator.InitializeAsync(CancellationToken.None);
+
+        await seedScope.Orchestrator.CreateDocumentAsync("seeded-doc-1", "journal-doc", CancellationToken.None);
+        await seedScope.Orchestrator.ApplyIntentAsync<JournalTestState>(
+            "seeded-doc-1",
+            new MapSetIntent("CheckpointedKey", "CheckpointedVal"),
+            nameof(JournalTestState.DataMap),
+            CancellationToken.None);
+
+        // Save checkpoints and DVV to seedDb
+        await seedScope.Orchestrator.Registry.CheckpointAsync(CancellationToken.None);
+        var seedDoc1 = seedScope.Orchestrator.TryGetLocalDocument<JournalTestState>("seeded-doc-1")!;
+        await seedDoc1.CheckpointAsync(CancellationToken.None);
+
+        var seedVvm = seedScope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
+        await seedDb.SaveShardVersionVectorMapAsync("SeedReplica", seedVvm.GetFullSnapshot(), CancellationToken.None);
+
+        // Add one more mutation that only exists in the seed journal (uncheckpointed)
+        await seedScope.Orchestrator.ApplyIntentAsync<JournalTestState>(
+            "seeded-doc-1",
+            new MapSetIntent("UncheckpointedJournalKey", "JournalVal"),
+            nameof(JournalTestState.DataMap),
+            CancellationToken.None);
+
+        // Act - Boot a brand-new node ("NewReplica") with its own empty primary MemoryCrdtStorage and the read-only seed adapter
+        MemoryCrdtStorage? newPrimaryStorage = null;
+        using var newNodeSp = (ServiceProvider)BuildNode("NewReplica", services =>
+        {
+            services.AddDistributedCrdtStorage<MemoryCrdtStorage>();
+            services.AddScoped<IDistributedCrdtReadOnlyStorage>(_ => new ReadOnlySeedMemoryStorageAdapter(seedDb, "SeedReplica"));
+        });
+
+        var initService = newNodeSp.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
+        await initService.StartAsync(CancellationToken.None);
+
+        var newScope = newNodeSp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("NewReplica");
+        newPrimaryStorage = newScope.ServiceProvider.GetRequiredService<MemoryCrdtStorage>();
+
+        // Assert 1 - NewReplica hydrated both checkpointed data and uncheckpointed journal operations from the read-only seed storage
+        var hydratedDoc = await newScope.Orchestrator.GetDocumentStateAsync<JournalTestState>("seeded-doc-1", CancellationToken.None);
+        hydratedDoc.Data.DataMap.ShouldContainKeyAndValue("CheckpointedKey", "CheckpointedVal");
+        hydratedDoc.Data.DataMap.ShouldContainKeyAndValue("UncheckpointedJournalKey", "JournalVal");
+
+        // Assert 2 - CrdtInitializationService automatically persisted the hydrated checkpoints and DVV into NewReplica's primary storage
+        var primarySavedDoc = await newPrimaryStorage.LoadDocumentAsync<JournalTestState>(
+            "default",
+            CrdtRegistryEntry.GetRegistryKey("journal-doc", "seeded-doc-1"),
+            CancellationToken.None);
+        primarySavedDoc.ShouldNotBeNull();
+        primarySavedDoc.Value.Data.DataMap.ShouldContainKeyAndValue("CheckpointedKey", "CheckpointedVal");
+        primarySavedDoc.Value.Data.DataMap.ShouldContainKeyAndValue("UncheckpointedJournalKey", "JournalVal");
+
+        var primarySavedDvv = await newPrimaryStorage.LoadShardVersionVectorMapAsync("NewReplica", CancellationToken.None);
+        primarySavedDvv.ShouldNotBeNull();
+        primarySavedDvv["default"].Versions.ShouldContainKey("SeedReplica");
+
+        // Assert 3 - Subsequent writes on NewReplica do NOT mutate the read-only seed database
+        await newScope.Orchestrator.ApplyIntentAsync<JournalTestState>(
+            "seeded-doc-1",
+            new MapSetIntent("NewNodeOnlyKey", "NewNodeVal"),
+            nameof(JournalTestState.DataMap),
+            CancellationToken.None);
+        await newScope.Orchestrator.TryGetLocalDocument<JournalTestState>("seeded-doc-1")!.CheckpointAsync(CancellationToken.None);
+
+        var seedDocAfterNewNodeWrite = await seedDb.LoadDocumentAsync<JournalTestState>(
+            "default",
+            CrdtRegistryEntry.GetRegistryKey("journal-doc", "seeded-doc-1"),
+            CancellationToken.None);
+        seedDocAfterNewNodeWrite.ShouldNotBeNull();
+        seedDocAfterNewNodeWrite.Value.Data.DataMap.ShouldNotContainKey("NewNodeOnlyKey");
+    }
 }

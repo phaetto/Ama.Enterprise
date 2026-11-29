@@ -46,6 +46,9 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
     public ICrdtWriteAheadBuffer WriteAheadBuffer => this.writeAheadBuffer;
 
     /// <inheritdoc />
+    public IDistributedCrdtReadOnlyStorage? SeedStorage => this.innerStorage.SeedStorage;
+
+    /// <inheritdoc />
     public void Append(IComparable documentId, IReadOnlyList<CrdtOperation> operations)
     {
         ArgumentNullException.ThrowIfNull(documentId);

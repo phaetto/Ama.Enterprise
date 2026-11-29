@@ -144,8 +144,21 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
             await bufferedDecorator.WriteAheadBuffer.RecoverAsync(bufferedDecorator.InnerStorage, cancellationToken).ConfigureAwait(false);
         }
 
-        // 1. Initialize the global Dotted Version Vector from persistent storage
+        var seedStorage = globalStorage.SeedStorage;
+        var hydratedFromSeed = false;
+
+        // 1. Initialize the global Dotted Version Vector from persistent storage (falling back to read-only seed storage if primary is empty)
         var savedMap = await globalStorage.LoadShardVersionVectorMapAsync(replicaContext.ReplicaId, cancellationToken).ConfigureAwait(false);
+        if (savedMap == null && seedStorage != null)
+        {
+            savedMap = await seedStorage.LoadShardVersionVectorMapAsync(replicaContext.ReplicaId, cancellationToken).ConfigureAwait(false);
+            if (savedMap != null)
+            {
+                hydratedFromSeed = true;
+                logger.LogInformation("Hydrated CRDT global Dotted Version Vector for replica {ReplicaId} from read-only seed storage.", replicaContext.ReplicaId);
+            }
+        }
+
         if (savedMap != null)
         {
             versionVectorManager.RestoreFullState(savedMap);
@@ -154,42 +167,60 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
             logger.LogInformation("Re-initialized in-place CRDT global Dotted Version Vector for replica {ReplicaId}.", replicaContext.ReplicaId);
         }
 
-        // 2. Load preserved cluster tracking state and prune expired tombstones
+        // 2. Load preserved cluster tracking state and prune expired tombstones (falling back to read-only seed storage if primary is empty)
         var savedClusterState = await globalStorage.LoadClusterStateAsync(replicaContext.ReplicaId, cancellationToken).ConfigureAwait(false);
+        if (savedClusterState == null && seedStorage != null)
+        {
+            savedClusterState = await seedStorage.LoadClusterStateAsync(replicaContext.ReplicaId, cancellationToken).ConfigureAwait(false);
+            if (savedClusterState != null)
+            {
+                hydratedFromSeed = true;
+                logger.LogInformation("Hydrated cluster tracking state matrix for replica {ReplicaId} from read-only seed storage.", replicaContext.ReplicaId);
+            }
+        }
+
         if (savedClusterState != null)
         {
             scope.ClusterTracker.InitializeState(savedClusterState, tombstoneCooldown);
             logger.LogInformation("Re-initialized in-place cluster tracking state matrix for replica {ReplicaId}.", replicaContext.ReplicaId);
         }
 
-        // 3. Initialize orchestrator and internal registry
+        var primaryRegistryHadEntriesBeforeReplay = false;
+        if (seedStorage != null)
+        {
+            var primaryRegistryDoc = await globalStorage.LoadDocumentAsync<CrdtRegistryState>(
+                Constants.SystemRegistryDocumentId,
+                Constants.SystemRegistryDocumentId,
+                cancellationToken).ConfigureAwait(false);
+            primaryRegistryHadEntriesBeforeReplay = primaryRegistryDoc?.Data?.Documents is { Count: > 0 };
+        }
+
+        // 3. Initialize orchestrator and internal registry (documents automatically fall back to globalStorage.SeedStorage when primary storage misses)
         var orchestrator = scope.Orchestrator;
         await orchestrator.InitializeAsync(cancellationToken).ConfigureAwait(false);
 
-        // 4. Replay uncheckpointed WAL operations
+        if (seedStorage != null && !primaryRegistryHadEntriesBeforeReplay && orchestrator.Registry.ReadData().Documents.Count > 0)
+        {
+            hydratedFromSeed = true;
+        }
+
+        // 4. Replay uncheckpointed WAL operations from primary storage, or fall back to seed storage journal if primary storage was empty
         var operationsByDocAndShard = new Dictionary<(string DocKey, string ShardId), List<CrdtOperation>>();
         var operationsByDocOnly = new Dictionary<string, List<CrdtOperation>>(StringComparer.Ordinal);
-        
-        await foreach (var jOp in globalStorage.GetAllJournaledOperationsAsync(cancellationToken).ConfigureAwait(false))
-        {
-            var docIdStr = jOp.DocumentId?.ToString() ?? string.Empty;
-            var shardIdStr = jOp.Operation.ShardId ?? string.Empty;
-            var key = (docIdStr, shardIdStr);
-            if (!operationsByDocAndShard.TryGetValue(key, out var opList))
-            {
-                opList = new List<CrdtOperation>();
-                operationsByDocAndShard[key] = opList;
-            }
-            opList.Add(jOp.Operation);
+        var seenOperationIds = new HashSet<Guid>();
+        var replayedFromSeedJournal = false;
 
-            if (!string.IsNullOrEmpty(docIdStr))
+        await CollectJournalOperationsAsync(globalStorage, operationsByDocAndShard, operationsByDocOnly, seenOperationIds, cancellationToken).ConfigureAwait(false);
+
+        if (seedStorage != null && (hydratedFromSeed || operationsByDocAndShard.Count == 0))
+        {
+            var beforeCount = seenOperationIds.Count;
+            await CollectJournalOperationsAsync(seedStorage, operationsByDocAndShard, operationsByDocOnly, seenOperationIds, cancellationToken).ConfigureAwait(false);
+            if (seenOperationIds.Count > beforeCount)
             {
-                if (!operationsByDocOnly.TryGetValue(docIdStr, out var docOnlyList))
-                {
-                    docOnlyList = new List<CrdtOperation>();
-                    operationsByDocOnly[docIdStr] = docOnlyList;
-                }
-                docOnlyList.Add(jOp.Operation);
+                hydratedFromSeed = true;
+                replayedFromSeedJournal = true;
+                logger.LogInformation("Collected {Count} journaled operations from read-only seed storage for replica {ReplicaId}.", seenOperationIds.Count - beforeCount, replicaContext.ReplicaId);
             }
         }
 
@@ -226,6 +257,101 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         {
             PruneStaleShardVersionVectors(orchestrator, versionVectorManager);
         }
+
+        // 6. Streamline persistence of hydrated seed state into primary storage so subsequent restarts load directly from the local primary DB
+        if (hydratedFromSeed)
+        {
+            await PersistHydratedSeedStateToPrimaryStorageAsync(
+                scope,
+                globalStorage,
+                orchestrator,
+                versionVectorManager,
+                replicaContext.ReplicaId,
+                replayedFromSeedJournal,
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task CollectJournalOperationsAsync(
+        IDistributedCrdtReadOnlyStorage sourceStorage,
+        Dictionary<(string DocKey, string ShardId), List<CrdtOperation>> operationsByDocAndShard,
+        Dictionary<string, List<CrdtOperation>> operationsByDocOnly,
+        HashSet<Guid> seenOperationIds,
+        CancellationToken cancellationToken)
+    {
+        await foreach (var jOp in sourceStorage.GetAllJournaledOperationsAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (jOp.Operation.Id != Guid.Empty && !seenOperationIds.Add(jOp.Operation.Id))
+            {
+                continue;
+            }
+
+            var docIdStr = jOp.DocumentId?.ToString() ?? string.Empty;
+            var shardIdStr = jOp.Operation.ShardId ?? string.Empty;
+            var key = (docIdStr, shardIdStr);
+            if (!operationsByDocAndShard.TryGetValue(key, out var opList))
+            {
+                opList = new List<CrdtOperation>();
+                operationsByDocAndShard[key] = opList;
+            }
+            opList.Add(jOp.Operation);
+
+            if (!string.IsNullOrEmpty(docIdStr))
+            {
+                if (!operationsByDocOnly.TryGetValue(docIdStr, out var docOnlyList))
+                {
+                    docOnlyList = new List<CrdtOperation>();
+                    operationsByDocOnly[docIdStr] = docOnlyList;
+                }
+                docOnlyList.Add(jOp.Operation);
+            }
+        }
+    }
+
+    private async Task PersistHydratedSeedStateToPrimaryStorageAsync(
+        IDistributedCrdtScope scope,
+        IDistributedCrdtStorage primaryStorage,
+        ICrdtDocumentOrchestrator orchestrator,
+        IShardVersionVectorManager versionVectorManager,
+        string replicaId,
+        bool replayedFromSeedJournal,
+        CancellationToken cancellationToken)
+    {
+        var activeDocuments = orchestrator.GetActiveDocuments();
+
+        if (replayedFromSeedJournal)
+        {
+            // When uncheckpointed journal operations were replayed from seed storage, force a checkpoint of all active documents
+            // so the primary database contains complete checkpoints even if the seed database had no prior document snapshots.
+            for (int i = 0; i < activeDocuments.Count; i++)
+            {
+                activeDocuments[i].RestoreDirtyAfterFailedCheckpoint();
+            }
+        }
+
+        var currentDvvSnapshot = versionVectorManager.GetFullSnapshot();
+
+        await CrdtCheckpointService.CheckpointActiveDocumentsInBatchesAsync(
+            primaryStorage,
+            orchestrator,
+            cancellationToken,
+            currentDvvSnapshot).ConfigureAwait(false);
+
+        if (currentDvvSnapshot.Count > 0)
+        {
+            await primaryStorage.SaveShardVersionVectorMapAsync(replicaId, currentDvvSnapshot, cancellationToken).ConfigureAwait(false);
+        }
+
+        var clusterStateSnapshot = scope.ClusterTracker.ExportState();
+        if (clusterStateSnapshot.PeerStates.Count > 0 || clusterStateSnapshot.TombstonedReplicas.Count > 0)
+        {
+            await primaryStorage.SaveClusterStateAsync(replicaId, clusterStateSnapshot, cancellationToken).ConfigureAwait(false);
+        }
+
+        logger.LogInformation(
+            "Streamlined seed storage hydration for replica {ReplicaId}: persisted {DocumentCount} document checkpoint(s) and metadata into primary storage.",
+            replicaId,
+            activeDocuments.Count);
     }
 
     private static void PruneStaleShardVersionVectors(

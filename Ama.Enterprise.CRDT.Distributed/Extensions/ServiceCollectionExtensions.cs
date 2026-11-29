@@ -400,6 +400,53 @@ public static class ServiceCollectionExtensions
     }
 
     /// <summary>
+    /// Registers a primary distributed CRDT storage mechanism along with a read-only seed storage provider
+    /// used to hydrate new nodes when the primary storage is empty.
+    /// </summary>
+    /// <typeparam name="TPrimaryStorage">The primary read/write storage implementation type.</typeparam>
+    /// <typeparam name="TSeedStorage">The read-only seed storage implementation type.</typeparam>
+    /// <param name="services">The service collection.</param>
+    /// <returns>The updated service collection.</returns>
+    public static IServiceCollection AddDistributedCrdtStorage<
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TPrimaryStorage,
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TSeedStorage>(this IServiceCollection services)
+        where TPrimaryStorage : class, IDistributedCrdtStorage
+        where TSeedStorage : class, IDistributedCrdtReadOnlyStorage
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        DecorateSystemRegistryProviders(services);
+
+        services.RemoveAll(typeof(IDistributedCrdtStorage));
+        services.TryAddScoped<TPrimaryStorage>();
+        services.TryAddScoped<TSeedStorage>();
+        services.TryAddScoped<IDistributedCrdtReadOnlyStorage>(sp => sp.GetRequiredService<TSeedStorage>());
+        services.AddScoped(sp => ResolveDecoratedStorage(sp, sp.GetRequiredService<TPrimaryStorage>()));
+
+        return services;
+    }
+
+    /// <summary>
+    /// Registers a read-only seed storage provider used during node initialization to hydrate state
+    /// when the primary <see cref="IDistributedCrdtStorage"/> has no existing persisted data.
+    /// </summary>
+    /// <typeparam name="TSeedStorage">The read-only seed storage implementation type.</typeparam>
+    /// <param name="services">The service collection.</param>
+    /// <returns>The updated service collection.</returns>
+    public static IServiceCollection AddDistributedCrdtSeedStorage<
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TSeedStorage>(this IServiceCollection services)
+        where TSeedStorage : class, IDistributedCrdtReadOnlyStorage
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        services.RemoveAll(typeof(IDistributedCrdtReadOnlyStorage));
+        services.TryAddScoped<TSeedStorage>();
+        services.AddScoped<IDistributedCrdtReadOnlyStorage>(sp => sp.GetRequiredService<TSeedStorage>());
+
+        return services;
+    }
+
+    /// <summary>
     /// Registers a zero-downtime live CRDT migration bridge between a source replica/document type and a target replica/document type.
     /// Automatically wires up real-time source state observers, background backfill, and graceful drain coordination.
     /// </summary>
@@ -495,6 +542,15 @@ public static class ServiceCollectionExtensions
         if (innerStorage is BufferedDistributedCrdtStorageDecorator)
         {
             return innerStorage;
+        }
+
+        if (innerStorage.SeedStorage == null && innerStorage is not SeedFallbackDistributedCrdtStorageDecorator)
+        {
+            var registeredSeed = sp.GetService<IDistributedCrdtReadOnlyStorage>();
+            if (registeredSeed != null && !ReferenceEquals(registeredSeed, innerStorage))
+            {
+                innerStorage = new SeedFallbackDistributedCrdtStorageDecorator(innerStorage, registeredSeed);
+            }
         }
 
         var options = sp.GetRequiredService<IOptions<DistributedCrdtOptions>>().Value;

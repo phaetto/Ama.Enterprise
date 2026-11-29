@@ -844,72 +844,27 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 logger.LogWarning("Document initialized for a remote shard {ShardId}. The Orchestrator should handle remote requests.", this.ShardId);
             }
 
-            var isMemoryStorage = storage is MemoryCrdtStorage
-                || (storage is BufferedDistributedCrdtStorageDecorator decorator && decorator.InnerStorage is MemoryCrdtStorage);
+            var isMemoryStorage = IsPureMemoryStorage(storage);
 
             var storageDocKey = GetStorageDocumentKey();
-            var loadedFromMigratedShard = false;
+            var loadedResult = await TryLoadFromReadOnlyStorageAsync(storage, storageDocKey, !isMemoryStorage, cancellationToken).ConfigureAwait(false);
+            var loadedFromSeedStorage = false;
 
-            byte[]? rawStoredBytes = null;
-            CrdtDocument<TState>? localStoredDoc = null;
-
-            if (ResidencyMode == CrdtDocumentResidencyMode.FullySerialized)
+            if (!loadedResult.HasPayload && storage.SeedStorage != null)
             {
-                rawStoredBytes = await storage.LoadSerializedDocumentAsync(ShardId, storageDocKey, cancellationToken).ConfigureAwait(false);
-                if ((rawStoredBytes == null || rawStoredBytes.Length == 0) && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
+                var seedIsMemory = storage.SeedStorage is MemoryCrdtStorage;
+                loadedResult = await TryLoadFromReadOnlyStorageAsync(storage.SeedStorage, storageDocKey, !seedIsMemory, cancellationToken).ConfigureAwait(false);
+                if (loadedResult.HasPayload)
                 {
-                    rawStoredBytes = await storage.LoadSerializedDocumentAsync(ShardId, DocumentId, cancellationToken).ConfigureAwait(false);
-                }
-
-                if (rawStoredBytes == null || rawStoredBytes.Length == 0)
-                {
-                    rawStoredBytes = await storage.LoadSerializedDocumentFromAnyShardAsync(storageDocKey, cancellationToken).ConfigureAwait(false);
-                    if ((rawStoredBytes == null || rawStoredBytes.Length == 0) && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
-                    {
-                        rawStoredBytes = await storage.LoadSerializedDocumentFromAnyShardAsync(DocumentId, cancellationToken).ConfigureAwait(false);
-                    }
-
-                    if (rawStoredBytes is { Length: > 0 })
-                    {
-                        loadedFromMigratedShard = true;
-                        logger.LogInformation("Loaded serialized state for document {DocumentId} ({TypeAlias}) from a previous shard mapping into current shard {ShardId}.", DocumentId, TypeAlias, ShardId);
-                    }
+                    loadedFromSeedStorage = true;
+                    logger.LogInformation("Hydrated initial state for document {DocumentId} ({TypeAlias}) from read-only seed storage.", DocumentId, TypeAlias);
                 }
             }
 
-            if (rawStoredBytes == null || rawStoredBytes.Length == 0)
-            {
-                localStoredDoc = await storage.LoadDocumentAsync<TState>(ShardId, storageDocKey, cancellationToken).ConfigureAwait(false);
-                if (localStoredDoc == null && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
-                {
-                    localStoredDoc = await storage.LoadDocumentAsync<TState>(ShardId, DocumentId, cancellationToken).ConfigureAwait(false);
-                }
-
-                if (localStoredDoc == null)
-                {
-                    localStoredDoc = await storage.LoadDocumentFromAnyShardAsync<TState>(storageDocKey, cancellationToken).ConfigureAwait(false);
-                    if (localStoredDoc == null && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
-                    {
-                        localStoredDoc = await storage.LoadDocumentFromAnyShardAsync<TState>(DocumentId, cancellationToken).ConfigureAwait(false);
-                    }
-
-                    if (localStoredDoc != null)
-                    {
-                        loadedFromMigratedShard = true;
-                        logger.LogInformation("Loaded state for document {DocumentId} ({TypeAlias}) from a previous shard mapping into current shard {ShardId}.", DocumentId, TypeAlias, ShardId);
-                    }
-                }
-            }
-
-            CrdtDocument<TState>? orphanedDoc = null;
-            if (!isMemoryStorage)
-            {
-                orphanedDoc = await storage.LoadOrphanedDocumentAsync<TState>(ShardId, storageDocKey, cancellationToken).ConfigureAwait(false);
-                if (orphanedDoc == null && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
-                {
-                    orphanedDoc = await storage.LoadOrphanedDocumentAsync<TState>(ShardId, DocumentId, cancellationToken).ConfigureAwait(false);
-                }
-            }
+            var rawStoredBytes = loadedResult.RawStoredBytes;
+            var localStoredDoc = loadedResult.LocalStoredDoc;
+            var orphanedDoc = loadedResult.OrphanedDoc;
+            var loadedFromMigratedShard = loadedResult.LoadedFromMigratedShard;
 
             if (rawStoredBytes is { Length: > 0 } && orphanedDoc == null)
             {
@@ -919,7 +874,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     if (!isDirty)
                     {
                         documentBuffer.StoreSerializedBytes(rawStoredBytes);
-                        if (loadedFromMigratedShard)
+                        if (loadedFromMigratedShard || loadedFromSeedStorage)
                         {
                             isDirty = true;
                         }
@@ -973,6 +928,84 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             }
 
             CrdtDocument<TState>? storedDoc = null;
+            if (localStoredDoc != null && orphanedDoc != null)
+            {
+                var mergedStoredDoc = localStoredDoc.Value;
+                await merger.MergeStateAsync(mergedStoredDoc, orphanedDoc.Value, cancellationToken).ConfigureAwait(false);
+                storedDoc = mergedStoredDoc;
+                logger.LogInformation("Merged local and orphaned state for document {DocumentId} ({TypeAlias}) from storage.", DocumentId, TypeAlias);
+            }
+            else if (localStoredDoc != null)
+            {
+                storedDoc = localStoredDoc;
+            }
+            else if (orphanedDoc != null)
+            {
+                storedDoc = orphanedDoc;
+                logger.LogInformation("Loaded orphaned state for document {DocumentId} ({TypeAlias}) from storage.", DocumentId, TypeAlias);
+            }
+
+            if (storedDoc != null)
+            {
+                var hasUnpersistedLocalMutations = false;
+                lock (syncRoot)
+                {
+                    if (!isDirty)
+                    {
+                        documentBuffer.StoreFullDocument(storedDoc.Value);
+                        if ((localStoredDoc != null && orphanedDoc != null) || loadedFromMigratedShard || loadedFromSeedStorage)
+                        {
+                            isDirty = true;
+                        }
+                    }
+                    else
+                    {
+                        hasUnpersistedLocalMutations = true;
+                    }
+                }
+
+                if (!hasUnpersistedLocalMutations)
+                {
+                    CrdtDocument<TState> unpackedStoredDoc;
+                    lock (syncRoot)
+                    {
+                        unpackedStoredDoc = documentBuffer.UnpackFullDocument();
+                    }
+
+                    MergeDocumentMetadataIntoShardVersionVector(unpackedStoredDoc, forceMergeForSingleDocumentShard: true);
+                }
+                else
+                {
+                    var storedDocFromRaw = serializer.DeserializeFromBytes<CrdtDocument<TState>>(rawStoredBytes);
+                    CrdtDocument<TState> currentDoc;
+                    lock (syncRoot)
+                    {
+                        currentDoc = documentBuffer.UnpackFullDocument();
+                    }
+
+                    await merger.MergeStateAsync(currentDoc, storedDocFromRaw, cancellationToken).ConfigureAwait(false);
+                    MergeDocumentMetadataIntoShardVersionVector(currentDoc, forceMergeForSingleDocumentShard: true);
+
+                    lock (syncRoot)
+                    {
+                        documentBuffer.StoreFullDocument(currentDoc);
+                        isDirty = true;
+                    }
+                }
+
+                Volatile.Write(ref hasCompletedInitialStorageLoad, 1);
+                initializationGate.TrySetResult();
+
+                await NotifyStateChangedAsync(cancellationToken).ConfigureAwait(false);
+                logger.LogInformation("Loaded initial serialized state for document {DocumentId} ({TypeAlias}) from storage.", DocumentId, TypeAlias);
+                return;
+            }
+
+            if (rawStoredBytes is { Length: > 0 } && localStoredDoc == null)
+            {
+                localStoredDoc = serializer.DeserializeFromBytes<CrdtDocument<TState>>(rawStoredBytes);
+            }
+
             if (localStoredDoc != null && orphanedDoc != null)
             {
                 var mergedStoredDoc = localStoredDoc.Value;
@@ -1941,5 +1974,103 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         }
 
         return CrdtRegistryEntry.GetRegistryKey(TypeAlias, DocumentId);
+    }
+
+    private readonly record struct StorageLoadResultDto(
+        byte[]? RawStoredBytes,
+        CrdtDocument<TState>? LocalStoredDoc,
+        CrdtDocument<TState>? OrphanedDoc,
+        bool LoadedFromMigratedShard)
+    {
+        public bool HasPayload =>
+            RawStoredBytes is { Length: > 0 } ||
+            LocalStoredDoc != null ||
+            OrphanedDoc != null;
+    }
+
+    private static bool IsPureMemoryStorage(IDistributedCrdtStorage candidate)
+    {
+        if (candidate is BufferedDistributedCrdtStorageDecorator buffered)
+        {
+            candidate = buffered.InnerStorage;
+        }
+
+        if (candidate is SeedFallbackDistributedCrdtStorageDecorator seedFallback)
+        {
+            candidate = seedFallback.PrimaryStorage;
+        }
+
+        return candidate is MemoryCrdtStorage;
+    }
+
+    private async Task<StorageLoadResultDto> TryLoadFromReadOnlyStorageAsync(
+        IDistributedCrdtReadOnlyStorage sourceStorage,
+        string storageDocKey,
+        bool allowOrphanedLookup,
+        CancellationToken cancellationToken)
+    {
+        byte[]? rawStoredBytes = null;
+        CrdtDocument<TState>? localStoredDoc = null;
+        CrdtDocument<TState>? orphanedDoc = null;
+        var loadedFromMigratedShard = false;
+
+        if (ResidencyMode == CrdtDocumentResidencyMode.FullySerialized)
+        {
+            rawStoredBytes = await sourceStorage.LoadSerializedDocumentAsync(ShardId, storageDocKey, cancellationToken).ConfigureAwait(false);
+            if ((rawStoredBytes == null || rawStoredBytes.Length == 0) && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
+            {
+                rawStoredBytes = await sourceStorage.LoadSerializedDocumentAsync(ShardId, DocumentId, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (rawStoredBytes == null || rawStoredBytes.Length == 0)
+            {
+                rawStoredBytes = await sourceStorage.LoadSerializedDocumentFromAnyShardAsync(storageDocKey, cancellationToken).ConfigureAwait(false);
+                if ((rawStoredBytes == null || rawStoredBytes.Length == 0) && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
+                {
+                    rawStoredBytes = await sourceStorage.LoadSerializedDocumentFromAnyShardAsync(DocumentId, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (rawStoredBytes is { Length: > 0 })
+                {
+                    loadedFromMigratedShard = true;
+                    logger.LogInformation("Loaded serialized state for document {DocumentId} ({TypeAlias}) from a previous shard mapping into current shard {ShardId}.", DocumentId, TypeAlias, ShardId);
+                }
+            }
+        }
+
+        if (rawStoredBytes == null || rawStoredBytes.Length == 0)
+        {
+            localStoredDoc = await sourceStorage.LoadDocumentAsync<TState>(ShardId, storageDocKey, cancellationToken).ConfigureAwait(false);
+            if (localStoredDoc == null && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
+            {
+                localStoredDoc = await sourceStorage.LoadDocumentAsync<TState>(ShardId, DocumentId, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (localStoredDoc == null)
+            {
+                localStoredDoc = await sourceStorage.LoadDocumentFromAnyShardAsync<TState>(storageDocKey, cancellationToken).ConfigureAwait(false);
+                if (localStoredDoc == null && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
+                {
+                    localStoredDoc = await sourceStorage.LoadDocumentFromAnyShardAsync<TState>(DocumentId, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (localStoredDoc != null)
+                {
+                    loadedFromMigratedShard = true;
+                    logger.LogInformation("Loaded state for document {DocumentId} ({TypeAlias}) from a previous shard mapping into current shard {ShardId}.", DocumentId, TypeAlias, ShardId);
+                }
+            }
+        }
+
+        if (allowOrphanedLookup)
+        {
+            orphanedDoc = await sourceStorage.LoadOrphanedDocumentAsync<TState>(ShardId, storageDocKey, cancellationToken).ConfigureAwait(false);
+            if (orphanedDoc == null && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
+            {
+                orphanedDoc = await sourceStorage.LoadOrphanedDocumentAsync<TState>(ShardId, DocumentId, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        return new StorageLoadResultDto(rawStoredBytes, localStoredDoc, orphanedDoc, loadedFromMigratedShard);
     }
 }

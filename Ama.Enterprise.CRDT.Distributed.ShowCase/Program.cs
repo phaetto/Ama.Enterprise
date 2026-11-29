@@ -22,6 +22,7 @@ using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Net.NetworkInformation;
 using System.Threading;
@@ -84,10 +85,23 @@ public static class Program
             currentPort = GetNextAvailablePortBlock(8100, 4);
         }
 
+        string? seedDbFilePath = null;
+        if (args.Length >= 2 && !string.IsNullOrWhiteSpace(args[1]))
+        {
+            seedDbFilePath = args[1];
+            Environment.SetEnvironmentVariable("AMA_CRDT_SEED_DB", seedDbFilePath);
+        }
+
         currentAdminPort = GetNextAvailablePort(currentPort + 1);
         var currentHandshakePort = GetNextAvailablePort(currentAdminPort + 1);
         var currentAdminHandshakePort = GetNextAvailablePort(currentHandshakePort + 1);
         var replicaId = $"node-{currentPort}";
+        var currentDbFilePath = Path.GetFullPath($"showcase_crdt_{replicaId}.db");
+        if (string.IsNullOrWhiteSpace(seedDbFilePath))
+        {
+            seedDbFilePath = currentDbFilePath;
+        }
+
         var services = new ServiceCollection();
 
         services.AddLogging(builder =>
@@ -121,8 +135,8 @@ public static class Program
             options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.PackedMetadata;
             options.JournalHardTrimThreshold = 50000;
             options.ShardReplicationFactor = 2;
-            //options.EnableSharding = true;
-            //options.JournalMode = CrdtJournalMode.DiskWal;
+            options.EnableSharding = true;
+            options.JournalMode = CrdtJournalMode.DiskWal;
             options.WalChannelCapacity = 100000;
             options.WalMaxBatchSize = 10000;
             options.WalDirectoryPath = AppContext.BaseDirectory;
@@ -153,7 +167,7 @@ public static class Program
         services.AddDistributedCrdtQuery<FleetState, PurgeOfflineDevicesCommand, PurgeOfflineDevicesSummaryDto, PurgeOfflineDevicesMapReduce>("fleet-purge-offline");
 
         // Register Showcase file-based CRDT storage overriding memory fallbacks for all documents
-        //services.AddDistributedCrdtStorage<ShowCaseCrdtStorage>();
+        services.AddDistributedCrdtStorage<ShowCaseCrdtStorage>();
 
         // Register the background multi-document orchestration and route inbound intents from the network
         services.AddDistributedCrdtReplica(replicaId, "internal");
@@ -923,7 +937,7 @@ public static class Program
                             {
                                 cloneCount = parsedCount;
                             }
-                            CloneProcess(logger, cloneCount);
+                            CloneProcess(logger, cloneCount, seedDbFilePath);
                             break;
 
                         case "exit":
@@ -955,7 +969,7 @@ public static class Program
         }
     }
 
-    private static void CloneProcess(ILogger logger, int count)
+    private static void CloneProcess(ILogger logger, int count, string seedDbFilePath)
     {
         var processPath = Environment.ProcessPath;
 
@@ -973,11 +987,11 @@ public static class Program
             Process.Start(new ProcessStartInfo
             {
                 FileName = processPath,
-                Arguments = nextPort.ToString(),
+                Arguments = $"{nextPort} \"{seedDbFilePath}\"",
                 UseShellExecute = true
             });
 
-            logger.LogInformation("Cloned new cluster node on port {NextPort}.", nextPort);
+            logger.LogInformation("Cloned new cluster node on port {NextPort} using seed database '{SeedDbFilePath}'.", nextPort, seedDbFilePath);
             startPort = nextPort + 4;
         }
     }

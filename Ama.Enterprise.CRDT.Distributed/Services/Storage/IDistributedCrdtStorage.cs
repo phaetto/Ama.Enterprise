@@ -11,15 +11,21 @@ using Ama.Enterprise.CRDT.Distributed.Models;
 /// Defines a unified persistence and journaling mechanism for distributed CRDT documents.
 /// Combines document state, global DVV, and operation journaling to prevent gaps in reconstruction.
 /// </summary>
-public interface IDistributedCrdtStorage : ICrdtOperationJournal
+public interface IDistributedCrdtStorage : IDistributedCrdtReadOnlyStorage, ICrdtOperationJournal
 {
     /// <summary>
-    /// Loads the globally tracked version vector representing the entire replica context state, partitioned by shards.
+    /// Gets an optional read-only seed storage provider used to hydrate this node during startup
+    /// when the primary local storage is empty (for example, when bootstrapping a brand-new node from a local or remote backup/seed DB).
     /// </summary>
-    /// <param name="replicaId">The active node replica ID.</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>The stored ShardVersionVectorMap, or null if it doesn't exist.</returns>
-    Task<ShardVersionVectorMap?> LoadShardVersionVectorMapAsync(string replicaId, CancellationToken cancellationToken = default);
+    /// <example>
+    /// <code>
+    /// if (storage.SeedStorage is not null)
+    /// {
+    ///     var seedDvv = await storage.SeedStorage.LoadShardVersionVectorMapAsync(replicaId, cancellationToken);
+    /// }
+    /// </code>
+    /// </example>
+    IDistributedCrdtReadOnlyStorage? SeedStorage => null;
 
     /// <summary>
     /// Persists the global replica version vector partitioned map strictly after operations map appropriately across the bounds.
@@ -31,14 +37,6 @@ public interface IDistributedCrdtStorage : ICrdtOperationJournal
     Task SaveShardVersionVectorMapAsync(string replicaId, ShardVersionVectorMap shardVersionVectorMap, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Loads the overarching cluster states topology matrix effectively preventing split-brain restart node amnesia natively.
-    /// </summary>
-    /// <param name="replicaId">The local node active replica identifier securely bounding the local isolated environment boundaries.</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>The dynamically mapped states resolving active boundaries naturally.</returns>
-    Task<ClusterStateSnapshotDto?> LoadClusterStateAsync(string replicaId, CancellationToken cancellationToken = default);
-
-    /// <summary>
     /// Safely persists the complex tracker topology states actively bypassing multi-node synchronization deadlocks and zombie constraints securely gracefully.
     /// </summary>
     /// <param name="replicaId">The local node active replica identifier.</param>
@@ -46,73 +44,6 @@ public interface IDistributedCrdtStorage : ICrdtOperationJournal
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>An asynchronous task tracking storage operations securely.</returns>
     Task SaveClusterStateAsync(string replicaId, ClusterStateSnapshotDto state, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Loads the stored CRDT document state including its Dotted Version Vectors and metadata.
-    /// </summary>
-    /// <typeparam name="TState">The application state bounded by the document.</typeparam>
-    /// <param name="shardId">The shard identifier isolating document bounds.</param>
-    /// <param name="documentId">The globally unique identifier for this document type (Topic).</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>The stored document, or null if no previous state exists.</returns>
-    Task<CrdtDocument<TState>?> LoadDocumentAsync<TState>(string shardId, string documentId, CancellationToken cancellationToken = default) where TState : class, new();
-
-    /// <summary>
-    /// Attempts to load a stored CRDT document state regardless of its persisted shard identifier.
-    /// Used as a fallback when a product's <see cref="Ama.CRDT.Services.Providers.IShardIdProvider"/> implementation changes across deployments and runs against older persisted data.
-    /// </summary>
-    /// <typeparam name="TState">The application state bounded by the document.</typeparam>
-    /// <param name="documentId">The globally unique identifier for this document type (Topic).</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>The stored document, or null if no previous state exists under any shard.</returns>
-    Task<CrdtDocument<TState>?> LoadDocumentFromAnyShardAsync<TState>(string documentId, CancellationToken cancellationToken = default) where TState : class, new()
-    {
-        return Task.FromResult<CrdtDocument<TState>?>(null);
-    }
-
-    /// <summary>
-    /// Loads the raw serialized CRDT document snapshot bytes directly from storage without deserializing into a <see cref="CrdtDocument{TState}"/>.
-    /// </summary>
-    /// <param name="shardId">The shard identifier isolating document bounds.</param>
-    /// <param name="documentId">The globally unique identifier for this document type (Topic).</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>The stored serialized document bytes, or null if no previous state exists.</returns>
-    /// <example>
-    /// <code>
-    /// byte[]? rawBytes = await storage.LoadSerializedDocumentAsync("shard-0", "doc-123", cancellationToken);
-    /// </code>
-    /// </example>
-    Task<byte[]?> LoadSerializedDocumentAsync(string shardId, string documentId, CancellationToken cancellationToken = default)
-    {
-        return Task.FromResult<byte[]?>(null);
-    }
-
-    /// <summary>
-    /// Attempts to load the raw serialized CRDT document snapshot bytes regardless of its persisted shard identifier.
-    /// </summary>
-    /// <param name="documentId">The globally unique identifier for this document type (Topic).</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>The stored serialized document bytes, or null if no previous state exists under any shard.</returns>
-    /// <example>
-    /// <code>
-    /// byte[]? rawBytes = await storage.LoadSerializedDocumentFromAnyShardAsync("doc-123", cancellationToken);
-    /// </code>
-    /// </example>
-    Task<byte[]?> LoadSerializedDocumentFromAnyShardAsync(string documentId, CancellationToken cancellationToken = default)
-    {
-        return Task.FromResult<byte[]?>(null);
-    }
-
-    /// <summary>
-    /// Attempts to load an orphaned document state from previous replica identities. 
-    /// Used as a fallback during initialization to prevent state loss when dynamic node scaling occurs.
-    /// </summary>
-    /// <typeparam name="TState">The application state bounded by the document.</typeparam>
-    /// <param name="shardId">The shard identifier isolating document bounds.</param>
-    /// <param name="documentId">The globally unique identifier for this document type (Topic).</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>The bootstrapped orphaned document, or null if no orphaned state exists.</returns>
-    Task<CrdtDocument<TState>?> LoadOrphanedDocumentAsync<TState>(string shardId, string documentId, CancellationToken cancellationToken = default) where TState : class, new();
 
     /// <summary>
     /// Persists the updated CRDT document state after patches or remote operations are applied.
@@ -186,14 +117,6 @@ public interface IDistributedCrdtStorage : ICrdtOperationJournal
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task representing the asynchronous trim operation.</returns>
     Task TrimAsync(string shardId, IReadOnlyDictionary<string, long> globalMinimumVersionVector, CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Retrieves all currently persisted operations from the journal. 
-    /// Used during initialization to replay uncheckpointed operations protecting against data loss securely.
-    /// </summary>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>An asynchronous stream of all journaled operations.</returns>
-    IAsyncEnumerable<JournaledOperation> GetAllJournaledOperationsAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Persists a batch of journaled operations across one or more documents and shards in a single storage operation.

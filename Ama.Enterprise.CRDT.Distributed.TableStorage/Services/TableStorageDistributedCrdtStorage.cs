@@ -41,12 +41,16 @@ public sealed class TableStorageDistributedCrdtStorage : IDistributedCrdtStorage
     private readonly IAsyncCrdtMerger? merger;
     private readonly bool useBinarySerialization;
     private readonly ILogger<TableStorageDistributedCrdtStorage> logger;
+    private readonly IDistributedCrdtReadOnlyStorage? seedStorage;
 
     private readonly Meter meter;
     private readonly Counter<long> operationsReadCounter;
     private readonly Counter<long> operationsWriteCounter;
     private readonly Counter<long> operationsDeleteCounter;
     private readonly Histogram<long> payloadBytesHistogram;
+
+    /// <inheritdoc />
+    public IDistributedCrdtReadOnlyStorage? SeedStorage => this.seedStorage;
 
     static TableStorageDistributedCrdtStorage()
     {
@@ -108,6 +112,22 @@ public sealed class TableStorageDistributedCrdtStorage : IDistributedCrdtStorage
             "crdt.storage.table.payload_bytes", 
             "bytes", 
             "Size of payloads read or written");
+
+        if (!string.IsNullOrWhiteSpace(storageOptions.SeedConnectionString) ||
+            !string.IsNullOrWhiteSpace(storageOptions.SeedTableName) ||
+            !string.IsNullOrWhiteSpace(storageOptions.SeedReplicaId))
+        {
+            var resolvedSeedConnectionString = !string.IsNullOrWhiteSpace(storageOptions.SeedConnectionString)
+                ? storageOptions.SeedConnectionString
+                : storageOptions.ConnectionString;
+            var resolvedSeedTableName = !string.IsNullOrWhiteSpace(storageOptions.SeedTableName)
+                ? storageOptions.SeedTableName
+                : storageOptions.TableName;
+
+            var seedServiceClient = new TableServiceClient(resolvedSeedConnectionString);
+            var seedTableClient = seedServiceClient.GetTableClient(resolvedSeedTableName);
+            this.seedStorage = new ReadOnlySeedTableStorage(this, seedTableClient, storageOptions.SeedReplicaId);
+        }
     }
 
     public async Task<ShardVersionVectorMap?> LoadShardVersionVectorMapAsync(string replicaId, CancellationToken cancellationToken = default)
@@ -954,4 +974,189 @@ public sealed class TableStorageDistributedCrdtStorage : IDistributedCrdtStorage
     }
     
     private static string GetJournalRowKey(long shardClock, string replicaId) => $"{shardClock.ToString("D20", CultureInfo.InvariantCulture)}_{replicaId}";
+
+    private sealed class ReadOnlySeedTableStorage(
+        TableStorageDistributedCrdtStorage owner,
+        TableClient seedTableClient,
+        string? configuredSeedReplicaId) : IDistributedCrdtReadOnlyStorage
+    {
+        public async Task<ShardVersionVectorMap?> LoadShardVersionVectorMapAsync(string replicaId, CancellationToken cancellationToken = default)
+        {
+            var effectiveReplicaId = !string.IsNullOrWhiteSpace(configuredSeedReplicaId) ? configuredSeedReplicaId : replicaId;
+            if (string.IsNullOrWhiteSpace(effectiveReplicaId))
+            {
+                return null;
+            }
+
+            try
+            {
+                var partitionKey = !string.IsNullOrWhiteSpace(effectiveReplicaId)
+                    ? $"{effectiveReplicaId}_{GlobalDvvPartitionKey}"
+                    : GlobalDvvPartitionKey;
+
+                var response = await seedTableClient.GetEntityAsync<TableEntity>(partitionKey, effectiveReplicaId, cancellationToken: cancellationToken).ConfigureAwait(false);
+                if (response?.Value != null)
+                {
+                    var payload = CrdtTableEntity.GetPayload(response.Value);
+                    if (payload is { Length: > 0 })
+                    {
+                        return owner.serializer.DeserializeFromBytes<ShardVersionVectorMap>(payload);
+                    }
+                }
+            }
+            catch (RequestFailedException ex) when (ex.Status == 404)
+            {
+                return null;
+            }
+
+            return null;
+        }
+
+        public async Task<ClusterStateSnapshotDto?> LoadClusterStateAsync(string replicaId, CancellationToken cancellationToken = default)
+        {
+            var effectiveReplicaId = !string.IsNullOrWhiteSpace(configuredSeedReplicaId) ? configuredSeedReplicaId : replicaId;
+            if (string.IsNullOrWhiteSpace(effectiveReplicaId))
+            {
+                return null;
+            }
+
+            try
+            {
+                var partitionKey = !string.IsNullOrWhiteSpace(effectiveReplicaId)
+                    ? $"{effectiveReplicaId}_{ClusterStatePartitionKey}"
+                    : ClusterStatePartitionKey;
+
+                var response = await seedTableClient.GetEntityAsync<TableEntity>(partitionKey, effectiveReplicaId, cancellationToken: cancellationToken).ConfigureAwait(false);
+                if (response?.Value != null)
+                {
+                    var payload = CrdtTableEntity.GetPayload(response.Value);
+                    if (payload is { Length: > 0 })
+                    {
+                        return owner.serializer.DeserializeFromBytes<ClusterStateSnapshotDto>(payload);
+                    }
+                }
+            }
+            catch (RequestFailedException ex) when (ex.Status == 404)
+            {
+                return null;
+            }
+
+            return null;
+        }
+
+        public async Task<CrdtDocument<TState>?> LoadDocumentAsync<TState>(string shardId, string documentId, CancellationToken cancellationToken = default) where TState : class, new()
+        {
+            var payload = await this.LoadSeedRawPayloadAsync(shardId, documentId, cancellationToken).ConfigureAwait(false);
+            return payload is { Length: > 0 } ? owner.serializer.DeserializeFromBytes<CrdtDocument<TState>>(payload) : null;
+        }
+
+        public async Task<CrdtDocument<TState>?> LoadDocumentFromAnyShardAsync<TState>(string documentId, CancellationToken cancellationToken = default) where TState : class, new()
+        {
+            var payload = await this.LoadSeedRawPayloadFromAnyShardAsync(documentId, cancellationToken).ConfigureAwait(false);
+            return payload is { Length: > 0 } ? owner.serializer.DeserializeFromBytes<CrdtDocument<TState>>(payload) : null;
+        }
+
+        public async Task<byte[]?> LoadSerializedDocumentAsync(string shardId, string documentId, CancellationToken cancellationToken = default)
+        {
+            if (!owner.useBinarySerialization)
+            {
+                return null;
+            }
+
+            return await this.LoadSeedRawPayloadAsync(shardId, documentId, cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task<byte[]?> LoadSerializedDocumentFromAnyShardAsync(string documentId, CancellationToken cancellationToken = default)
+        {
+            if (!owner.useBinarySerialization)
+            {
+                return null;
+            }
+
+            return await this.LoadSeedRawPayloadFromAnyShardAsync(documentId, cancellationToken).ConfigureAwait(false);
+        }
+
+        public async IAsyncEnumerable<JournaledOperation> GetAllJournaledOperationsAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            var effectiveReplicaId = !string.IsNullOrWhiteSpace(configuredSeedReplicaId) ? configuredSeedReplicaId : owner.GetLocalReplicaId();
+            var startPartition = !string.IsNullOrWhiteSpace(effectiveReplicaId)
+                ? $"{effectiveReplicaId}_{JournalPartitionPrefix}"
+                : JournalPartitionPrefix;
+            var endPartition = $"{startPartition}~";
+
+            var filter = TableClient.CreateQueryFilter($"PartitionKey ge {startPartition} and PartitionKey le {endPartition}");
+            var query = seedTableClient.QueryAsync<TableEntity>(filter, cancellationToken: cancellationToken);
+
+            await foreach (var entity in query.WithCancellation(cancellationToken).ConfigureAwait(false))
+            {
+                var payload = CrdtTableEntity.GetPayload(entity);
+                if (payload is { Length: > 0 })
+                {
+                    var op = owner.serializer.DeserializeFromBytes<JournaledOperation>(payload);
+                    if (op != null)
+                    {
+                        yield return op;
+                    }
+                }
+            }
+        }
+
+        private async Task<byte[]?> LoadSeedRawPayloadAsync(string shardId, string documentId, CancellationToken cancellationToken)
+        {
+            var effectiveReplicaId = !string.IsNullOrWhiteSpace(configuredSeedReplicaId) ? configuredSeedReplicaId : owner.GetLocalReplicaId();
+            var partitionKey = !string.IsNullOrWhiteSpace(effectiveReplicaId)
+                ? $"{effectiveReplicaId}_{DocumentStatePartitionKey}_{shardId}"
+                : $"{DocumentStatePartitionKey}_{shardId}";
+
+            try
+            {
+                var response = await seedTableClient.GetEntityAsync<TableEntity>(partitionKey, documentId, cancellationToken: cancellationToken).ConfigureAwait(false);
+                if (response?.Value != null)
+                {
+                    return CrdtTableEntity.GetPayload(response.Value);
+                }
+            }
+            catch (RequestFailedException ex) when (ex.Status == 404)
+            {
+                return null;
+            }
+
+            return null;
+        }
+
+        private async Task<byte[]?> LoadSeedRawPayloadFromAnyShardAsync(string documentId, CancellationToken cancellationToken)
+        {
+            try
+            {
+                var effectiveReplicaId = !string.IsNullOrWhiteSpace(configuredSeedReplicaId) ? configuredSeedReplicaId : owner.GetLocalReplicaId();
+                var prefix = !string.IsNullOrWhiteSpace(effectiveReplicaId)
+                    ? $"{effectiveReplicaId}_{DocumentStatePartitionKey}_"
+                    : $"{DocumentStatePartitionKey}_";
+                var prefixEnd = $"{prefix}~";
+
+                var filter = TableClient.CreateQueryFilter($"PartitionKey ge {prefix} and PartitionKey le {prefixEnd} and RowKey eq {documentId}");
+                var query = seedTableClient.QueryAsync<TableEntity>(filter, cancellationToken: cancellationToken);
+
+                TableEntity? latestEntity = null;
+                await foreach (var entity in query.WithCancellation(cancellationToken).ConfigureAwait(false))
+                {
+                    if (latestEntity == null || Nullable.Compare(entity.Timestamp, latestEntity.Timestamp) > 0)
+                    {
+                        latestEntity = entity;
+                    }
+                }
+
+                if (latestEntity != null)
+                {
+                    return CrdtTableEntity.GetPayload(latestEntity);
+                }
+            }
+            catch (RequestFailedException ex) when (ex.Status == 404)
+            {
+                return null;
+            }
+
+            return null;
+        }
+    }
 }

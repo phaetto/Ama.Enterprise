@@ -21,4 +21,23 @@ public sealed class TableStorageCrdtOptions
     /// When false, the default <see cref="Ama.CRDT.Services.Serialization.JsonCrdtSerializer"/> is utilized allowing for human-readable rows.
     /// </summary>
     public bool UseBinarySerialization { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional read-only seed Azure Table Storage connection string used to hydrate a new node
+    /// when the primary table is empty. When omitted but <see cref="SeedTableName"/> or <see cref="SeedReplicaId"/> is configured,
+    /// <see cref="ConnectionString"/> is used.
+    /// </summary>
+    public string? SeedConnectionString { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional read-only seed table name used to hydrate a new node when the primary table is empty.
+    /// When omitted but <see cref="SeedConnectionString"/> or <see cref="SeedReplicaId"/> is configured, <see cref="TableName"/> is used.
+    /// </summary>
+    public string? SeedTableName { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional source replica identifier in the seed table from which to hydrate documents, version vectors, and journals
+    /// when bootstrapping a brand-new node with a different local replica ID.
+    /// </summary>
+    public string? SeedReplicaId { get; set; }
 }
