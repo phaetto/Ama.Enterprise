@@ -16,6 +16,7 @@ using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.Documents;
+using Ama.Enterprise.CRDT.Distributed.Services.Documents.Buffers;
 using Ama.Enterprise.CRDT.Distributed.Services.MapReduce;
 using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
@@ -398,6 +399,92 @@ public sealed class DocumentResidencyModeIntegrationTests
         loadedDoc2.Value.Data!.Title.ShouldBe("OriginalTitle");
     }
 
+    [IntegrationFact]
+    public async Task PackedDocumentLruCache_ShouldKeepHotDocumentsUnpacked_AndPackEvictedDocumentsWithoutDataLoss()
+    {
+        var modes = new[]
+        {
+            CrdtDocumentResidencyMode.PackedMetadata,
+            CrdtDocumentResidencyMode.FullySerialized
+        };
+
+        foreach (var mode in modes)
+        {
+            using var provider = BuildNode("ReplicaLru", mode, lruCacheSize: 2);
+            var lruCache = provider.GetRequiredService<ICrdtPackedBufferLruCache>();
+            lruCache.Capacity.ShouldBe(2);
+            lruCache.Count.ShouldBe(0);
+
+            var scope = await provider.GetRequiredService<DistributedCrdtScopeManager>()
+                .GetOrCreateScopeAsync("ReplicaLru", cancellationToken: CancellationToken.None);
+            var orch = scope.Orchestrator;
+
+            // Create 3 documents while LRU capacity is 2
+            await orch.CreateDocumentAsync("lru-doc-1", "residency-doc", CancellationToken.None);
+            await orch.CreateDocumentAsync("lru-doc-2", "residency-doc", CancellationToken.None);
+            await orch.CreateDocumentAsync("lru-doc-3", "residency-doc", CancellationToken.None);
+
+            await orch.ApplyIntentAsync<ResidencyTestState>("lru-doc-1", new SetIntent("Doc1"), nameof(ResidencyTestState.Title), CancellationToken.None);
+            await orch.ApplyIntentAsync<ResidencyTestState>("lru-doc-1", new IncrementIntent(10), nameof(ResidencyTestState.Counter), CancellationToken.None);
+
+            await orch.ApplyIntentAsync<ResidencyTestState>("lru-doc-2", new SetIntent("Doc2"), nameof(ResidencyTestState.Title), CancellationToken.None);
+            await orch.ApplyIntentAsync<ResidencyTestState>("lru-doc-2", new IncrementIntent(20), nameof(ResidencyTestState.Counter), CancellationToken.None);
+
+            lruCache.Count.ShouldBe(2);
+
+            // Accessing lru-doc-1 promotes it to MRU, making lru-doc-2 the LRU entry
+            var doc1 = orch.TryGetLocalDocument<ResidencyTestState>("lru-doc-1")!;
+            var doc2 = orch.TryGetLocalDocument<ResidencyTestState>("lru-doc-2")!;
+            var doc3 = orch.TryGetLocalDocument<ResidencyTestState>("lru-doc-3")!;
+
+            doc1.ReadFullDocument().Data!.Counter.ShouldBe(10);
+
+            // Applying an intent to lru-doc-3 should evict and pack lru-doc-2
+            await orch.ApplyIntentAsync<ResidencyTestState>("lru-doc-3", new SetIntent("Doc3"), nameof(ResidencyTestState.Title), CancellationToken.None);
+            await orch.ApplyIntentAsync<ResidencyTestState>("lru-doc-3", new IncrementIntent(30), nameof(ResidencyTestState.Counter), CancellationToken.None);
+
+            lruCache.Count.ShouldBe(2);
+
+            // Verify lru-doc-2 was evicted from the unpacked cache field and packed cleanly into its byte buffer
+            var bufferField = typeof(DistributedCrdtDocument<ResidencyTestState>)
+                .GetField("documentBuffer", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+            var buffer1 = bufferField.GetValue(doc1)!;
+            var buffer2 = bufferField.GetValue(doc2)!;
+            var buffer3 = bufferField.GetValue(doc3)!;
+
+            var cachedFieldName = mode == CrdtDocumentResidencyMode.PackedMetadata ? "cachedMetadata" : "cachedDocument";
+            var cachedField = buffer2.GetType().GetField(cachedFieldName, BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+            cachedField.GetValue(buffer1).ShouldNotBeNull();
+            cachedField.GetValue(buffer2).ShouldBeNull();
+            cachedField.GetValue(buffer3).ShouldNotBeNull();
+
+            // Reading lru-doc-2 should transparently unpack from the byte buffer and re-promote it into the LRU cache (evicting lru-doc-1)
+            var doc2Data = doc2.ReadFullDocument();
+            doc2Data.Data!.Title.ShouldBe("Doc2");
+            doc2Data.Data.Counter.ShouldBe(20);
+
+            cachedField.GetValue(buffer2).ShouldNotBeNull();
+            cachedField.GetValue(buffer1).ShouldBeNull();
+
+            // Subsequent mutations on the re-unpacked document must preserve all causal history
+            await orch.ApplyIntentAsync<ResidencyTestState>("lru-doc-2", new IncrementIntent(5), nameof(ResidencyTestState.Counter), CancellationToken.None);
+            doc2.ReadData().Counter.ShouldBe(25);
+
+            // Clearing the LRU cache should pack all remaining hot buffers
+            lruCache.Clear();
+            lruCache.Count.ShouldBe(0);
+            cachedField.GetValue(buffer1).ShouldBeNull();
+            cachedField.GetValue(buffer2).ShouldBeNull();
+            cachedField.GetValue(buffer3).ShouldBeNull();
+
+            doc1.ReadData().Counter.ShouldBe(10);
+            doc2.ReadData().Counter.ShouldBe(25);
+            doc3.ReadData().Counter.ShouldBe(30);
+        }
+    }
+
     private static MemoryCrdtStorage CreateMemoryStorage(
         out ServiceProvider serviceProvider,
         string replicaId,
@@ -410,7 +497,8 @@ public sealed class DocumentResidencyModeIntegrationTests
     private static ServiceProvider BuildNode(
         string replicaId,
         CrdtDocumentResidencyMode residencyMode,
-        IDistributedCrdtStorage? sharedStorage = null)
+        IDistributedCrdtStorage? sharedStorage = null,
+        int lruCacheSize = 0)
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -418,6 +506,7 @@ public sealed class DocumentResidencyModeIntegrationTests
         services.AddDistributedCrdtCore(options =>
         {
             options.DefaultDocumentResidencyMode = residencyMode;
+            options.PackedDocumentLruCacheSize = lruCacheSize;
             options.CompactionTtlSeconds = 60;
         });
 

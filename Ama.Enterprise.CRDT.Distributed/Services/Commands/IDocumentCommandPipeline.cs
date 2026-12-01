@@ -30,6 +30,13 @@ public interface IDocumentCommandPipeline
     bool IsCurrentThreadPipelineProcessor { get; }
 
     /// <summary>
+    /// Determines whether the current execution context is actively executing on the worker stripe assigned to the specified target's <c>(ScopeReplicaId, ShardId)</c>.
+    /// </summary>
+    /// <param name="target">The command target to check.</param>
+    /// <returns><see langword="true"/> if the current thread owns the target's shard stripe; otherwise, <see langword="false"/>.</returns>
+    bool IsCurrentThreadProcessingTarget(IDocumentCommandTarget target);
+
+    /// <summary>
     /// Gets the number of commands currently queued or actively executing in the shared document pipeline.
     /// </summary>
     /// <example>

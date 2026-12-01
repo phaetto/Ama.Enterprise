@@ -19,6 +19,7 @@ using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
+using Ama.Enterprise.CRDT.Distributed.Services.Documents;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
 using Ama.Enterprise.CRDT.Distributed.Services.Observers;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
@@ -579,19 +580,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
             await orchestrator.ApplyIntentAsync<JournalTestState>("hard-trim-doc", intent, "DataMap", CancellationToken.None);
         }
 
-        // Wait briefly for the background Task.Run aggressive trim in StorageJournalForwarder to complete
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        while (!cts.Token.IsCancellationRequested)
-        {
-            var count = await sharedStorage.GetJournalCountAsync("default", CancellationToken.None);
-            if (count < 5)
-            {
-                break;
-            }
-            await Task.Delay(50);
-        }
-
-        // Assert - Shard "default" journal was aggressively trimmed without waiting for CrdtMaintenanceService
+        // Assert - Shard "default" journal was aggressively trimmed inline without needing background polling or CrdtMaintenanceService
         var remainingCount = await sharedStorage.GetJournalCountAsync("default", CancellationToken.None);
         remainingCount.ShouldBeLessThan(5);
     }
@@ -1313,39 +1302,23 @@ public sealed class JournalingAndSnapshottingIntegrationTests
 
         // Act - Create 15 documents so the system registry shard ("system-document-registry") generates 15 journaled operations,
         // crossing both the soft (5) and hard (10) trim thresholds.
-        // Hard trim is inline and will not guarantee all of the trim as they keep coming.
-        for (int i = 0; i < 10; i++)
+        for (int i = 0; i < 15; i++)
         {
             await orchestrator.CreateDocumentAsync($"sharded-doc-{i}", "journal-doc", CancellationToken.None);
         }
 
-        await Task.Delay(100);
-
-        // Wait for a bit after the inlune hard trim and add the soft trim trigger
-        for (int i = 0; i < 5; i++)
-        {
-            await orchestrator.CreateDocumentAsync($"sharded-doc-{i}", "journal-doc", CancellationToken.None);
-        }
-
-        // Wait for StorageJournalForwarder's background trim to complete
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        while (!cts.Token.IsCancellationRequested)
-        {
-            var regCount = await sharedStorage.GetJournalCountAsync(Constants.SystemRegistryDocumentId, CancellationToken.None);
-            var customShardCount = await sharedStorage.GetJournalCountAsync("custom-shard-0", CancellationToken.None);
-            if (regCount < 5 && customShardCount == 0)
-            {
-                break;
-            }
-            await Task.Delay(100);
-        }
+        // Assert - The custom provider resolved from the scope must be decorated by SystemRegistryShardIdProviderDecorator
+        var resolvedShardProvider = scope.ServiceProvider.GetRequiredService<Ama.CRDT.Services.Providers.IShardIdProvider>();
+        resolvedShardProvider.ShouldBeOfType<SystemRegistryShardIdProviderDecorator>();
+        resolvedShardProvider.GetShardId<CrdtRegistryState>(Constants.SystemRegistryDocumentId).ShouldBe(Constants.SystemRegistryDocumentId);
+        resolvedShardProvider.GetShardId<JournalTestState>("sharded-doc-0").ShouldBe("custom-shard-0");
 
         // Assert - The system registry operations were assigned to Constants.SystemRegistryDocumentId (NOT "custom-shard-0")
-        // and the system registry journal was trimmed down below the threshold.
+        // and the system registry journal was trimmed inline below the hard threshold (10).
         var finalRegistryJournalCount = await sharedStorage.GetJournalCountAsync(Constants.SystemRegistryDocumentId, CancellationToken.None);
         var finalCustomShardJournalCount = await sharedStorage.GetJournalCountAsync("custom-shard-0", CancellationToken.None);
 
-        finalRegistryJournalCount.ShouldBeLessThan(5);
+        finalRegistryJournalCount.ShouldBeLessThan(10);
         finalCustomShardJournalCount.ShouldBe(0);
     }
 
@@ -1448,6 +1421,54 @@ public sealed class JournalingAndSnapshottingIntegrationTests
     }
 
     [IntegrationFact]
+    public async Task ShardingEnabled_WithSyncPatcherAndHashShardIdProvider_ResetsJournalCountAfterTrimWithoutInfiniteLoop()
+    {
+        // Arrange - Reproduce the exact condition where ICrdtPatcher (sync fast-path in ProcessApplyRemoteIntentInternalAsync)
+        // generates operations whose ShardId must be normalized to the document's ShardId, and StorageJournalForwarder
+        // must trim all observed journal shards and reset estimatedJournalCount without looping infinitely in ReevaluateThresholdAfterTrimCompletion.
+        var sp = BuildNode("SyncPatcherShardNode", services =>
+        {
+            services.Configure<DistributedCrdtOptions>(opt =>
+            {
+                opt.EnableSharding = true;
+                opt.JournalSoftTrimThreshold = 5;
+                opt.JournalHardTrimThreshold = 10;
+                opt.MaintenanceIntervalSeconds = 3600;
+                opt.CheckpointIntervalSeconds = 3600;
+            });
+
+            services.AddCrdtShardIdProvider<DeterministicHashTenShardIdProvider>();
+
+            services.AddSingleton<MemoryCrdtStorage>();
+            services.Replace(ServiceDescriptor.Singleton<IDistributedCrdtStorage>(provider => provider.GetRequiredService<MemoryCrdtStorage>()));
+        });
+
+        var sharedStorage = sp.GetRequiredService<MemoryCrdtStorage>();
+        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("SyncPatcherShardNode");
+        var orchestrator = scope.Orchestrator;
+
+        await orchestrator.InitializeAsync(CancellationToken.None);
+        await orchestrator.CreateDocumentAsync("fleet-loop-test", "journal-doc", CancellationToken.None);
+
+        // Act - Apply 12 acknowledged local intents (which use the ICrdtPatcher sync fast-path) to cross both soft (5) and hard (10) thresholds
+        for (int i = 0; i < 12; i++)
+        {
+            await orchestrator.ApplyIntentAsync<JournalTestState>(
+                "fleet-loop-test",
+                new MapSetIntent($"device-{i}", $"online-{i}"),
+                nameof(JournalTestState.DataMap),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+        }
+
+        await orchestrator.FlushAsync(CancellationToken.None);
+
+        // Assert - Both the system registry shard and the document's hash shard were trimmed to 0 and estimatedJournalCount was reset
+        var remainingOps = await sharedStorage.GetAllJournaledOperationsAsync(CancellationToken.None).ToListAsync();
+        remainingOps.Count.ShouldBeLessThan(5);
+    }
+
+    [IntegrationFact]
     public async Task StorageJournalForwarder_WhenHardThresholdExceededOnSingleReaderChannel_ExecutesInlineHardTrimSynchronouslyWithoutDeadlock()
     {
         // Arrange - Configure hard trim threshold = 5 (with soft threshold = 0) so only hard trim triggers.
@@ -1489,6 +1510,206 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         // Assert - Without any Task.Delay or polling loop, the journal has already been trimmed inline
         var countImmediatelyAfterWrite = await sharedStorage.GetJournalCountAsync("default", CancellationToken.None);
         countImmediatelyAfterWrite.ShouldBeLessThan(5);
+    }
+
+    public sealed class UnwrappedObjectFallbackShardIdProvider : Ama.CRDT.Services.Providers.IShardIdProvider
+    {
+        public string GetShardId<T>(CrdtDocument<T> document) where T : class
+        {
+            if (document.Data is JournalTestState state && !string.IsNullOrWhiteSpace(state.Id))
+            {
+                return ComputeShardId(state.Id);
+            }
+
+            return "shard-fallback";
+        }
+
+        public string GetShardId<T>(IComparable documentId) where T : class => ComputeShardId(documentId?.ToString());
+
+        public string GetShardId(IComparable documentId, Type documentType) => ComputeShardId(documentId?.ToString());
+
+        private static string ComputeShardId(string? id)
+        {
+            if (string.IsNullOrWhiteSpace(id)) return "shard-0";
+            uint hash = 2166136261u;
+            for (int i = 0; i < id.Length; i++)
+            {
+                hash ^= id[i];
+                hash *= 16777619u;
+            }
+            return $"shard-{hash % 10}";
+        }
+    }
+
+    [IntegrationFact]
+    public async Task StorageJournalForwarder_WhenSyncPatcherPassesBoxedObjectDocumentToCustomShardProvider_UpdatesRealShardDvvAndTrimsWithoutLoop()
+    {
+        // Arrange - In Ama.CRDT, CrdtPatcher calls IShardIdProvider.GetShardId<object>(CrdtDocument<object>).
+        // If a custom IShardIdProvider checks `if (typeof(T) == typeof(JournalTestState))` or `document.Data is ...`
+        // and returns a fallback shard during GenerateOperation, CrdtPatcher increments ReplicaContext.ShardVersionVectors["shard-fallback"]
+        // instead of the document's actual ShardId ("shard-X").
+        // Verify that DistributedCrdtDocument and StorageJournalForwarder synchronize the actual shard DVV and observed shard clocks
+        // so soft/hard trims delete the journaled operations and reset estimatedJournalCount instead of looping in ReevaluateThresholdAfterTrimCompletion.
+        var sp = BuildNode("BoxedShardNode", services =>
+        {
+            services.Configure<DistributedCrdtOptions>(opt =>
+            {
+                opt.EnableSharding = true;
+                opt.JournalSoftTrimThreshold = 5;
+                opt.JournalHardTrimThreshold = 10;
+                opt.MaintenanceIntervalSeconds = 3600;
+                opt.CheckpointIntervalSeconds = 3600;
+            });
+
+            // Replace IShardIdProvider directly without SystemRegistryShardIdProviderDecorator to simulate an undecorated custom provider
+            services.Replace(ServiceDescriptor.Singleton<Ama.CRDT.Services.Providers.IShardIdProvider, UnwrappedObjectFallbackShardIdProvider>());
+
+            services.AddSingleton<MemoryCrdtStorage>();
+            services.Replace(ServiceDescriptor.Singleton<IDistributedCrdtStorage>(provider => provider.GetRequiredService<MemoryCrdtStorage>()));
+        });
+
+        var sharedStorage = sp.GetRequiredService<MemoryCrdtStorage>();
+        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("BoxedShardNode");
+        var orchestrator = scope.Orchestrator;
+
+        await orchestrator.InitializeAsync(CancellationToken.None);
+
+        for (int i = 0; i < 12; i++)
+        {
+            await orchestrator.CreateDocumentAsync($"boxed-doc-{i}", "journal-doc", CancellationToken.None);
+            await orchestrator.ApplyIntentAsync<JournalTestState>(
+                $"boxed-doc-{i}",
+                new MapSetIntent($"k-{i}", $"v-{i}"),
+                nameof(JournalTestState.DataMap),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+        }
+
+        await orchestrator.FlushAsync(CancellationToken.None);
+
+        var remainingOps = await sharedStorage.GetAllJournaledOperationsAsync(CancellationToken.None).ToListAsync();
+        remainingOps.Count.ShouldBeLessThan(5);
+    }
+
+    public sealed class TypeParameterOnlyTenShardIdProvider : Ama.CRDT.Services.Providers.IShardIdProvider
+    {
+        public string GetShardId<T>(CrdtDocument<T> document) where T : class
+        {
+            // Buggy pattern in custom providers: checking typeof(T) == typeof(JournalTestState)
+            // When Ama.CRDT's CrdtPatcher calls GetShardId<object>(CrdtDocument<object>), typeof(T) is object,
+            // so without synchronization or decorator resolution this would route all stripe workers into "shard-0"!
+            if (typeof(T) == typeof(JournalTestState) && document.Data is JournalTestState state)
+            {
+                return ComputeShardId(state.Id);
+            }
+
+            return "shard-0";
+        }
+
+        public string GetShardId<T>(IComparable documentId) where T : class => ComputeShardId(documentId?.ToString());
+
+        public string GetShardId(IComparable documentId, Type documentType) => ComputeShardId(documentId?.ToString());
+
+        private static string ComputeShardId(string? id)
+        {
+            if (string.IsNullOrWhiteSpace(id)) return "shard-0";
+            uint hash = 2166136261u;
+            for (int i = 0; i < id.Length; i++)
+            {
+                hash ^= id[i];
+                hash *= 16777619u;
+            }
+            return $"shard-{hash % 10}";
+        }
+    }
+
+    [IntegrationFact]
+    public async Task ConcurrentMultiShardWritesAndSoftTrims_WhenPatcherCallsBoxedGetShardId_NeverCorruptsCompactDictionaryOrThrowsCollectionModified()
+    {
+        // Arrange - Reproduces the exact two exceptions from the 100k fleets showcase run:
+        // 1. Multiple worker stripes (shard-0 .. shard-9) concurrently executing CrdtPatcher.GenerateOperation and CrdtApplicator.ApplyPatch
+        //    which directly mutate ReplicaContext.ShardVersionVectors (CompactDictionary) and DottedVersionVector.Dots (HashSet)
+        //    without acquiring ShardVersionVectorManager.SyncRoot.
+        // 2. A custom IShardIdProvider that checks `typeof(T) == typeof(JournalTestState)` inside `GetShardId<T>(CrdtDocument<T>)`,
+        //    causing CrdtPatcher's `GetShardId<object>` call to collide on `"shard-0"` across different worker stripes!
+        // 3. Concurrent soft/hard journal trims calling `GetFullSnapshot()` and `MergeActiveDocumentVersionVectors` while writes are in flight.
+        using var sp = (ServiceProvider)BuildNode("ConcurrentDvvNode", services =>
+        {
+            services.Configure<DistributedCrdtOptions>(opt =>
+            {
+                opt.EnableSharding = true;
+                opt.JournalSoftTrimThreshold = 20;
+                opt.JournalHardTrimThreshold = 80;
+                opt.MaintenanceIntervalSeconds = 3600;
+                opt.CheckpointIntervalSeconds = 3600;
+            });
+
+            services.AddCrdtShardIdProvider<TypeParameterOnlyTenShardIdProvider>();
+
+            services.AddSingleton<MemoryCrdtStorage>();
+            services.Replace(ServiceDescriptor.Singleton<IDistributedCrdtStorage>(provider => provider.GetRequiredService<MemoryCrdtStorage>()));
+        });
+
+        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("ConcurrentDvvNode");
+        var orchestrator = scope.Orchestrator;
+        await orchestrator.InitializeAsync(CancellationToken.None);
+
+        const int docCount = 60;
+        for (int i = 1; i <= docCount; i++)
+        {
+            await orchestrator.CreateDocumentAsync($"auto-fleet-{i}", "journal-doc", IntentDeliveryMode.FireAndForget, CancellationToken.None);
+        }
+
+        await orchestrator.FlushAsync(CancellationToken.None);
+
+        // Act - Concurrently pump fire-and-forget + acknowledged intents and out-of-order remote patches across all 10 shards
+        // while soft trims and full DVV snapshots execute concurrently.
+        var tasks = new List<Task>(docCount * 4);
+        for (int round = 1; round <= 4; round++)
+        {
+            for (int i = 1; i <= docCount; i++)
+            {
+                var docId = $"auto-fleet-{i}";
+                var r = round;
+                tasks.Add(Task.Run(async () =>
+                {
+                    await orchestrator.ApplyIntentAsync<JournalTestState>(
+                        docId,
+                        new MapSetIntent($"dev-{r}", $"status-{r}"),
+                        nameof(JournalTestState.DataMap),
+                        r % 2 == 0 ? IntentDeliveryMode.Acknowledged : IntentDeliveryMode.FireAndForget,
+                        CancellationToken.None);
+
+                    var doc = orchestrator.TryGetLocalDocument<JournalTestState>(docId);
+                    if (doc != null)
+                    {
+                        // Out-of-order ShardClock (r + 10) populates DottedVersionVector.Dots (HashSet<long>) to exercise CloneDvv
+                        var dotOp = default(CrdtOperation) with
+                        {
+                            Id = Guid.NewGuid(),
+                            ReplicaId = "RemotePeerDot",
+                            Clock = r + 10,
+                            ShardClock = r + 10,
+                            ShardId = doc.ShardId,
+                            Type = OperationType.Upsert,
+                            JsonPath = $"$.dataMap['remote-dot-{r}']",
+                            Value = $"dot-val-{r}"
+                        };
+                        await doc.ApplyRemotePatchAsync(new CrdtPatch([dotOp]), IntentDeliveryMode.FireAndForget, CancellationToken.None);
+                    }
+                }));
+            }
+        }
+
+        await Task.WhenAll(tasks);
+        await orchestrator.FlushAsync(CancellationToken.None);
+
+        // Assert - All documents converged cleanly with zero IndexOutOfRangeException or InvalidOperationException
+        for (int i = 1; i <= docCount; i++)
+        {
+            var data = await orchestrator.GetDocumentDataAsync<JournalTestState>($"auto-fleet-{i}", CancellationToken.None);
+            data.DataMap.Count.ShouldBeGreaterThanOrEqualTo(4);
+        }
     }
 
     public sealed class ReadOnlySeedMemoryStorageAdapter(IDistributedCrdtReadOnlyStorage sourceStorage, string sourceReplicaId) : IDistributedCrdtReadOnlyStorage

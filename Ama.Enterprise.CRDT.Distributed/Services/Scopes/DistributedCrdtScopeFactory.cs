@@ -69,7 +69,8 @@ public sealed class DistributedCrdtScopeFactory : IDistributedCrdtScopeFactory
         var serviceScope = crdtScopeFactory.CreateScope(compositeReplicaId);
         try
         {
-            var sp = serviceScope.ServiceProvider;
+            var rawSp = serviceScope.ServiceProvider;
+            var sp = rawSp is SystemRegistryServiceProvider ? rawSp : new SystemRegistryServiceProvider(rawSp);
 
             var scopeContext = sp.GetRequiredService<CrdtScopeContext>();
             scopeContext.ScopeId = scopeId;
@@ -94,6 +95,7 @@ public sealed class DistributedCrdtScopeFactory : IDistributedCrdtScopeFactory
                 compositeReplicaId,
                 isPinnedHostScope,
                 serviceScope,
+                sp,
                 storage,
                 clusterTracker,
                 evictionService,
@@ -138,7 +140,7 @@ public sealed class DistributedCrdtScopeFactory : IDistributedCrdtScopeFactory
 
         public long LastActivityTimestamp => Volatile.Read(ref lastActivityTimestamp);
 
-        public IServiceProvider ServiceProvider => serviceScope.ServiceProvider;
+        public IServiceProvider ServiceProvider { get; }
 
         public IDistributedCrdtStorage Storage { get; }
 
@@ -154,6 +156,7 @@ public sealed class DistributedCrdtScopeFactory : IDistributedCrdtScopeFactory
             string replicaId,
             bool isPinnedHostScope,
             IServiceScope serviceScope,
+            IServiceProvider serviceProvider,
             IDistributedCrdtStorage storage,
             IClusterStateTracker clusterTracker,
             ICrdtEvictionService evictionService,
@@ -164,6 +167,7 @@ public sealed class DistributedCrdtScopeFactory : IDistributedCrdtScopeFactory
             ReplicaId = replicaId;
             IsPinnedHostScope = isPinnedHostScope;
             this.serviceScope = serviceScope;
+            ServiceProvider = serviceProvider;
             Storage = storage;
             ClusterTracker = clusterTracker;
             EvictionService = evictionService;

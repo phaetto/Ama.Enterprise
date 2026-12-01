@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
 using System.Linq;
+using System.Runtime;
 using System.Threading;
 using System.Threading.Tasks;
 using Ama.CRDT.Models;
@@ -32,6 +33,9 @@ public sealed class CrdtMaintenanceService : BackgroundService
     private readonly Counter<long> maintenanceCyclesCounter;
     private readonly Counter<long> trimmedJournalsCounter;
     private readonly Counter<long> evictedPeersCounter;
+    private readonly Counter<long> gcCollectionsCounter;
+
+    private const long BytesPerMegabyte = 1024L * 1024L;
 
     public CrdtMaintenanceService(
         DistributedCrdtScopeManager scopeManager,
@@ -49,6 +53,7 @@ public sealed class CrdtMaintenanceService : BackgroundService
         this.maintenanceCyclesCounter = this.meter.CreateCounter<long>("crdt.maintenance.cycles", "cycles", "Total background maintenance cycles executed");
         this.trimmedJournalsCounter = this.meter.CreateCounter<long>("crdt.maintenance.trimmed_journals", "trims", "Total journal trims executed based on local thresholds or GMVV bounds");
         this.evictedPeersCounter = this.meter.CreateCounter<long>("crdt.maintenance.evicted_peers", "peers", "Total dead peers actively tombstoned due to TTL");
+        this.gcCollectionsCounter = this.meter.CreateCounter<long>("crdt.maintenance.gc_collections", "collections", "Total explicit garbage collections triggered during maintenance");
     }
 
     /// <inheritdoc />
@@ -125,13 +130,17 @@ public sealed class CrdtMaintenanceService : BackgroundService
                     }
 
                     var safelyPersistedMap = versionVectorManager.GetFullSnapshot();
-                    await EnsureActiveDocumentShardsCheckpointedAndPresentAsync(scope.Storage, scope.Orchestrator, safelyPersistedMap, stoppingToken).ConfigureAwait(false);
 
                     var isMemoryStorage = scope.Storage is MemoryCrdtStorage
                         || (scope.Storage is BufferedDistributedCrdtStorageDecorator decorator && decorator.InnerStorage is MemoryCrdtStorage);
                     if (!isMemoryStorage)
                     {
+                        await EnsureActiveDocumentShardsCheckpointedAndPresentAsync(scope.Storage, scope.Orchestrator, safelyPersistedMap, stoppingToken).ConfigureAwait(false);
                         await scope.Storage.SaveShardVersionVectorMapAsync(scope.ReplicaId, safelyPersistedMap, stoppingToken).ConfigureAwait(false);
+                    }
+                    else if (scope.Orchestrator.Registry != null)
+                    {
+                        CrdtCheckpointService.MergeRegistryVersionVector(scope.Orchestrator.Registry, safelyPersistedMap);
                     }
 
                     var exportedClusterState = scope.ClusterTracker.ExportState();
@@ -232,6 +241,8 @@ public sealed class CrdtMaintenanceService : BackgroundService
                     logger.LogError(ex, "[{ReplicaId}] An error occurred during periodic CRDT journal trimming and maintenance. Cycle aborted.", scope.ReplicaId);
                 }
             }
+
+            EvaluateAndExecuteGarbageCollection();
         }
     }
 
@@ -239,6 +250,149 @@ public sealed class CrdtMaintenanceService : BackgroundService
     {
         meter.Dispose();
         base.Dispose();
+    }
+
+    private void EvaluateAndExecuteGarbageCollection()
+    {
+        try
+        {
+            var currentOptions = options.Value;
+
+            var hardFragmentationPercent = currentOptions.MaintenanceHardGcFragmentationPercent;
+            var softMode = currentOptions.MaintenanceSoftGcMode;
+            var softFragmentationPercent = currentOptions.MaintenanceSoftGcFragmentationPercent;
+
+            var isHardConfigured = hardFragmentationPercent > 0;
+            var isSoftConfigured = softMode != CrdtMaintenanceGcMode.None;
+
+            if (!isHardConfigured && !isSoftConfigured)
+            {
+                return;
+            }
+
+            var managedBytesBefore = GC.GetTotalMemory(forceFullCollection: false);
+            var processBytesBefore = Environment.WorkingSet;
+            var gcInfoBefore = GC.GetGCMemoryInfo();
+            var fragmentationPercentBefore = CalculateFragmentationPercent(gcInfoBefore);
+
+            var triggerHardGc = isHardConfigured && fragmentationPercentBefore >= hardFragmentationPercent;
+
+            if (triggerHardGc)
+            {
+                ExecuteGcMode(
+                    CrdtMaintenanceGcMode.AggressiveCompactingGen2,
+                    currentOptions.MaintenanceCompactLohOnHardGc,
+                    managedBytesBefore,
+                    processBytesBefore,
+                    fragmentationPercentBefore,
+                    "hard_fragmentation_percent");
+                return;
+            }
+
+            if (!isSoftConfigured)
+            {
+                return;
+            }
+
+            var hasSoftThreshold = softFragmentationPercent > 0;
+            var triggerSoftGc = !hasSoftThreshold || fragmentationPercentBefore >= softFragmentationPercent;
+
+            if (triggerSoftGc)
+            {
+                ExecuteGcMode(
+                    softMode,
+                    currentOptions.MaintenanceCompactLohOnHardGc,
+                    managedBytesBefore,
+                    processBytesBefore,
+                    fragmentationPercentBefore,
+                    hasSoftThreshold ? "soft_fragmentation_percent" : "every_cycle");
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "An error occurred while evaluating or executing maintenance garbage collection.");
+        }
+    }
+
+    private void ExecuteGcMode(
+        CrdtMaintenanceGcMode mode,
+        bool compactLoh,
+        long managedBytesBefore,
+        long processBytesBefore,
+        double fragmentationPercentBefore,
+        string triggerReason)
+    {
+        switch (mode)
+        {
+            case CrdtMaintenanceGcMode.SoftOptimizedGen1:
+                GC.Collect(1, GCCollectionMode.Optimized, blocking: false, compacting: false);
+                break;
+
+            case CrdtMaintenanceGcMode.SoftBackgroundGen2:
+                GC.Collect(2, GCCollectionMode.Optimized, blocking: false, compacting: false);
+                break;
+
+            case CrdtMaintenanceGcMode.AggressiveCompactingGen2:
+                if (compactLoh)
+                {
+                    GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                }
+
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: compactLoh);
+                GC.WaitForPendingFinalizers();
+                break;
+
+            default:
+                return;
+        }
+
+        var managedBytesAfter = GC.GetTotalMemory(forceFullCollection: false);
+        var processBytesAfter = Environment.WorkingSet;
+        var gcInfoAfter = GC.GetGCMemoryInfo();
+        var fragmentationPercentAfter = CalculateFragmentationPercent(gcInfoAfter);
+
+        gcCollectionsCounter.Add(
+            1,
+            new KeyValuePair<string, object?>("gc_mode", mode.ToString()),
+            new KeyValuePair<string, object?>("trigger", triggerReason));
+
+        if (mode == CrdtMaintenanceGcMode.AggressiveCompactingGen2)
+        {
+            logger.LogInformation(
+                "Executed maintenance GC ({Mode}, Trigger: {Trigger}, CompactLoh: {CompactLoh}). Heap fragmentation: {FragBefore:F1}% -> {FragAfter:F1}% (Managed: {ManagedBeforeMb:F2} MB -> {ManagedAfterMb:F2} MB, Working set: {ProcessBeforeMb:F2} MB -> {ProcessAfterMb:F2} MB).",
+                mode,
+                triggerReason,
+                compactLoh,
+                fragmentationPercentBefore,
+                fragmentationPercentAfter,
+                managedBytesBefore / (double)BytesPerMegabyte,
+                managedBytesAfter / (double)BytesPerMegabyte,
+                processBytesBefore / (double)BytesPerMegabyte,
+                processBytesAfter / (double)BytesPerMegabyte);
+        }
+        else
+        {
+            logger.LogInformation(
+                "Triggered maintenance soft GC ({Mode}, Trigger: {Trigger}). Heap fragmentation: {FragBefore:F1}% -> {FragAfter:F1}% (Managed: {ManagedBeforeMb:F2} MB -> {ManagedAfterMb:F2} MB, Working set: {ProcessBeforeMb:F2} MB -> {ProcessAfterMb:F2} MB).",
+                mode,
+                triggerReason,
+                fragmentationPercentBefore,
+                fragmentationPercentAfter,
+                managedBytesBefore / (double)BytesPerMegabyte,
+                managedBytesAfter / (double)BytesPerMegabyte,
+                processBytesBefore / (double)BytesPerMegabyte,
+                processBytesAfter / (double)BytesPerMegabyte);
+        }
+    }
+
+    private static double CalculateFragmentationPercent(GCMemoryInfo gcInfo)
+    {
+        if (gcInfo.HeapSizeBytes <= 0 || gcInfo.FragmentedBytes <= 0)
+        {
+            return 0.0;
+        }
+
+        return (gcInfo.FragmentedBytes * 100.0) / gcInfo.HeapSizeBytes;
     }
 
     private static async Task EnsureActiveDocumentShardsCheckpointedAndPresentAsync(

@@ -5,7 +5,7 @@ using System.Threading.Tasks;
 using Ama.Enterprise.CRDT.Distributed.Models;
 
 /// <summary>
-/// Defines a node-wide striped command processor that routes CRDT document commands across a fixed pool of worker stripes.
+/// Defines a node-wide shard-affinitized multi-lane priority striped command processor that routes CRDT document and orchestrator commands across a fixed pool of worker stripes.
 /// </summary>
 /// <example>
 /// <code>
@@ -40,6 +40,13 @@ public interface IDocumentCommandStripePool
     bool IsCurrentThreadStripeProcessor { get; }
 
     /// <summary>
+    /// Determines whether the current execution context is actively executing on the worker stripe assigned to the specified target's <c>(ScopeReplicaId, ShardId)</c>.
+    /// </summary>
+    /// <param name="target">The command target to evaluate.</param>
+    /// <returns><see langword="true"/> if the current thread is already running inside the target's assigned shard stripe; otherwise, <see langword="false"/>.</returns>
+    bool IsCurrentThreadProcessingTarget(IDocumentCommandTarget target);
+
+    /// <summary>
     /// Rents a pooled command object from the shared pool.
     /// </summary>
     /// <returns>A clean <see cref="PooledDocumentCommand"/> instance.</returns>
@@ -52,7 +59,7 @@ public interface IDocumentCommandStripePool
     void ReturnCommand(PooledDocumentCommand command);
 
     /// <summary>
-    /// Enqueues a command to its target's assigned stripe and awaits its execution completion.
+    /// Enqueues a command to its target's assigned shard stripe and priority lane, and awaits its execution completion.
     /// </summary>
     /// <param name="command">The command to execute.</param>
     /// <param name="cancellationToken">A token to cancel waiting or execution.</param>
@@ -60,15 +67,22 @@ public interface IDocumentCommandStripePool
     ValueTask EnqueueAndWaitAsync(PooledDocumentCommand command, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Enqueues a fire-and-forget command to its target's assigned stripe. The pool automatically returns the command upon completion.
+    /// Attempts to synchronously write a fire-and-forget command to its target's assigned shard stripe and priority lane without waiting.
     /// </summary>
     /// <param name="command">The command to enqueue.</param>
-    /// <param name="cancellationToken">A token to cancel writing to a bounded channel.</param>
+    /// <returns><see langword="true"/> if the command was immediately enqueued; otherwise, <see langword="false"/>.</returns>
+    bool TryEnqueueFireAndForget(PooledDocumentCommand command);
+
+    /// <summary>
+    /// Enqueues a fire-and-forget command to its target's assigned shard stripe and priority lane. The pool automatically returns the command upon completion.
+    /// </summary>
+    /// <param name="command">The command to enqueue.</param>
+    /// <param name="cancellationToken">A token to cancel writing to a bounded queue.</param>
     /// <returns>A value task representing the enqueue operation.</returns>
     ValueTask EnqueueFireAndForgetAsync(PooledDocumentCommand command, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Enqueues a non-destructive flush barrier across all worker stripes and waits until all previously enqueued commands have been processed.
+    /// Enqueues a non-destructive flush barrier into the low-priority lane across all worker stripes (excluding the calling stripe if re-entrant) and waits until all previously enqueued commands have been processed.
     /// </summary>
     /// <param name="scopeReplicaId">The composite replica identifier of the scope requesting the flush.</param>
     /// <param name="cancellationToken">A token to cancel waiting for the flush.</param>

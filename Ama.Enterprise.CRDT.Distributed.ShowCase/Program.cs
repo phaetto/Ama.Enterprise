@@ -133,13 +133,15 @@ public static class Program
             options.MaintenanceIntervalSeconds = 5 * 60;
             options.CompactionTtlSeconds = 5 * 60;
             options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.PackedMetadata;
-            options.JournalHardTrimThreshold = 50000;
             options.ShardReplicationFactor = 2;
             options.EnableSharding = true;
-            options.JournalMode = CrdtJournalMode.DiskWal;
+            //options.JournalMode = CrdtJournalMode.DiskWal;
             options.WalChannelCapacity = 100000;
             options.WalMaxBatchSize = 10000;
             options.WalDirectoryPath = AppContext.BaseDirectory;
+            options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftBackgroundGen2;
+            options.MaintenanceHardGcFragmentationPercent = 10;
+            options.PackedDocumentLruCacheSize = 10;
         });
 
         // Register the showcase JSON AOT and CRDT AOT contexts directly into the generic CRDT pipeline
@@ -167,7 +169,7 @@ public static class Program
         services.AddDistributedCrdtQuery<FleetState, PurgeOfflineDevicesCommand, PurgeOfflineDevicesSummaryDto, PurgeOfflineDevicesMapReduce>("fleet-purge-offline");
 
         // Register Showcase file-based CRDT storage overriding memory fallbacks for all documents
-        services.AddDistributedCrdtStorage<ShowCaseCrdtStorage>();
+        //services.AddDistributedCrdtStorage<ShowCaseCrdtStorage>();
 
         // Register the background multi-document orchestration and route inbound intents from the network
         services.AddDistributedCrdtReplica(replicaId, "internal");
@@ -549,7 +551,7 @@ public static class Program
                                     {
                                         if (cts.Token.IsCancellationRequested) break;
                                         var docId = $"auto-fleet-{i}";
-                                        await fleetManager.CreateFleetFireAndForgetAsync(docId, cts.Token).ConfigureAwait(false);
+                                        await fleetManager.CreateFleetAsync(docId, cts.Token).ConfigureAwait(false);
                                         completedOps++;
 
                                         for (int j = 1; j <= serialDevicesPerFleet; j++)

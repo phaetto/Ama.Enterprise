@@ -26,6 +26,14 @@ public sealed class FleetManager :
     }
 
     /// <inheritdoc />
+    public Task CreateFleetAsync(string documentId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(documentId)) throw new ArgumentException("Document Id cannot be null or empty.", nameof(documentId));
+
+        return orchestrator.CreateDocumentAsync(documentId, "fleet-list", IntentDeliveryMode.Acknowledged, cancellationToken);
+    }
+
+    /// <inheritdoc />
     public Task CreateFleetFireAndForgetAsync(string documentId, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(documentId)) throw new ArgumentException("Document Id cannot be null or empty.", nameof(documentId));

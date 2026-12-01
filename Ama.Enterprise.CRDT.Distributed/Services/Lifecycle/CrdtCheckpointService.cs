@@ -86,15 +86,16 @@ public sealed class CrdtCheckpointService : BackgroundService
                     var tag = new KeyValuePair<string, object?>("replica_id", scope.ReplicaId);
                     checkpointCyclesCounter.Add(1, tag);
 
-                    await CheckpointActiveDocumentsInBatchesAsync(scope.Storage, orchestrator, stoppingToken).ConfigureAwait(false);
-
-                    // Ephemeral MemoryCrdtStorage lives inside the same RAM space as ShardVersionVectorManager and ClusterStateTracker.
-                    // Deep-cloning 100K+ ShardVersionVectors and ClusterState snapshots every few seconds into MemoryCrdtStorage
-                    // and local cache dictionaries only duplicates the entire version vector heap in memory with zero durability benefit.
+                    // Ephemeral MemoryCrdtStorage lives inside the same RAM space as CrdtDocumentOrchestrator,
+                    // ShardVersionVectorManager, and ClusterStateTracker. Serializing all active in-memory documents
+                    // into byte[] arrays inside MemoryCrdtStorage every few seconds only burns CPU and duplicates the heap
+                    // with zero persistence benefit.
                     if (isMemoryStorage)
                     {
                         continue;
                     }
+
+                    await CheckpointActiveDocumentsInBatchesAsync(scope.Storage, orchestrator, stoppingToken).ConfigureAwait(false);
 
                     var safelyPersistedMap = versionVectorManager.GetFullSnapshot();
                     var exportedClusterState = scope.ClusterTracker.ExportState();

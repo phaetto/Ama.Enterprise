@@ -12,13 +12,18 @@ using Ama.Enterprise.CRDT.Distributed.Models;
 /// <summary>
 /// In-memory document buffer that keeps <typeparamref name="TState"/> materialized on the heap for O(1) data reads
 /// while packing <see cref="CrdtMetadata"/> into an in-place reusable <see cref="ArrayPool{T}"/> byte buffer to minimize Gen-2 GC pressure.
+/// Supports optional O(1) LRU caching of unpacked <see cref="CrdtMetadata"/> for hot documents.
 /// </summary>
 /// <typeparam name="TState">The CRDT state model type.</typeparam>
-public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<TState> where TState : class, new()
+public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<TState>, ICrdtPackedBufferCacheable where TState : class, new()
 {
+    private readonly object bufferSyncRoot = new();
     private readonly ICrdtMetadataManager metadataManager;
     private readonly ICrdtSerializer serializer;
+    private readonly ICrdtPackedBufferLruCache? lruCache;
     private TState data;
+    private CrdtMetadata? cachedMetadata;
+    private bool isMetadataByteBufferDirty;
     private byte[]? rentedMetadataBuffer;
     private int metadataLength;
     private bool isDisposed;
@@ -32,15 +37,18 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
     /// <param name="initialDocument">The initial CRDT document to pack.</param>
     /// <param name="metadataManager">The CRDT metadata manager used to pack and unpack metadata.</param>
     /// <param name="serializer">The CRDT serializer.</param>
+    /// <param name="lruCache">Optional LRU cache to keep hot unpacked metadata in memory.</param>
     public PackedMetadataDocumentBuffer(
         CrdtDocument<TState> initialDocument,
         ICrdtMetadataManager metadataManager,
-        ICrdtSerializer serializer)
+        ICrdtSerializer serializer,
+        ICrdtPackedBufferLruCache? lruCache = null)
     {
         ArgumentNullException.ThrowIfNull(initialDocument.Data);
         ArgumentNullException.ThrowIfNull(initialDocument.Metadata);
         this.metadataManager = metadataManager ?? throw new ArgumentNullException(nameof(metadataManager));
         this.serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
+        this.lruCache = lruCache is { Capacity: > 0 } ? lruCache : null;
         this.data = initialDocument.Data;
         PackAndCopyMetadata(initialDocument);
     }
@@ -48,52 +56,133 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
     /// <inheritdoc />
     public TState GetData()
     {
-        ObjectDisposedException.ThrowIf(isDisposed, this);
-        return data;
+        lock (bufferSyncRoot)
+        {
+            ObjectDisposedException.ThrowIf(isDisposed, this);
+            return data;
+        }
     }
 
     /// <inheritdoc />
     public CrdtDocument<TState> UnpackFullDocument()
     {
-        ObjectDisposedException.ThrowIf(isDisposed, this);
+        CrdtDocument<TState> result;
+        var shouldTouchLru = false;
 
-        var metadataMemory = rentedMetadataBuffer != null && metadataLength > 0
-            ? new ReadOnlyMemory<byte>(rentedMetadataBuffer, 0, metadataLength)
-            : ReadOnlyMemory<byte>.Empty;
+        lock (bufferSyncRoot)
+        {
+            ObjectDisposedException.ThrowIf(isDisposed, this);
 
-        var packed = new PackedCrdtDocument<TState>(data, metadataMemory);
-        return metadataManager.Unpack(packed);
+            if (cachedMetadata != null)
+            {
+                result = new CrdtDocument<TState>(data, cachedMetadata);
+                shouldTouchLru = lruCache != null;
+            }
+            else
+            {
+                var metadataMemory = rentedMetadataBuffer != null && metadataLength > 0
+                    ? new ReadOnlyMemory<byte>(rentedMetadataBuffer, 0, metadataLength)
+                    : ReadOnlyMemory<byte>.Empty;
+
+                var packed = new PackedCrdtDocument<TState>(data, metadataMemory);
+                result = metadataManager.Unpack(packed);
+
+                if (lruCache != null)
+                {
+                    cachedMetadata = result.Metadata;
+                    isMetadataByteBufferDirty = false;
+                    shouldTouchLru = true;
+                }
+            }
+        }
+
+        if (shouldTouchLru)
+        {
+            lruCache!.Touch(this);
+        }
+
+        return result;
     }
 
     /// <inheritdoc />
     public void StoreFullDocument(CrdtDocument<TState> document)
     {
-        ObjectDisposedException.ThrowIf(isDisposed, this);
         ArgumentNullException.ThrowIfNull(document.Data);
         ArgumentNullException.ThrowIfNull(document.Metadata);
 
-        data = document.Data;
-        PackAndCopyMetadata(document);
+        var shouldTouchLru = false;
+
+        lock (bufferSyncRoot)
+        {
+            ObjectDisposedException.ThrowIf(isDisposed, this);
+            data = document.Data;
+
+            if (lruCache != null)
+            {
+                cachedMetadata = document.Metadata;
+                isMetadataByteBufferDirty = true;
+                shouldTouchLru = true;
+            }
+            else
+            {
+                PackAndCopyMetadata(document);
+            }
+        }
+
+        if (shouldTouchLru)
+        {
+            lruCache!.Touch(this);
+        }
     }
 
     /// <inheritdoc />
     public void StoreSerializedBytes(ReadOnlySpan<byte> serializedDocumentBytes)
     {
-        ObjectDisposedException.ThrowIf(isDisposed, this);
         if (serializedDocumentBytes.IsEmpty)
         {
             throw new ArgumentException("Serialized document bytes cannot be empty.", nameof(serializedDocumentBytes));
         }
 
         var fullDoc = serializer.DeserializeFromBytes<CrdtDocument<TState>>(serializedDocumentBytes);
-        StoreFullDocument(fullDoc);
+        ArgumentNullException.ThrowIfNull(fullDoc.Data);
+        ArgumentNullException.ThrowIfNull(fullDoc.Metadata);
+
+        lock (bufferSyncRoot)
+        {
+            ObjectDisposedException.ThrowIf(isDisposed, this);
+            data = fullDoc.Data;
+            cachedMetadata = null;
+            isMetadataByteBufferDirty = false;
+            PackAndCopyMetadata(fullDoc);
+        }
+
+        lruCache?.Remove(this);
     }
 
     /// <inheritdoc />
     public byte[] GetSerializedBytes()
     {
-        ObjectDisposedException.ThrowIf(isDisposed, this);
-        var fullDoc = UnpackFullDocument();
+        CrdtDocument<TState> fullDoc;
+
+        lock (bufferSyncRoot)
+        {
+            ObjectDisposedException.ThrowIf(isDisposed, this);
+
+            if (cachedMetadata != null)
+            {
+                fullDoc = new CrdtDocument<TState>(data, cachedMetadata);
+            }
+            else
+            {
+                var metadataMemory = rentedMetadataBuffer != null && metadataLength > 0
+                    ? new ReadOnlyMemory<byte>(rentedMetadataBuffer, 0, metadataLength)
+                    : ReadOnlyMemory<byte>.Empty;
+
+                var packed = new PackedCrdtDocument<TState>(data, metadataMemory);
+                fullDoc = metadataManager.Unpack(packed);
+            }
+        }
+
         return serializer.SerializeToBytes(fullDoc);
     }
 
@@ -106,32 +195,88 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
         ShardVersionVectorMap shardDvv,
         IReadOnlyList<CrdtAotContext> aotContexts)
     {
-        ObjectDisposedException.ThrowIf(isDisposed, this);
         ArgumentNullException.ThrowIfNull(estimator);
 
-        return estimator.EstimatePackedMetadataDocumentFootprint(
-            data,
-            metadataLength,
-            documentId,
-            shardId,
-            debounceBufferCapacity,
-            shardDvv,
-            aotContexts,
-            rentedMetadataBuffer?.Length ?? 0);
+        lock (bufferSyncRoot)
+        {
+            ObjectDisposedException.ThrowIf(isDisposed, this);
+
+            if (cachedMetadata != null)
+            {
+                var doc = new CrdtDocument<TState>(data, cachedMetadata);
+                var unpackedFootprint = estimator.EstimateDocumentFootprint(
+                    doc,
+                    documentId,
+                    shardId,
+                    debounceBufferCapacity,
+                    shardDvv,
+                    aotContexts);
+
+                if (rentedMetadataBuffer is { Length: > 0 })
+                {
+                    var bufferBytes = 24L + rentedMetadataBuffer.Length;
+                    return unpackedFootprint with
+                    {
+                        WholeDocumentBytes = unpackedFootprint.WholeDocumentBytes + bufferBytes
+                    };
+                }
+
+                return unpackedFootprint;
+            }
+
+            return estimator.EstimatePackedMetadataDocumentFootprint(
+                data,
+                metadataLength,
+                documentId,
+                shardId,
+                debounceBufferCapacity,
+                shardDvv,
+                aotContexts,
+                rentedMetadataBuffer?.Length ?? 0);
+        }
+    }
+
+    /// <inheritdoc />
+    public void EvictUnpackedFromLruCache()
+    {
+        lock (bufferSyncRoot)
+        {
+            if (isDisposed || cachedMetadata == null)
+            {
+                return;
+            }
+
+            if (isMetadataByteBufferDirty || rentedMetadataBuffer == null)
+            {
+                PackAndCopyMetadata(new CrdtDocument<TState>(data, cachedMetadata));
+                isMetadataByteBufferDirty = false;
+            }
+
+            cachedMetadata = null;
+        }
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
-        if (isDisposed)
+        byte[]? bufferToReturn;
+
+        lock (bufferSyncRoot)
         {
-            return;
+            if (isDisposed)
+            {
+                return;
+            }
+
+            isDisposed = true;
+            cachedMetadata = null;
+            isMetadataByteBufferDirty = false;
+            bufferToReturn = rentedMetadataBuffer;
+            rentedMetadataBuffer = null;
+            metadataLength = 0;
         }
 
-        isDisposed = true;
-        var bufferToReturn = rentedMetadataBuffer;
-        rentedMetadataBuffer = null;
-        metadataLength = 0;
+        lruCache?.Remove(this);
 
         if (bufferToReturn != null)
         {

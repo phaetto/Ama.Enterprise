@@ -18,6 +18,14 @@ using Ama.Enterprise.CRDT.Distributed.ShowCase.Models;
 public interface IFleetManager
 {
     /// <summary>
+    /// Creates a fleet document using the default acknowledged delivery mode.
+    /// </summary>
+    /// <param name="documentId">The target document ID.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    Task CreateFleetAsync(string documentId, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Creates a fleet document in fire-and-forget mode without waiting for acknowledgement.
     /// </summary>
     /// <param name="documentId">The target document ID.</param>

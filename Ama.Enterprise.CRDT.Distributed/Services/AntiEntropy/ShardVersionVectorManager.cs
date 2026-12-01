@@ -13,7 +13,7 @@ using Ama.CRDT.Services.Versioning;
 /// <summary>
 /// Default implementation of <see cref="IShardVersionVectorManager"/> that synchronizes and isolates all mutations to <see cref="ReplicaContext.ShardVersionVectors"/>.
 /// </summary>
-public sealed class ShardVersionVectorManager : IShardVersionVectorManager, IDisposable
+public sealed class ShardVersionVectorManager : IShardVersionVectorManager
 {
     private readonly ReplicaContext replicaContext;
     private readonly IVersionVectorSyncService syncService;
@@ -22,8 +22,6 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager, IDis
     private readonly ConcurrentDictionary<string, int> pendingShardExpectedCounts = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, long> pendingShardLastActivityTicks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, long> lastShardSnapshotMergeTicks = new(StringComparer.Ordinal);
-    private readonly SemaphoreSlim[] stripedShardLocks;
-    private readonly AsyncLocal<int> activeShardLockDepth = new();
     private long lastSnapshotMergeTicks;
 
     public ShardVersionVectorManager(
@@ -34,14 +32,10 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager, IDis
         this.replicaContext = replicaContext ?? throw new ArgumentNullException(nameof(replicaContext));
         this.syncService = syncService ?? throw new ArgumentNullException(nameof(syncService));
         this.stringPool = stringPool ?? CrdtStringPool.Shared;
-
-        var stripeCount = Math.Clamp(BitOperationsRoundUpToPowerOf2(Environment.ProcessorCount * 32), 128, 2048);
-        this.stripedShardLocks = new SemaphoreSlim[stripeCount];
-        for (int i = 0; i < stripeCount; i++)
-        {
-            this.stripedShardLocks[i] = new SemaphoreSlim(1, 1);
-        }
     }
+
+    /// <inheritdoc />
+    public object SyncRoot => replicaContext.ShardVersionVectors;
 
     /// <inheritdoc />
     public IReadOnlyList<string> GetShardIds()
@@ -245,7 +239,12 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager, IDis
         pendingShardLastActivityTicks[shardId] = nowTicks;
 
         var docMap = pendingDocumentSnapshots.GetOrAdd(shardId, _ => new ConcurrentDictionary<string, DottedVersionVector>(StringComparer.Ordinal));
-        var clonedIncoming = CloneDvv(incomingDvv, stringPool);
+        DottedVersionVector clonedIncoming;
+        lock (SyncRoot)
+        {
+            clonedIncoming = CloneDvv(incomingDvv, stringPool);
+        }
+
         docMap.AddOrUpdate(
             documentId,
             clonedIncoming,
@@ -274,7 +273,7 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager, IDis
         var dvvList = new List<DottedVersionVector>(docMap.Count);
         foreach (var docDvv in docMap.Values)
         {
-            dvvList.Add(docDvv);
+            dvvList.Add(CloneDvv(docDvv, stringPool));
         }
 
         if (dvvList.Count >= activeShardDocumentIds.Count)
@@ -482,73 +481,13 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager, IDis
         }
     }
 
-    /// <inheritdoc />
-    public bool IsCurrentContextHoldingAnyShardLock()
-    {
-        return activeShardLockDepth.Value > 0;
-    }
-
-    /// <inheritdoc />
-    public async Task ExecuteShardLockedAsync(string shardId, Func<Task> action, CancellationToken cancellationToken = default)
-    {
-        if (string.IsNullOrWhiteSpace(shardId))
-        {
-            throw new ArgumentException("Shard ID cannot be null or empty.", nameof(shardId));
-        }
-        ArgumentNullException.ThrowIfNull(action);
-
-        shardId = stringPool.GetOrAdd(shardId);
-        var sem = GetShardSemaphore(shardId);
-        await sem.WaitAsync(cancellationToken).ConfigureAwait(false);
-        var previousDepth = activeShardLockDepth.Value;
-        activeShardLockDepth.Value = previousDepth + 1;
-        try
-        {
-            await action().ConfigureAwait(false);
-        }
-        finally
-        {
-            activeShardLockDepth.Value = previousDepth;
-            sem.Release();
-        }
-    }
-
-    /// <inheritdoc />
-    public void Dispose()
-    {
-        for (int i = 0; i < stripedShardLocks.Length; i++)
-        {
-            stripedShardLocks[i].Dispose();
-        }
-
-        pendingDocumentSnapshots.Clear();
-        pendingShardExpectedCounts.Clear();
-        pendingShardLastActivityTicks.Clear();
-        lastShardSnapshotMergeTicks.Clear();
-    }
-
-    private SemaphoreSlim GetShardSemaphore(string shardId)
-    {
-        var index = (shardId.GetHashCode() & 0x7FFFFFFF) & (stripedShardLocks.Length - 1);
-        return stripedShardLocks[index];
-    }
-
-    private static int BitOperationsRoundUpToPowerOf2(int value)
-    {
-        int power = 1;
-        while (power < value)
-        {
-            power <<= 1;
-        }
-        return power;
-    }
-
     private void MergeDvvIntoShard(string shardId, DottedVersionVector incomingDvv)
     {
         shardId = stringPool.GetOrAdd(shardId);
         var sourceMap = replicaContext.ShardVersionVectors;
         lock (sourceMap)
         {
+            var clonedIncoming = CloneDvv(incomingDvv, stringPool);
             if (!sourceMap.TryGetValue(shardId, out var dvv))
             {
                 dvv = new DottedVersionVector();
@@ -563,17 +502,16 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager, IDis
                      (dvv.Dots != null && dvv.Dots.TryGetValue(localReplicaId, out var localDots) && localDots.Count > 0));
 
                 if (hasLocalProgress &&
-                    ((incomingDvv.Versions != null && incomingDvv.Versions.ContainsKey(localReplicaId!)) ||
-                     (incomingDvv.Dots != null && incomingDvv.Dots.ContainsKey(localReplicaId!))))
+                    ((clonedIncoming.Versions != null && clonedIncoming.Versions.ContainsKey(localReplicaId!)) ||
+                     (clonedIncoming.Dots != null && clonedIncoming.Dots.ContainsKey(localReplicaId!))))
                 {
-                    var sanitized = CloneDvv(incomingDvv, stringPool);
-                    sanitized.Versions.Remove(localReplicaId!);
-                    sanitized.Dots?.Remove(localReplicaId!);
-                    dvv.Merge(sanitized);
+                    clonedIncoming.Versions.Remove(localReplicaId!);
+                    clonedIncoming.Dots?.Remove(localReplicaId!);
+                    dvv.Merge(clonedIncoming);
                 }
                 else
                 {
-                    dvv.Merge(incomingDvv);
+                    dvv.Merge(clonedIncoming);
                 }
             }
         }

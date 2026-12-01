@@ -956,6 +956,9 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         recordedMessages.Clear();
         await orchA.DispatchAntiEntropyStateAsync(nodeB.PeerId, CancellationToken.None);
         await network.DrainAsync();
+        await orchB.FlushAsync(CancellationToken.None);
+        await network.DrainAsync();
+        await orchA.FlushAsync(CancellationToken.None);
 
         await WaitForConvergenceAsync(async () =>
         {

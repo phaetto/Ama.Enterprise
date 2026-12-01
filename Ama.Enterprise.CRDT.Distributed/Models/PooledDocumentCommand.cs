@@ -1,6 +1,7 @@
 namespace Ama.Enterprise.CRDT.Distributed.Models;
 
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
@@ -10,12 +11,12 @@ using Ama.CRDT.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 
 /// <summary>
-/// Defines the command types processed by the shared document state machine pipeline.
+/// Defines the command types processed by the shared document and orchestrator state machine pipeline.
 /// </summary>
 public enum DocumentCommandType
 {
     /// <summary>
-    /// Initializes the document state from storage.
+    /// Initializes the document or orchestrator state from storage.
     /// </summary>
     Initialize,
 
@@ -70,13 +71,33 @@ public enum DocumentCommandType
     CompactMetadata,
 
     /// <summary>
+    /// Promotes or creates a document within the orchestrator.
+    /// </summary>
+    CreateDocument,
+
+    /// <summary>
+    /// Deletes a document within the orchestrator.
+    /// </summary>
+    DeleteDocument,
+
+    /// <summary>
+    /// Re-evaluates shard locality and active document topology within the orchestrator.
+    /// </summary>
+    ReevaluateTopology,
+
+    /// <summary>
+    /// Executes a high-priority reactive soft journal trim across the active scope shards.
+    /// </summary>
+    TrimJournal,
+
+    /// <summary>
     /// No-op barrier command used to wait until all previously queued commands in the pipeline have completed.
     /// </summary>
     FlushBarrier
 }
 
 /// <summary>
-/// A zero-allocation custom awaitable envelope implementing an <see cref="IValueTaskSource"/> object pool for the shared document command pipeline.
+/// A zero-allocation custom awaitable envelope implementing an <see cref="IValueTaskSource"/> object pool for the unified shard-affinitized command stripe pipeline.
 /// </summary>
 public sealed class PooledDocumentCommand : IValueTaskSource
 {
@@ -96,7 +117,7 @@ public sealed class PooledDocumentCommand : IValueTaskSource
     }
 
     /// <summary>
-    /// Gets or sets the target document processor that executes this command.
+    /// Gets or sets the target document or orchestrator processor that executes this command.
     /// </summary>
     public IDocumentCommandTarget? Target { get; set; }
 
@@ -104,6 +125,26 @@ public sealed class PooledDocumentCommand : IValueTaskSource
     /// Gets or sets the command type.
     /// </summary>
     public DocumentCommandType Type { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional explicit priority lane override. When <see langword="null"/>, the priority lane is derived from <see cref="Type"/>.
+    /// </summary>
+    public CrdtCommandPriority? PriorityOverride { get; set; }
+
+    /// <summary>
+    /// Gets the effective execution priority lane for this command.
+    /// </summary>
+    public CrdtCommandPriority EffectivePriority => PriorityOverride ?? GetDefaultPriority(Type);
+
+    /// <summary>
+    /// Gets or sets the document identifier for orchestrator promotion or creation commands.
+    /// </summary>
+    public string? DocumentId { get; set; }
+
+    /// <summary>
+    /// Gets or sets the document type alias for orchestrator promotion or creation commands.
+    /// </summary>
+    public string? TypeAlias { get; set; }
 
     /// <summary>
     /// Gets or sets the operation intent to apply.
@@ -176,6 +217,35 @@ public sealed class PooledDocumentCommand : IValueTaskSource
     public ShardVersionVectorMap? ResultGlobalState { get; set; }
 
     /// <summary>
+    /// Determines the default <see cref="CrdtCommandPriority"/> lane for a specified <see cref="DocumentCommandType"/>.
+    /// </summary>
+    /// <param name="type">The command type.</param>
+    /// <returns>The default priority lane.</returns>
+    public static CrdtCommandPriority GetDefaultPriority(DocumentCommandType type)
+    {
+        return type switch
+        {
+            DocumentCommandType.Initialize => CrdtCommandPriority.High,
+            DocumentCommandType.CreateDocument => CrdtCommandPriority.High,
+            DocumentCommandType.DeleteDocument => CrdtCommandPriority.High,
+            DocumentCommandType.ReevaluateTopology => CrdtCommandPriority.High,
+            DocumentCommandType.TrimJournal => CrdtCommandPriority.High,
+            DocumentCommandType.GetSnapshotData => CrdtCommandPriority.High,
+            DocumentCommandType.Checkpoint => CrdtCommandPriority.High,
+            DocumentCommandType.FlushBarrier => CrdtCommandPriority.Low,
+            DocumentCommandType.ApplyRemoteIntent => CrdtCommandPriority.Normal,
+            DocumentCommandType.ApplyPatch => CrdtCommandPriority.Normal,
+            DocumentCommandType.ApplyRemotePatch => CrdtCommandPriority.Normal,
+            DocumentCommandType.MergeSnapshot => CrdtCommandPriority.Low,
+            DocumentCommandType.ApplyJournaledPatch => CrdtCommandPriority.Low,
+            DocumentCommandType.CompactMetadata => CrdtCommandPriority.Low,
+            DocumentCommandType.EvictReplica => CrdtCommandPriority.Low,
+            DocumentCommandType.ResetLocalState => CrdtCommandPriority.Low,
+            _ => CrdtCommandPriority.Normal
+        };
+    }
+
+    /// <summary>
     /// Captures the current <see cref="IValueTaskSource"/> version token and initializes lifecycle reference tracking before enqueuing the command to a background worker.
     /// </summary>
     internal void PrepareExecution()
@@ -207,6 +277,9 @@ public sealed class PooledDocumentCommand : IValueTaskSource
         core.Reset();
         Target = null;
         Type = default;
+        PriorityOverride = null;
+        DocumentId = null;
+        TypeAlias = null;
         Intent = null;
         TargetProperty = null;
         Patcher = null;

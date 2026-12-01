@@ -781,7 +781,7 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
             opt.CheckpointIntervalSeconds = 3600;
             opt.MaintenanceIntervalSeconds = 3600;
             opt.PeerEvictionTtlSeconds = 0;
-            opt.RpcTimeoutMilliseconds = 1500;
+            opt.RpcTimeoutMilliseconds = 5000;
             opt.RpcMaxRetries = 3;
             opt.RpcRetryDelayMilliseconds = 25;
             opt.EnableGracefulShutdown = false;

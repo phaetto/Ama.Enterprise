@@ -19,6 +19,7 @@ public sealed class SystemRegistryShardIdProviderDecorator : IShardIdProvider
 {
     private readonly ServiceDescriptor? innerDescriptor;
     private IShardIdProvider? inner;
+    private IDocumentIdProvider? documentIdProvider;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SystemRegistryShardIdProviderDecorator"/> class.
@@ -38,6 +39,33 @@ public sealed class SystemRegistryShardIdProviderDecorator : IShardIdProvider
     internal void EnsureInnerResolved(IServiceProvider serviceProvider)
     {
         ArgumentNullException.ThrowIfNull(serviceProvider);
+
+        if (Volatile.Read(ref documentIdProvider) == null)
+        {
+            var resolvedDocIdProvider = serviceProvider.GetService<IDocumentIdProvider>();
+            if (resolvedDocIdProvider != null)
+            {
+                Interlocked.CompareExchange(ref documentIdProvider, resolvedDocIdProvider, null);
+            }
+        }
+
+        if (serviceProvider.GetService(typeof(IEnumerable<IShardIdProvider>)) is IEnumerable<IShardIdProvider> allProviders)
+        {
+            IShardIdProvider? latestCustom = null;
+            foreach (var candidate in allProviders)
+            {
+                if (!ReferenceEquals(candidate, this) && candidate is not SystemRegistryShardIdProviderDecorator)
+                {
+                    latestCustom = candidate;
+                }
+            }
+
+            if (latestCustom != null)
+            {
+                Volatile.Write(ref inner, latestCustom);
+                return;
+            }
+        }
 
         if (Volatile.Read(ref inner) != null || innerDescriptor == null)
         {
@@ -66,7 +94,32 @@ public sealed class SystemRegistryShardIdProviderDecorator : IShardIdProvider
             return Constants.SystemRegistryDocumentId;
         }
 
-        return GetResolvedInner().GetShardId(document);
+        var innerProvider = GetResolvedInner();
+        if (typeof(T) == typeof(object) && document.Data != null && document.Data.GetType() != typeof(object))
+        {
+            var docIdProvider = Volatile.Read(ref documentIdProvider);
+            if (docIdProvider != null)
+            {
+                try
+                {
+                    var docId = docIdProvider.GetDocumentId(document.Data);
+                    if (docId != null)
+                    {
+                        var typedShardId = innerProvider.GetShardId(docId, document.Data.GetType());
+                        if (!string.IsNullOrEmpty(typedShardId))
+                        {
+                            return typedShardId;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Fallback to innerProvider.GetShardId(document)
+                }
+            }
+        }
+
+        return innerProvider.GetShardId(document);
     }
 
     /// <inheritdoc />
@@ -91,6 +144,7 @@ public sealed class SystemRegistryShardIdProviderDecorator : IShardIdProvider
         if (documentType == typeof(CrdtRegistryState) ||
             documentType == typeof(CrdtRegistryEntry) ||
             typeof(IDictionary<string, CrdtRegistryEntry>).IsAssignableFrom(documentType) ||
+            typeof(IReadOnlyDictionary<string, CrdtRegistryEntry>).IsAssignableFrom(documentType) ||
             string.Equals(documentId.ToString(), Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
         {
             return Constants.SystemRegistryDocumentId;

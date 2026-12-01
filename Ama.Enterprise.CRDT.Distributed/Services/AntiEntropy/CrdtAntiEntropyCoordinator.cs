@@ -130,6 +130,14 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 estimatedPendingSyncItems: estimatedDelta);
         }
 
+        if (!await HasAnyActiveExpectedPeersAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return new CrdtAntiEntropyWorkLoadDto(
+                isBusy: false,
+                pendingQueueDepth: Math.Max(queueDepth, totalRemainingSnapshotDocs),
+                estimatedPendingSyncItems: estimatedDelta);
+        }
+
         var acquiredShards = new List<string>(availableShards.Count);
         foreach (var shardId in availableShards)
         {
@@ -718,6 +726,33 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         return !hasAnyRegisteredPeers;
     }
 
+    private async ValueTask<bool> HasAnyActiveExpectedPeersAsync(CancellationToken cancellationToken)
+    {
+        var peerRegistry = serviceProvider.GetService<IPeerRegistry>();
+        if (peerRegistry == null)
+        {
+            return false;
+        }
+
+        var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
+        var logicalScopeId = GetLogicalScopeId(replicaContext.ReplicaId);
+        var boundMeshIds = GetBoundMeshIds(replicaContext.ReplicaId);
+
+        foreach (var meshId in boundMeshIds)
+        {
+            var activePeers = await peerRegistry.GetPeersByStatusAsync(meshId, PeerStatus.Active, cancellationToken).ConfigureAwait(false);
+            foreach (var peer in activePeers)
+            {
+                if (await CanCommunicateScopeWithPeerAsync(logicalScopeId, peer.Id.Value.ToString(), "CrdtSync", cancellationToken).ConfigureAwait(false))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     private async ValueTask<HashSet<string>> GetLocalAntiEntropyShardsAsync(
         ICrdtDocumentOrchestrator orchestrator,
         IShardVersionVectorManager? versionVectorManager,
@@ -729,10 +764,23 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             activeShardIds.Add(orchestrator.Registry.ShardId);
         }
 
-        var activeDocs = orchestrator.GetActiveDocuments();
-        for (int i = 0; i < activeDocs.Count; i++)
+        if (versionVectorManager == null)
         {
-            activeShardIds.Add(activeDocs[i].ShardId);
+            if (orchestrator is CrdtDocumentOrchestrator concreteOrchestrator)
+            {
+                foreach (var doc in concreteOrchestrator.EnumerateActiveDocuments())
+                {
+                    activeShardIds.Add(doc.ShardId);
+                }
+            }
+            else
+            {
+                var activeDocs = orchestrator.GetActiveDocuments();
+                for (int i = 0; i < activeDocs.Count; i++)
+                {
+                    activeShardIds.Add(activeDocs[i].ShardId);
+                }
+            }
         }
 
         IReadOnlySet<string> knownShardIds = versionVectorManager != null

@@ -7,40 +7,23 @@ using System.Threading.Tasks;
 using Ama.CRDT.Models;
 
 /// <summary>
-/// Manages local shard dotted version vectors in a thread-safe manner.
-/// Centralizes all state reads, mutations, and per-shard execution locks to prevent concurrent pollution and partial snapshot advances.
+/// Thread-safe manager for reading and mutating per-shard <see cref="DottedVersionVector"/> states within a replica scope.
 /// </summary>
-/// <example>
-/// <code>
-/// public sealed class MySyncHandler
-/// {
-///     private readonly IShardVersionVectorManager versionVectorManager;
-///     
-///     public MySyncHandler(IShardVersionVectorManager versionVectorManager)
-///     {
-///         this.versionVectorManager = versionVectorManager;
-///     }
-///     
-///     public async Task SyncDocumentSnapshotAsync(string shardId, string documentId, ShardVersionVectorMap remoteState, IReadOnlyList&lt;string&gt; activeShardDocs, CancellationToken cancellationToken)
-///     {
-///         await versionVectorManager.ExecuteShardLockedAsync(shardId, async () =>
-///         {
-///             versionVectorManager.RecordDocumentSnapshotMerge(shardId, documentId, remoteState, activeShardDocs);
-///             await Task.CompletedTask;
-///         }, cancellationToken);
-///     }
-/// }
-/// </code>
-/// </example>
 public interface IShardVersionVectorManager
 {
     /// <summary>
-    /// Gets a thread-safe list of all currently tracked shard identifiers.
+    /// Gets the Scope-level synchronization root used to protect all reads and mutations of the replica's shard version vector map.
+    /// </summary>
+    object SyncRoot { get; }
+
+    /// <summary>
+    /// Gets a snapshot list of all currently tracked shard identifiers.
     /// </summary>
     /// <returns>A read-only list of shard identifiers.</returns>
     IReadOnlyList<string> GetShardIds();
 
     /// <summary>
+    /// Gets a thread-safe cloned snapshot of the version vector for a single shard.
     /// Creates a deep-copied snapshot of the version vector for a single shard.
     /// </summary>
     /// <param name="shardId">The identifier of the shard.</param>
@@ -156,23 +139,4 @@ public interface IShardVersionVectorManager
     /// Clears all tracked shard version vectors.
     /// </summary>
     void Clear();
-
-    /// <summary>
-    /// Gets a value indicating whether the current asynchronous execution context is holding any shard lock.
-    /// </summary>
-    /// <returns><c>true</c> if the current execution context is inside an active <see cref="ExecuteShardLockedAsync"/> scope; otherwise, <c>false</c>.</returns>
-    bool IsCurrentContextHoldingAnyShardLock()
-    {
-        return false;
-    }
-
-    /// <summary>
-    /// Executes an asynchronous action while holding the exclusive operation lock for the specified shard.
-    /// Ensures that intent generation, DVV mutation, and journal persistence execute atomically per shard.
-    /// </summary>
-    /// <param name="shardId">The identifier of the shard to lock.</param>
-    /// <param name="action">The asynchronous action to execute inside the shard lock.</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>A task representing the asynchronous operation.</returns>
-    Task ExecuteShardLockedAsync(string shardId, Func<Task> action, CancellationToken cancellationToken = default);
 }

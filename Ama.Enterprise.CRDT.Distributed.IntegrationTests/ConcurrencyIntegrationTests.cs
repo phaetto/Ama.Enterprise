@@ -718,4 +718,277 @@ public sealed class ConcurrencyIntegrationTests
             (snapshot["default"].Dots.TryGetValue(scopes[s].ReplicaId, out var dots) ? dots.Count : 0).ShouldBe(0);
         }
     }
+
+    [IntegrationFact]
+    public async Task DocumentCommandStripePool_PriorityPreemption_HighAndNormalCommandsPreemptBacklogOf5000LowPriorityCommands()
+    {
+        // Arrange
+        var serviceProvider = BuildNode("Replica1", services =>
+        {
+            services.Configure<Models.DistributedCrdtOptions>(opt =>
+            {
+                opt.ChannelCapacity = 10_000;
+            });
+        });
+        var stripePool = serviceProvider.GetRequiredService<IDocumentCommandStripePool>();
+
+        var executionOrder = new List<(Models.CrdtCommandPriority Priority, int Index)>(5050);
+        var executionLock = new object();
+        var holdGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workerBlockedOnGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var target = new PriorityPreemptionProbeTarget(
+            "Replica1",
+            "preempt-shard-0",
+            async cmd =>
+            {
+                if (cmd.Type == Models.DocumentCommandType.Initialize && cmd.OldReplicaId == "GATE_HOLD")
+                {
+                    workerBlockedOnGate.TrySetResult();
+                    await holdGate.Task.ConfigureAwait(false);
+                    return;
+                }
+
+                var index = int.TryParse(cmd.OldReplicaId, out var parsedIdx) ? parsedIdx : -1;
+                lock (executionLock)
+                {
+                    executionOrder.Add((cmd.EffectivePriority, index));
+                }
+            });
+
+        // 1. Hold the shard stripe worker inside an initial command so we can build a deterministic 5,000-command Low backlog
+        var holdCmd = stripePool.RentCommand();
+        holdCmd.Target = target;
+        holdCmd.Type = Models.DocumentCommandType.Initialize;
+        holdCmd.OldReplicaId = "GATE_HOLD";
+        var holdTask = stripePool.EnqueueAndWaitAsync(holdCmd, CancellationToken.None).AsTask();
+
+        await workerBlockedOnGate.Task;
+
+        // 2. Enqueue 5,000 Low-priority commands (CompactMetadata / MergeSnapshot) onto the same shard stripe
+        const int LowBacklogCount = 5000;
+        const int NormalBurstCount = 25;
+        const int HighBurstCount = 15;
+
+        for (int i = 0; i < LowBacklogCount; i++)
+        {
+            var lowCmd = stripePool.RentCommand();
+            lowCmd.Target = target;
+            lowCmd.Type = i % 2 == 0 ? Models.DocumentCommandType.CompactMetadata : Models.DocumentCommandType.MergeSnapshot;
+            lowCmd.OldReplicaId = i.ToString();
+            lowCmd.IsFireAndForget = true;
+            stripePool.TryEnqueueFireAndForget(lowCmd).ShouldBeTrue();
+        }
+
+        // 3. Enqueue 25 Normal-priority commands (live intents/patches) and 15 High-priority commands (topology/snapshots)
+        for (int i = 0; i < NormalBurstCount; i++)
+        {
+            var normalCmd = stripePool.RentCommand();
+            normalCmd.Target = target;
+            normalCmd.Type = Models.DocumentCommandType.ApplyRemoteIntent;
+            normalCmd.OldReplicaId = i.ToString();
+            normalCmd.IsFireAndForget = true;
+            stripePool.TryEnqueueFireAndForget(normalCmd).ShouldBeTrue();
+        }
+
+        for (int i = 0; i < HighBurstCount; i++)
+        {
+            var highCmd = stripePool.RentCommand();
+            highCmd.Target = target;
+            highCmd.Type = Models.DocumentCommandType.ReevaluateTopology;
+            highCmd.OldReplicaId = i.ToString();
+            highCmd.IsFireAndForget = true;
+            stripePool.TryEnqueueFireAndForget(highCmd).ShouldBeTrue();
+        }
+
+        // Act - Release the stripe worker and flush the entire backlog
+        holdGate.TrySetResult();
+        await holdTask;
+        stripePool.ReturnCommand(holdCmd);
+
+        await stripePool.FlushScopeAsync("Replica1", CancellationToken.None);
+
+        // Assert
+        executionOrder.Count.ShouldBe(LowBacklogCount + NormalBurstCount + HighBurstCount);
+
+        // 1. Every High-priority command must execute before ANY Normal or Low command
+        for (int i = 0; i < HighBurstCount; i++)
+        {
+            executionOrder[i].Priority.ShouldBe(Models.CrdtCommandPriority.High);
+            executionOrder[i].Index.ShouldBe(i);
+        }
+
+        // 2. With 15 High commands followed by 25 Normal commands (40 > 32 fairness quota),
+        // the first 17 Normal commands execute immediately (reaching the 32 consecutive High/Normal quota),
+        // then 1 Low command is serviced to prevent starvation, followed by the remaining 8 Normal commands,
+        // and finally the remaining 4,999 Low commands in strict FIFO order.
+        const int NormalBeforeQuota = 32 - HighBurstCount; // 17
+        for (int i = 0; i < NormalBeforeQuota; i++)
+        {
+            executionOrder[HighBurstCount + i].Priority.ShouldBe(Models.CrdtCommandPriority.Normal);
+            executionOrder[HighBurstCount + i].Index.ShouldBe(i);
+        }
+
+        executionOrder[32].Priority.ShouldBe(Models.CrdtCommandPriority.Low);
+        executionOrder[32].Index.ShouldBe(0);
+
+        for (int i = NormalBeforeQuota; i < NormalBurstCount; i++)
+        {
+            var pos = HighBurstCount + 1 + i;
+            executionOrder[pos].Priority.ShouldBe(Models.CrdtCommandPriority.Normal);
+            executionOrder[pos].Index.ShouldBe(i);
+        }
+
+        // 3. The remaining 4,999 Low-priority commands execute in FIFO order afterwards without starvation
+        for (int i = 1; i < LowBacklogCount; i++)
+        {
+            executionOrder[HighBurstCount + NormalBurstCount + i].Priority.ShouldBe(Models.CrdtCommandPriority.Low);
+            executionOrder[HighBurstCount + NormalBurstCount + i].Index.ShouldBe(i);
+        }
+    }
+
+    [IntegrationFact]
+    public async Task DocumentCommandStripePool_20000ConcurrentOperationsAcrossShardsAndDocuments_CompletesWithZeroDeadlocksOrRaceConditions()
+    {
+        // Arrange
+        var serviceProvider = BuildNode("Replica1", services =>
+        {
+            services.AddSingleton<Ama.CRDT.Services.Providers.IShardIdProvider, MultiShardConcurrencyProvider>();
+        });
+
+        var scopeManager = serviceProvider.GetRequiredService<DistributedCrdtScopeManager>();
+        var scope = scopeManager.GetOrCreateScope("Replica1");
+        var orchestrator = scope.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
+        var dvvManager = scope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
+
+        await orchestrator.InitializeAsync(CancellationToken.None);
+
+        const int ShardCount = 8;
+        const int DocsPerShard = 5;
+        const int TotalDocs = ShardCount * DocsPerShard; // 40 documents across 8 shards
+        const int OpsPerDoc = 500; // 40 * 500 = 20,000 operations
+
+        for (int d = 0; d < TotalDocs; d++)
+        {
+            await orchestrator.CreateDocumentAsync($"stress-doc-{d}", "concurrent-doc", CancellationToken.None);
+        }
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        // Act - Dispatch 20,000 concurrent operations across 40 documents and 8 shards
+        var workerTasks = Enumerable.Range(0, TotalDocs).Select(docIndex => Task.Run(async () =>
+        {
+            var docId = $"stress-doc-{docIndex}";
+            for (int op = 0; op < OpsPerDoc; op++)
+            {
+                var deliveryMode = op % 4 == 0
+                    ? Models.IntentDeliveryMode.Acknowledged
+                    : Models.IntentDeliveryMode.FireAndForget;
+
+                await orchestrator.ApplyIntentAsync<ConcurrencyTestState>(
+                    docId,
+                    new SetIntent($"v-{docIndex}-{op}"),
+                    nameof(ConcurrencyTestState.Data),
+                    deliveryMode,
+                    cts.Token);
+            }
+        }, cts.Token)).ToArray();
+
+        await Task.WhenAll(workerTasks).WaitAsync(cts.Token);
+        await orchestrator.FlushAsync(cts.Token);
+
+        // Assert - Each of the 8 shards processed exactly (DocsPerShard * OpsPerDoc) = 2,500 operations with contiguous DVV clocks and 0 gaps
+        var dvvSnapshot = await dvvManager.GetFullSnapshotAsync(cts.Token);
+        const long ExpectedOpsPerShard = DocsPerShard * OpsPerDoc;
+
+        for (int s = 0; s < ShardCount; s++)
+        {
+            var shardId = $"stress-shard-{s}";
+            dvvSnapshot.ShouldContainKey(shardId);
+            dvvSnapshot[shardId].Versions["Replica1"].ShouldBe(ExpectedOpsPerShard);
+            (dvvSnapshot[shardId].Dots.TryGetValue("Replica1", out var dots) ? dots.Count : 0).ShouldBe(0);
+        }
+    }
+
+    private sealed class PriorityPreemptionProbeTarget : IDocumentCommandTarget
+    {
+        private readonly Func<Models.PooledDocumentCommand, Task> handler;
+
+        public PriorityPreemptionProbeTarget(
+            string scopeReplicaId,
+            string shardId,
+            Func<Models.PooledDocumentCommand, Task> handler)
+        {
+            ScopeReplicaId = scopeReplicaId;
+            ShardId = shardId;
+            DocumentId = shardId;
+            this.handler = handler;
+        }
+
+        public string ScopeReplicaId { get; }
+
+        public string DocumentId { get; }
+
+        public string ShardId { get; }
+
+        public bool IsInitialized => true;
+
+        public ValueTask WaitForInitializationGateAsync() => ValueTask.CompletedTask;
+
+        public Task ExecuteCommandInternalAsync(Models.PooledDocumentCommand cmd) => handler(cmd);
+    }
+
+    private sealed class MultiShardConcurrencyProvider : Ama.CRDT.Services.Providers.IShardIdProvider
+    {
+        public string GetShardId<T>(CrdtDocument<T> document) where T : class
+        {
+            if (typeof(T) == typeof(Models.CrdtRegistryState) || document.Data is Models.CrdtRegistryState)
+            {
+                return Constants.SystemRegistryDocumentId;
+            }
+
+            if (document.Data is ConcurrencyTestState state && !string.IsNullOrEmpty(state.Id))
+            {
+                return ResolveShard(state.Id);
+            }
+
+            return "stress-shard-0";
+        }
+
+        public string GetShardId<T>(IComparable documentId) where T : class
+        {
+            if (typeof(T) == typeof(Models.CrdtRegistryState))
+            {
+                return Constants.SystemRegistryDocumentId;
+            }
+
+            return ResolveShard(documentId?.ToString() ?? string.Empty);
+        }
+
+        public string GetShardId(IComparable documentId, Type documentType)
+        {
+            if (documentType == typeof(Models.CrdtRegistryState) || documentType == typeof(Models.CrdtRegistryEntry))
+            {
+                return Constants.SystemRegistryDocumentId;
+            }
+
+            return ResolveShard(documentId?.ToString() ?? string.Empty);
+        }
+
+        private static string ResolveShard(string docId)
+        {
+            if (string.Equals(docId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
+            {
+                return Constants.SystemRegistryDocumentId;
+            }
+
+            var dashIndex = docId.LastIndexOf('-');
+            if (dashIndex >= 0 && int.TryParse(docId.AsSpan(dashIndex + 1), out var num))
+            {
+                return $"stress-shard-{num % 8}";
+            }
+
+            return "stress-shard-0";
+        }
+    }
 }

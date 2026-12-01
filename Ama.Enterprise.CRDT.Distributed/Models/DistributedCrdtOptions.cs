@@ -20,6 +20,15 @@ public sealed class DistributedCrdtOptions
     public CrdtDocumentResidencyMode DefaultDocumentResidencyMode { get; set; } = CrdtDocumentResidencyMode.Unpacked;
 
     /// <summary>
+    /// Gets or sets the maximum number of <see cref="CrdtDocumentResidencyMode.PackedMetadata"/> and
+    /// <see cref="CrdtDocumentResidencyMode.FullySerialized"/> documents kept unpacked in the hot in-memory LRU cache.
+    /// When set to a value greater than 0, hot documents avoid repeated unpack/pack serialization overhead during bursts of reads and writes,
+    /// and are automatically packed back into pooled byte buffers when evicted as Least Recently Used.
+    /// Defaults to 0 (disabled, meaning packed documents pack immediately after every access). Must be non-negative.
+    /// </summary>
+    public int PackedDocumentLruCacheSize { get; set; } = 0;
+
+    /// <summary>
     /// Gets or sets the debouncing window in milliseconds for Active Sync broadcasts.
     /// When greater than 0, rapid successive operations are buffered and broadcasted as a single combined patch when the timer elapses.
     /// This prevents network broadcast storms and socket saturation under massive throughput loads (e.g., 5000+ ops/sec).
@@ -283,4 +292,34 @@ public sealed class DistributedCrdtOptions
     /// Defaults to true.
     /// </summary>
     public bool WatchAzureWebJobsShutdownFile { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the routine (soft) garbage collection mode executed at the end of every background maintenance cycle,
+    /// or when the managed heap fragmentation percentage exceeds <see cref="MaintenanceSoftGcFragmentationPercent"/>.
+    /// Defaults to <see cref="CrdtMaintenanceGcMode.None"/>.
+    /// </summary>
+    public CrdtMaintenanceGcMode MaintenanceSoftGcMode { get; set; } = CrdtMaintenanceGcMode.None;
+
+    /// <summary>
+    /// Gets or sets the managed heap fragmentation percentage (<c>GC.GetGCMemoryInfo().FragmentedBytes / HeapSizeBytes * 100</c>)
+    /// above which the configured <see cref="MaintenanceSoftGcMode"/> is triggered during a maintenance cycle to keep memory tight and ease defragmentation.
+    /// When set to 0, the soft GC mode (if not <see cref="CrdtMaintenanceGcMode.None"/>) runs at the end of every maintenance cycle.
+    /// Defaults to 0. Must be between 0 and 100.
+    /// </summary>
+    public int MaintenanceSoftGcFragmentationPercent { get; set; } = 0;
+
+    /// <summary>
+    /// Gets or sets the managed heap fragmentation percentage (<c>GC.GetGCMemoryInfo().FragmentedBytes / HeapSizeBytes * 100</c>)
+    /// above which an aggressive Generation 2 garbage collection is forced at the end of a maintenance cycle
+    /// to compact fragmented heaps and return uncommitted pages to the OS.
+    /// Defaults to 0 (disabled). Must be between 0 and 100.
+    /// </summary>
+    public int MaintenanceHardGcFragmentationPercent { get; set; } = 0;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether to compact the Large Object Heap (LOH) and small object heaps
+    /// when a hard Generation 2 garbage collection is triggered by the maintenance service.
+    /// Defaults to true.
+    /// </summary>
+    public bool MaintenanceCompactLohOnHardGc { get; set; } = true;
 }

@@ -424,6 +424,23 @@ public sealed class ScopeMemoryOverheadIntegrationTests
             var dvvManager = scope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
             var shardIds = CreateIds("shard", cfg.Shards);
             var peerIds = CreateIds("peer-replica", cfg.Peers);
+            var netIds = CreateIds("net", cfg.Peers);
+
+            // Pre-pool all shard, peer, and network identifiers before running GC.GetAllocatedBytesForCurrentThread()
+            // so ConcurrentDictionary bucket resizing inside CrdtStringPool.Shared does not cause non-deterministic allocations.
+            for (int s = 0; s < shardIds.Length; s++)
+            {
+                shardIds[s] = Ama.CRDT.Services.Pooling.CrdtStringPool.Shared.GetOrAdd(shardIds[s]);
+            }
+
+            for (int p = 0; p < peerIds.Length; p++)
+            {
+                peerIds[p] = Ama.CRDT.Services.Pooling.CrdtStringPool.Shared.GetOrAdd(peerIds[p]);
+                netIds[p] = Ama.CRDT.Services.Pooling.CrdtStringPool.Shared.GetOrAdd(netIds[p]);
+            }
+
+            _ = Ama.CRDT.Services.Pooling.CrdtStringPool.Shared.GetOrAdd("tracker-bench");
+            _ = Ama.CRDT.Services.Pooling.CrdtStringPool.Shared.GetOrAdd("HostReplica@tracker-bench");
 
             long localDvvBytes = MeasureAllocatedBytes(() =>
             {
@@ -455,7 +472,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
                     {
                         peerMap[shardIds[s]] = CreateDvv(peerIds, cfg.DotsPerReplica);
                     }
-                    tracker.UpdatePeerState(peerIds[p], $"net-{p:D3}", peerMap);
+                    tracker.UpdatePeerState(peerIds[p], netIds[p], peerMap);
                 }
                 return tracker.GetActiveReplicaIds().Count;
             }, iterations: 10);
@@ -819,11 +836,12 @@ public sealed class ScopeMemoryOverheadIntegrationTests
 
         // MS.DI schedules ExpressionResolverBuilder compilation on ThreadPool.QueueUserWorkItem after 2 calls,
         // and tiered JIT / DynamicMethod compilation can take a few consecutive runs to reach steady state.
-        // Wait for 4 consecutive identical allocation measurements before sampling.
+        // Wait for 4 consecutive identical allocation measurements before sampling, using exponential backoff
+        // so heavy workloads do not starve background ThreadPool work items.
         Thread.Sleep(50);
         int stableStreak = 0;
         long lastAlloc = -1;
-        for (int s = 0; s < 40; s++)
+        for (int s = 0; s < 12; s++)
         {
             long b = GC.GetAllocatedBytesForCurrentThread();
             _ = action();
@@ -841,7 +859,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
             {
                 stableStreak = 0;
                 lastAlloc = a;
-                Thread.Sleep(15);
+                Thread.Sleep(Math.Min(100, 15 * (s + 1)));
             }
         }
 

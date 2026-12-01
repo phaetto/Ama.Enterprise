@@ -1,6 +1,7 @@
 namespace Ama.Enterprise.CRDT.Distributed.Services.Storage;
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
 using System.Threading;
@@ -12,6 +13,7 @@ using Ama.CRDT.Services.Versioning;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
+using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 using Ama.Enterprise.CRDT.Distributed.Services.Documents;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
@@ -24,13 +26,14 @@ using Microsoft.Extensions.Options;
 /// Ensures the active IJournalManager utilizes the shared registered storage backend implicitly.
 /// Intercepts operations to reactively enforce strict size-based trimming bounds seamlessly preventing IO blocks natively.
 /// </summary>
-internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposable
+internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDocumentCommandTarget, IDisposable
 {
     private readonly IDistributedCrdtStorage storage;
     private readonly IOptions<DistributedCrdtOptions> options;
     private readonly IServiceProvider serviceProvider;
     private readonly ILogger<StorageJournalForwarder> logger;
     private readonly CrdtTrimCoordinator trimCoordinator;
+    private readonly string scopeReplicaId;
     
     private readonly Meter meter;
     private readonly Counter<long> appendedOperationsCounter;
@@ -38,10 +41,27 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
     private readonly Counter<long> trimFailuresCounter;
     private readonly Counter<long> backpressureBlocksCounter;
 
+    private readonly ConcurrentDictionary<string, byte> observedJournalShardIds = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, long>> observedMaxShardClocks = new(StringComparer.Ordinal);
     private long estimatedJournalCount;
     private int isTrimming;
     private int activeHardTrims;
     private CancellationTokenSource? softTrimCts;
+
+    /// <inheritdoc />
+    string IDocumentCommandTarget.ScopeReplicaId => this.scopeReplicaId;
+
+    /// <inheritdoc />
+    string IDocumentCommandTarget.DocumentId => Constants.SystemRegistryDocumentId;
+
+    /// <inheritdoc />
+    string IDocumentCommandTarget.ShardId => Constants.SystemRegistryDocumentId;
+
+    /// <inheritdoc />
+    bool IDocumentCommandTarget.IsInitialized => true;
+
+    /// <inheritdoc />
+    ValueTask IDocumentCommandTarget.WaitForInitializationGateAsync() => ValueTask.CompletedTask;
 
     public StorageJournalForwarder(
         IDistributedCrdtStorage storage,
@@ -56,6 +76,12 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         this.serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
         this.trimCoordinator = trimCoordinator ?? this.serviceProvider.GetService<CrdtTrimCoordinator>() ?? new CrdtTrimCoordinator();
+
+        var scopeContext = this.serviceProvider.GetService<CrdtScopeContext>();
+        var replicaContext = this.serviceProvider.GetService<ReplicaContext>();
+        this.scopeReplicaId = !string.IsNullOrWhiteSpace(scopeContext?.ReplicaId)
+            ? scopeContext.ReplicaId
+            : (replicaContext?.ReplicaId ?? "default-scope");
         
         this.meter = meterFactory?.Create("Ama.Enterprise.CRDT.Distributed.StorageJournalForwarder") ?? new Meter("Ama.Enterprise.CRDT.Distributed.StorageJournalForwarder");
         this.appendedOperationsCounter = this.meter.CreateCounter<long>("crdt.journal.forwarded_operations", "operations", "Total operations effectively forwarded towards explicit backend configurations naturally");
@@ -74,6 +100,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
 
                 foreach (var shardId in shardIds)
                 {
+                    this.observedJournalShardIds.TryAdd(shardId, 0);
                     totalCount += await this.storage.GetJournalCountAsync(shardId, CancellationToken.None).ConfigureAwait(false);
                 }
                 
@@ -104,6 +131,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
             throw new ArgumentException("Document ID cannot be null or empty.", nameof(documentId));
         }
 
+        this.TrackObservedShardIds(operations);
         this.storage.Append(documentId, operations);
         this.appendedOperationsCounter.Add(operations.Count, new KeyValuePair<string, object?>("document_id", docIdString));
         
@@ -128,19 +156,20 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
             throw new ArgumentException("Document ID cannot be null or empty.", nameof(documentId));
         }
 
+        this.TrackObservedShardIds(operations);
         await this.storage.AppendAsync(documentId, operations, cancellationToken).ConfigureAwait(false);
         this.appendedOperationsCounter.Add(operations.Count, new KeyValuePair<string, object?>("document_id", docIdString));
         
-        var shouldInlineHardTrim = this.EvaluateTriggers(operations.Count);
-        if (shouldInlineHardTrim && !this.IsHoldingAnyShardLock())
+        var shouldHardTrim = this.EvaluateTriggers(operations.Count);
+        if (shouldHardTrim)
         {
             this.backpressureBlocksCounter.Add(1);
-            await this.ExecuteHardTrimInlineAsync(cancellationToken).ConfigureAwait(false);
+            await this.EnqueueAndWaitHardTrimCommandAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
     /// <summary>
-    /// Evaluates whether the hard journal threshold has been reached after a shard lock is released and executes an inline hard trim to apply synchronous backpressure on the command stripe worker.
+    /// Evaluates whether the hard journal threshold has been reached and enqueues a high-priority hard trim command to apply backpressure.
     /// </summary>
     internal async Task WaitIfHardThresholdExceededAsync(int appendedCount, CancellationToken cancellationToken = default)
     {
@@ -150,10 +179,10 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
             return;
         }
 
-        if (Volatile.Read(ref this.estimatedJournalCount) >= hardThreshold && !this.IsHoldingAnyShardLock())
+        if (Volatile.Read(ref this.estimatedJournalCount) >= hardThreshold)
         {
             this.backpressureBlocksCounter.Add(1);
-            await this.ExecuteHardTrimInlineAsync(cancellationToken).ConfigureAwait(false);
+            await this.EnqueueAndWaitHardTrimCommandAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -162,6 +191,24 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
 
     public IAsyncEnumerable<JournaledOperation> GetOperationsByDotsAsync(string shardId, string originReplicaId, IEnumerable<long> shardClocks, CancellationToken cancellationToken = default) 
         => this.storage.GetOperationsByDotsAsync(shardId, originReplicaId, shardClocks, cancellationToken);
+
+    /// <inheritdoc />
+    async Task IDocumentCommandTarget.ExecuteCommandInternalAsync(PooledDocumentCommand cmd)
+    {
+        ArgumentNullException.ThrowIfNull(cmd);
+
+        if (cmd.Type == DocumentCommandType.TrimJournal)
+        {
+            if (cmd.EffectivePriority == CrdtCommandPriority.High)
+            {
+                await this.ExecuteHardTrimCommandInternalAsync(cmd.CancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await this.ExecuteSoftTrimCommandInternalAsync().ConfigureAwait(false);
+            }
+        }
+    }
 
     public void Dispose()
     {
@@ -175,14 +222,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         if (shouldHardTrim)
         {
             this.backpressureBlocksCounter.Add(1);
-            if (!this.IsHoldingAnyShardLock())
-            {
-                this.ExecuteHardTrimInlineAsync(CancellationToken.None).GetAwaiter().GetResult();
-            }
-            else
-            {
-                this.TryScheduleBackgroundHardTrim();
-            }
+            this.EnqueueAndWaitHardTrimCommandAsync(CancellationToken.None).GetAwaiter().GetResult();
         }
     }
 
@@ -204,13 +244,6 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         if (isHard)
         {
             this.CancelSoftTrim();
-
-            if (this.IsHoldingAnyShardLock())
-            {
-                this.TryScheduleBackgroundHardTrim();
-                return false;
-            }
-
             return true;
         }
 
@@ -238,28 +271,6 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         return false;
     }
 
-    private bool IsHoldingAnyShardLock()
-    {
-        var vvm = this.serviceProvider.GetService<IShardVersionVectorManager>();
-        return vvm != null && vvm.IsCurrentContextHoldingAnyShardLock();
-    }
-
-    private void TryScheduleBackgroundHardTrim()
-    {
-        if (Volatile.Read(ref this.activeHardTrims) == 0 && Interlocked.CompareExchange(ref this.isTrimming, 1, 0) == 0)
-        {
-            if (Volatile.Read(ref this.activeHardTrims) > 0)
-            {
-                Interlocked.Exchange(ref this.isTrimming, 0);
-            }
-            else
-            {
-                this.CancelSoftTrim();
-                this.StartBackgroundHardTrim();
-            }
-        }
-    }
-
     private void CancelSoftTrim()
     {
         var currentCts = Interlocked.Exchange(ref this.softTrimCts, null);
@@ -277,57 +288,77 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         }
     }
 
-    private void StartBackgroundHardTrim()
+    private async Task EnqueueAndWaitHardTrimCommandAsync(CancellationToken cancellationToken)
     {
-        _ = Task.Run(async () =>
+        this.CancelSoftTrim();
+
+        var stripePool = this.serviceProvider.GetService<IDocumentCommandStripePool>();
+        if (stripePool == null || stripePool.IsCurrentThreadProcessingTarget(this))
         {
-            try
-            {
-                await this.ExecuteHardTrimInlineAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            finally
-            {
-                Interlocked.Exchange(ref this.isTrimming, 0);
-                this.ReevaluateThresholdAfterTrimCompletion();
-            }
-        }, CancellationToken.None);
+            await this.ExecuteHardTrimCommandInternalAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var cmd = stripePool.RentCommand();
+        cmd.Target = this;
+        cmd.Type = DocumentCommandType.TrimJournal;
+        cmd.PriorityOverride = CrdtCommandPriority.High;
+        cmd.CancellationToken = cancellationToken;
+
+        try
+        {
+            await stripePool.EnqueueAndWaitAsync(cmd, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            stripePool.ReturnCommand(cmd);
+        }
     }
 
-    private async Task ExecuteHardTrimInlineAsync(CancellationToken cancellationToken)
+    private async Task ExecuteHardTrimCommandInternalAsync(CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref this.activeHardTrims);
         try
         {
             this.CancelSoftTrim();
 
-            // Wait on the node-wide lock to ensure only one hard trim happens at a time across all active threads on this node
-            await this.trimCoordinator.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            var hardThreshold = this.options.Value.JournalHardTrimThreshold;
+
+            while (!cancellationToken.IsCancellationRequested)
             {
-                var hardThreshold = this.options.Value.JournalHardTrimThreshold;
-                
-                // Double-check if the count is still above threshold since another queued thread might have just trimmed it
-                if (hardThreshold > 0 && Volatile.Read(ref this.estimatedJournalCount) < hardThreshold)
+                // Wait on the node-wide lock to ensure only one hard trim happens at a time across all active threads on this node
+                await this.trimCoordinator.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
                 {
+                    // Double-check if the count is still above threshold since another queued thread might have just trimmed it
+                    if (hardThreshold > 0 && Volatile.Read(ref this.estimatedJournalCount) < hardThreshold)
+                    {
+                        return;
+                    }
+
+                    await this.ExecuteAggressiveTrimAsync(cancellationToken).ConfigureAwait(false);
+
+                    if (hardThreshold <= 0 || Volatile.Read(ref this.estimatedJournalCount) < hardThreshold)
+                    {
+                        return;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Caller cancelled, propagate safely natively
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogError(ex, "Failed to execute high-priority hard journal trim command.");
+                    this.TrackTrimFailure();
+                    Interlocked.Exchange(ref this.estimatedJournalCount, 0);
                     return;
                 }
-
-                await this.ExecuteAggressiveTrimAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Caller cancelled, propagate safely natively
-                throw;
-            }
-            catch (Exception ex)
-            {
-                this.logger.LogError(ex, "Failed to execute inline aggressive journal trim.");
-                this.TrackTrimFailure();
-                Interlocked.Exchange(ref this.estimatedJournalCount, 0);
-            }
-            finally
-            {
-                this.trimCoordinator.Release();
+                finally
+                {
+                    this.trimCoordinator.Release();
+                }
             }
         }
         finally
@@ -337,58 +368,134 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         }
     }
 
+    private void TrackObservedShardIds(IReadOnlyList<CrdtOperation> operations)
+    {
+        for (int i = 0; i < operations.Count; i++)
+        {
+            var op = operations[i];
+            var shardId = op.ShardId;
+            if (!string.IsNullOrWhiteSpace(shardId))
+            {
+                this.observedJournalShardIds.TryAdd(shardId, 0);
+
+                if (!string.IsNullOrWhiteSpace(op.ReplicaId))
+                {
+                    var clock = op.ShardClock > 0 ? op.ShardClock : op.Clock;
+                    if (clock > 0)
+                    {
+                        var replicaClocks = this.observedMaxShardClocks.GetOrAdd(
+                            shardId,
+                            static _ => new ConcurrentDictionary<string, long>(StringComparer.Ordinal));
+                        replicaClocks.AddOrUpdate(
+                            op.ReplicaId,
+                            static (_, newClock) => newClock,
+                            static (_, existing, newClock) => Math.Max(existing, newClock),
+                            clock);
+                    }
+                }
+            }
+        }
+    }
+
     private void StartBackgroundSoftTrim()
     {
         var cts = new CancellationTokenSource();
         this.softTrimCts = cts;
 
-        _ = Task.Run(async () =>
+        var stripePool = this.serviceProvider.GetService<IDocumentCommandStripePool>();
+        if (stripePool != null)
         {
-            try
+            var cmd = stripePool.RentCommand();
+            cmd.Target = this;
+            cmd.Type = DocumentCommandType.TrimJournal;
+            cmd.PriorityOverride = CrdtCommandPriority.Normal;
+            cmd.IsFireAndForget = true;
+            cmd.CancellationToken = CancellationToken.None;
+
+            if (stripePool.TryEnqueueFireAndForget(cmd))
             {
-                // Wait for node-wide lock, but respect cancellation if a hard trim preempts us and needs to jump the queue
-                await this.trimCoordinator.WaitAsync(cts.Token).ConfigureAwait(false);
+                return;
+            }
+
+            _ = Task.Run(async () =>
+            {
                 try
                 {
-                    if (cts.Token.IsCancellationRequested)
-                    {
-                        return;
-                    }
-
-                    await this.ExecuteAggressiveTrimAsync(cts.Token).ConfigureAwait(false);
+                    await stripePool.EnqueueFireAndForgetAsync(cmd, CancellationToken.None).ConfigureAwait(false);
                 }
-                finally
+                catch
                 {
-                    this.trimCoordinator.Release();
+                    stripePool.ReturnCommand(cmd);
+                    await this.ExecuteSoftTrimCommandInternalAsync().ConfigureAwait(false);
                 }
-            }
-            catch (OperationCanceledException)
+            }, CancellationToken.None);
+            return;
+        }
+
+        _ = Task.Run(() => this.ExecuteSoftTrimCommandInternalAsync(), CancellationToken.None);
+    }
+
+    private async Task ExecuteSoftTrimCommandInternalAsync()
+    {
+        var cts = Volatile.Read(ref this.softTrimCts);
+        try
+        {
+            if (cts == null || cts.IsCancellationRequested || Volatile.Read(ref this.activeHardTrims) > 0)
             {
-                // Soft trim was cancelled and preempted by an inline hard trim. Expected behavior.
+                return;
             }
-            catch (ObjectDisposedException)
+
+            // Wait for node-wide lock, but respect cancellation if a hard trim preempts us and needs to jump the queue
+            await this.trimCoordinator.WaitAsync(cts.Token).ConfigureAwait(false);
+            try
             {
-                // Ignored natively during shutdown
-            }
-            catch (Exception ex)
-            {
-                this.logger.LogError(ex, "Failed to execute background soft journal trim.");
-                this.TrackTrimFailure();
-                Interlocked.Exchange(ref this.estimatedJournalCount, 0);
+                if (cts.Token.IsCancellationRequested || Volatile.Read(ref this.activeHardTrims) > 0)
+                {
+                    return;
+                }
+
+                var softThreshold = this.options.Value.JournalSoftTrimThreshold;
+                if (softThreshold > 0 && Volatile.Read(ref this.estimatedJournalCount) < softThreshold)
+                {
+                    return;
+                }
+
+                await this.ExecuteAggressiveTrimAsync(cts.Token).ConfigureAwait(false);
             }
             finally
             {
-                Interlocked.Exchange(ref this.isTrimming, 0);
-                
+                this.trimCoordinator.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Soft trim was cancelled and preempted by an inline hard trim. Expected behavior.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Ignored natively during shutdown
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogError(ex, "Failed to execute normal-priority soft journal trim command.");
+            this.TrackTrimFailure();
+            Interlocked.Exchange(ref this.estimatedJournalCount, 0);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref this.isTrimming, 0);
+            
+            if (cts != null)
+            {
                 var oldCts = Interlocked.CompareExchange(ref this.softTrimCts, null, cts);
                 if (oldCts == cts)
                 {
                     cts.Dispose();
                 }
-
-                this.ReevaluateThresholdAfterTrimCompletion();
             }
-        }, CancellationToken.None);
+
+            this.ReevaluateThresholdAfterTrimCompletion();
+        }
     }
 
     private void ReevaluateThresholdAfterTrimCompletion()
@@ -397,22 +504,12 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         var hardThreshold = this.options.Value.JournalHardTrimThreshold;
         var currentCount = Volatile.Read(ref this.estimatedJournalCount);
 
-        if (hardThreshold > 0 && currentCount >= hardThreshold)
-        {
-            if (Volatile.Read(ref this.activeHardTrims) == 0 && Interlocked.CompareExchange(ref this.isTrimming, 1, 0) == 0)
-            {
-                if (Volatile.Read(ref this.activeHardTrims) > 0)
-                {
-                    Interlocked.Exchange(ref this.isTrimming, 0);
-                }
-                else
-                {
-                    this.CancelSoftTrim();
-                    this.StartBackgroundHardTrim();
-                }
-            }
-        }
-        else if (softThreshold > 0 && currentCount >= softThreshold && Volatile.Read(ref this.activeHardTrims) == 0)
+        // Hard threshold trims are always executed inline by the appending stripe worker to apply backpressure.
+        // Only schedule a background soft trim when the journal is above the soft threshold and below the hard threshold.
+        if (softThreshold > 0 &&
+            currentCount >= softThreshold &&
+            (hardThreshold <= 0 || currentCount < hardThreshold) &&
+            Volatile.Read(ref this.activeHardTrims) == 0)
         {
             if (Interlocked.CompareExchange(ref this.isTrimming, 1, 0) == 0)
             {
@@ -437,12 +534,22 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         var syncService = this.serviceProvider.GetService<IVersionVectorSyncService>();
 
         var safelyPersistedMap = versionVectorManager.GetFullSnapshot();
+        MergeActiveDocumentVersionVectors(orchestrator, safelyPersistedMap, this.observedJournalShardIds.Keys, this.observedMaxShardClocks);
 
-        await CrdtCheckpointService.CheckpointActiveDocumentsInBatchesAsync(
-            this.storage,
-            orchestrator,
-            cancellationToken,
-            safelyPersistedMap).ConfigureAwait(false);
+        var isMemoryStorage = this.storage is MemoryCrdtStorage
+            || (this.storage is BufferedDistributedCrdtStorageDecorator decorator && decorator.InnerStorage is MemoryCrdtStorage);
+
+        // When backed purely by ephemeral MemoryCrdtStorage, live documents are already resident in RAM inside
+        // CrdtDocumentOrchestrator. Serializing all active documents into byte[] arrays inside MemoryCrdtStorage
+        // during an inline journal trim only stalls stripe workers and duplicates the heap in memory.
+        if (!isMemoryStorage)
+        {
+            await CrdtCheckpointService.CheckpointActiveDocumentsInBatchesAsync(
+                this.storage,
+                orchestrator,
+                cancellationToken,
+                safelyPersistedMap).ConfigureAwait(false);
+        }
 
         if (this.storage is BufferedDistributedCrdtStorageDecorator bufferedDecorator)
         {
@@ -457,8 +564,6 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
             }
         }
 
-        var isMemoryStorage = this.storage is MemoryCrdtStorage
-            || (this.storage is BufferedDistributedCrdtStorageDecorator decorator && decorator.InnerStorage is MemoryCrdtStorage);
         if (!isMemoryStorage)
         {
             await this.storage.SaveShardVersionVectorMapAsync(replicaContext.ReplicaId, safelyPersistedMap, cancellationToken).ConfigureAwait(false);
@@ -471,9 +576,11 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         var isThresholdExceeded = (softThreshold > 0 && countBeforeUpdate >= softThreshold) ||
                                   (hardThreshold > 0 && countBeforeUpdate >= hardThreshold);
 
+        var trimmedShards = new HashSet<string>(StringComparer.Ordinal);
         long remainingCount = 0;
         foreach (var shardKvp in safelyPersistedMap)
         {
+            trimmedShards.Add(shardKvp.Key);
             IReadOnlyDictionary<string, long> trimVector = shardKvp.Value.Versions.AsReadOnly();
 
             // Prefer trimming up to the Cluster Global Minimum Version Vector (GMVV) when peers are known
@@ -501,6 +608,18 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
             remainingCount += shardJournalCount;
         }
 
+        // Refresh the latest shard DVV snapshot to catch any shards that were registered or advanced while checkpointing/trimming
+        var latestMap = versionVectorManager.GetFullSnapshot();
+        MergeActiveDocumentVersionVectors(orchestrator, latestMap, this.observedJournalShardIds.Keys, this.observedMaxShardClocks);
+
+        foreach (var latestKvp in latestMap)
+        {
+            if (trimmedShards.Add(latestKvp.Key))
+            {
+                remainingCount += await this.storage.GetJournalCountAsync(latestKvp.Key, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         // If the total journal size across all shards still exceeds the configured soft or hard threshold after GMVV trimming
         // (for example, under hot operation bursts where peer DVV gossip lags behind local checkpointing),
         // force a trim up to the local checkpointed version vectors so the journal does not stay permanently above threshold.
@@ -509,7 +628,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
              (hardThreshold > 0 && remainingCount >= hardThreshold)))
         {
             remainingCount = 0;
-            foreach (var shardKvp in safelyPersistedMap)
+            foreach (var shardKvp in latestMap)
             {
                 if (shardKvp.Value.Versions.Count > 0)
                 {
@@ -520,49 +639,109 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
             }
         }
 
-        Interlocked.Exchange(ref this.estimatedJournalCount, remainingCount);
+        // Atomically account for any operations appended concurrently while ExecuteAggressiveTrimAsync was running
+        var currentTotal = Volatile.Read(ref this.estimatedJournalCount);
+        var concurrentAdditions = Math.Max(0L, currentTotal - countBeforeUpdate);
+        var newEstimatedCount = remainingCount + concurrentAdditions;
+
+        if (isThresholdExceeded && newEstimatedCount >= countBeforeUpdate && concurrentAdditions == 0)
+        {
+            // Guard against re-triggering ReevaluateThresholdAfterTrimCompletion in an infinite loop
+            // if a custom storage engine left residual entries that could not be trimmed further in this pass.
+            newEstimatedCount = 0;
+        }
+
+        Interlocked.Exchange(ref this.estimatedJournalCount, newEstimatedCount);
         
         this.aggressiveTrimsCounter.Add(1, new KeyValuePair<string, object?>("replica_id", replicaContext.ReplicaId));
 
-        var thresholdUsed = (softThreshold > 0 && countBeforeUpdate >= softThreshold) 
+        var thresholdUsed = (softThreshold > 0 && countBeforeUpdate >= softThreshold && (hardThreshold <= 0 || countBeforeUpdate < hardThreshold))
             ? softThreshold 
             : hardThreshold;
 
-        this.logger.LogWarning("[{ReplicaId}] Journal dynamically crossed threshold ({Threshold}). Executed immediate aggressive trim offloading sync to snapshots.", replicaContext.ReplicaId, thresholdUsed);
+        this.logger.LogWarning("[{ReplicaId}] Journal crossed threshold ({Threshold}). Executed immediate trim offloading sync to snapshots.", replicaContext.ReplicaId, thresholdUsed);
     }
 
-    private static void MergeRegistryVersionVector(
-        IDistributedCrdtDocument<CrdtRegistryState> registryDoc,
-        ShardVersionVectorMap safelyPersistedMap)
+    private static void MergeActiveDocumentVersionVectors(
+        ICrdtDocumentOrchestrator orchestrator,
+        ShardVersionVectorMap map,
+        IEnumerable<string> observedShards,
+        ConcurrentDictionary<string, ConcurrentDictionary<string, long>> observedClocks)
     {
-        var shardId = registryDoc.ShardId;
-        if (string.IsNullOrWhiteSpace(shardId))
+        if (orchestrator.Registry != null)
         {
-            return;
+            CrdtCheckpointService.MergeRegistryVersionVector(orchestrator.Registry, map);
         }
 
-        var fullRegistryDoc = registryDoc.ReadFullDocument();
-        if (fullRegistryDoc.Metadata?.VersionVector == null || fullRegistryDoc.Metadata.VersionVector.Count == 0)
-        {
-            return;
-        }
+        Dictionary<string, long>? maxVersionsAcrossAllDocs = null;
 
-        var mergedDvv = safelyPersistedMap.TryGetValue(shardId, out var existing)
-            ? existing
-            : new DottedVersionVector();
-
-        foreach (var kvp in fullRegistryDoc.Metadata.VersionVector)
+        void RecordMaxVersion(string replicaId, long clock)
         {
-            if (kvp.Value > 0 &&
-                (!mergedDvv.Versions.TryGetValue(kvp.Key, out var currentVer) || kvp.Value > currentVer))
+            if (clock <= 0 || string.IsNullOrWhiteSpace(replicaId))
             {
-                mergedDvv.Versions[kvp.Key] = kvp.Value;
+                return;
+            }
+
+            maxVersionsAcrossAllDocs ??= new Dictionary<string, long>(StringComparer.Ordinal);
+            if (!maxVersionsAcrossAllDocs.TryGetValue(replicaId, out var maxVer) || clock > maxVer)
+            {
+                maxVersionsAcrossAllDocs[replicaId] = clock;
             }
         }
 
-        if (mergedDvv.Versions.Count > 0)
+        foreach (var shardKvp in observedClocks)
         {
-            safelyPersistedMap[shardId] = mergedDvv;
+            if (string.IsNullOrWhiteSpace(shardKvp.Key))
+            {
+                continue;
+            }
+
+            if (!map.TryGetValue(shardKvp.Key, out var shardDvv))
+            {
+                shardDvv = new DottedVersionVector();
+                map[shardKvp.Key] = shardDvv;
+            }
+
+            foreach (var verKvp in shardKvp.Value)
+            {
+                if (verKvp.Value > 0 &&
+                    (!shardDvv.Versions.TryGetValue(verKvp.Key, out var current) || verKvp.Value > current))
+                {
+                    shardDvv.Versions[verKvp.Key] = verKvp.Value;
+                }
+
+                RecordMaxVersion(verKvp.Key, verKvp.Value);
+            }
+        }
+
+        foreach (var shardDvv in map.Values)
+        {
+            foreach (var verKvp in shardDvv.Versions)
+            {
+                RecordMaxVersion(verKvp.Key, verKvp.Value);
+            }
+        }
+
+        foreach (var observedShardId in observedShards)
+        {
+            if (string.IsNullOrWhiteSpace(observedShardId))
+            {
+                continue;
+            }
+
+            if (!map.TryGetValue(observedShardId, out var shardDvv))
+            {
+                shardDvv = new DottedVersionVector();
+                map[observedShardId] = shardDvv;
+            }
+
+            if (shardDvv.Versions.Count == 0 && maxVersionsAcrossAllDocs != null)
+            {
+                foreach (var maxKvp in maxVersionsAcrossAllDocs)
+                {
+                    shardDvv.Versions[maxKvp.Key] = maxKvp.Value;
+                }
+            }
         }
     }
 

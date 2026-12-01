@@ -918,7 +918,14 @@ public sealed class LiveMigrationIntegrationTests
         await orchestratorPureV2.FlushAsync();
         await orchestratorMediatorV2.FlushAsync();
         await migrationManager.DrainAllAsync();
-        await Task.Delay(500);
+
+        // Wait for CrdtPatchBroadcaster on Pure V2 to broadcast over mesh-v2 and for Mediator V2 to apply the patches
+        await WaitUntilAsync(() =>
+        {
+            var exists = orchestratorMediatorV2.DocumentExistsAsync("v2-mesh-only-doc", "task-list-v2").AsTask().GetAwaiter().GetResult();
+            var localDoc = orchestratorMediatorV2.TryGetLocalDocument<ModernTaskListStateV2>("global-roadmap");
+            return exists && localDoc != null && localDoc.ReadData().Tasks.ContainsKey("milestone-v2-native");
+        }, TimeSpan.FromSeconds(10));
 
         // Verify Mediator V2 received the V2 gossip from Pure V2
         var mediatorV2Doc = await orchestratorMediatorV2.GetDocumentStateAsync<ModernTaskListStateV2>("global-roadmap");

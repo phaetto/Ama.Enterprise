@@ -249,6 +249,22 @@ internal sealed class DocumentFactory<TState> : IDocumentFactory where TState : 
             var rawShardIdProvider = DecoratedServiceProvider.GetRequiredService<IShardIdProvider>();
             ShardIdProvider = rawShardIdProvider as SystemRegistryShardIdProviderDecorator
                 ?? new SystemRegistryShardIdProviderDecorator(rawShardIdProvider);
+            IShardIdProvider? resolvedShardProvider = null;
+            foreach (var spCandidate in DecoratedServiceProvider.GetServices<IShardIdProvider>())
+            {
+                resolvedShardProvider = spCandidate;
+            }
+
+            resolvedShardProvider ??= DecoratedServiceProvider.GetRequiredService<IShardIdProvider>();
+            if (resolvedShardProvider is SystemRegistryShardIdProviderDecorator existingShardDecorator)
+            {
+                existingShardDecorator.EnsureInnerResolved(DecoratedServiceProvider);
+                ShardIdProvider = existingShardDecorator;
+            }
+            else
+            {
+                ShardIdProvider = new SystemRegistryShardIdProviderDecorator(resolvedShardProvider);
+            }
 
             DistributionManager = DecoratedServiceProvider.GetRequiredService<IShardDistributionManager>();
             CommandPipeline = DecoratedServiceProvider.GetRequiredService<IDocumentCommandPipeline>();

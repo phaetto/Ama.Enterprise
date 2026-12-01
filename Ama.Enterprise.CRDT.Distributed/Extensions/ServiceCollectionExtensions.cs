@@ -108,6 +108,12 @@ public static class ServiceCollectionExtensions
                 "WalFlushIntervalMilliseconds must be greater than zero.")
             .Validate(options => options.ShutdownTimeoutMilliseconds > 0,
                 "ShutdownTimeoutMilliseconds must be greater than zero.")
+            .Validate(options => options.MaintenanceSoftGcFragmentationPercent >= 0 && options.MaintenanceSoftGcFragmentationPercent <= 100,
+                "MaintenanceSoftGcFragmentationPercent must be between 0 and 100.")
+            .Validate(options => options.MaintenanceHardGcFragmentationPercent >= 0 && options.MaintenanceHardGcFragmentationPercent <= 100,
+                "MaintenanceHardGcFragmentationPercent must be between 0 and 100.")
+            .Validate(options => options.PackedDocumentLruCacheSize >= 0,
+                "PackedDocumentLruCacheSize cannot be negative.")
             .ValidateOnStart();
 
         services.AddCrdt()
@@ -142,11 +148,11 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<IDistributedCrdtTelemetry, DistributedCrdtTelemetry>();
         services.TryAddSingleton<IDocumentFactoryRegistry, DocumentFactoryRegistry>();
         services.TryAddSingleton<IDocumentCommandStripePool, DocumentCommandStripePool>();
-        services.TryAddSingleton<IOrchestratorCommandStripePool, OrchestratorCommandStripePool>();
         services.TryAddSingleton<IDistributedCrdtScopeFactory, DistributedCrdtScopeFactory>();
         services.TryAddSingleton<DistributedCrdtScopeManager>();
         services.TryAddSingleton<ICrdtShutdownCoordinator, CrdtShutdownCoordinator>();
         services.TryAddSingleton<ICrdtMemoryEstimator, CrdtMemoryEstimator>();
+        services.TryAddSingleton<ICrdtPackedBufferLruCache, CrdtPackedBufferLruCache>();
         services.TryAddSingleton<ICrdtRpcPayloadProcessor, CrdtRpcPayloadProcessor>();
         services.TryAddSingleton<ICrdtStateSyncPayloadProcessor, CrdtStateSyncPayloadProcessor>();
         services.TryAddSingleton<CrdtTrimCoordinator>();
@@ -170,6 +176,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ICrdtEvictionService, CrdtEvictionService>();
 
         DecorateSystemRegistryProviders(services);
+        DecorateCrdtPatcherWithSystemRegistryProviders(services);
         
         // Register topology and registry state observers
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IClusterStateObserver, OrchestratorClusterStateObserver>());
@@ -623,6 +630,40 @@ public static class ServiceCollectionExtensions
         {
             services.Remove(docIdProviderDescriptor);
             services.Add(ServiceDescriptor.Singleton<IDocumentIdProvider>(new SystemRegistryDocumentIdProviderDecorator(docIdProviderDescriptor)));
+        }
+    }
+
+    private static void DecorateCrdtPatcherWithSystemRegistryProviders(IServiceCollection services)
+    {
+        var patcherDescriptor = services.LastOrDefault(d => d.ServiceType == typeof(Ama.CRDT.Services.CrdtPatcher));
+        if (patcherDescriptor != null && patcherDescriptor.ImplementationFactory == null)
+        {
+            services.Remove(patcherDescriptor);
+            services.Add(new ServiceDescriptor(
+                typeof(Ama.CRDT.Services.CrdtPatcher),
+                sp =>
+                {
+                    var wrappedSp = sp is SystemRegistryServiceProvider ? sp : new SystemRegistryServiceProvider(sp);
+                    return ActivatorUtilities.CreateInstance<Ama.CRDT.Services.CrdtPatcher>(
+                        wrappedSp,
+                        wrappedSp.GetRequiredService<IShardIdProvider>());
+                },
+                patcherDescriptor.Lifetime));
+        }
+
+        var asyncPatcherDescriptor = services.LastOrDefault(d => d.ServiceType == typeof(Ama.CRDT.Services.IAsyncCrdtPatcher));
+        if (asyncPatcherDescriptor != null && asyncPatcherDescriptor.ImplementationFactory != null)
+        {
+            var innerFactory = asyncPatcherDescriptor.ImplementationFactory;
+            services.Remove(asyncPatcherDescriptor);
+            services.Add(new ServiceDescriptor(
+                typeof(Ama.CRDT.Services.IAsyncCrdtPatcher),
+                sp =>
+                {
+                    var wrappedSp = sp is SystemRegistryServiceProvider ? sp : new SystemRegistryServiceProvider(sp);
+                    return innerFactory(wrappedSp);
+                },
+                asyncPatcherDescriptor.Lifetime));
         }
     }
 }

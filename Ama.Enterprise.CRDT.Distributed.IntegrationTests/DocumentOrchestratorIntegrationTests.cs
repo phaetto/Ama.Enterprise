@@ -637,7 +637,7 @@ public sealed class DocumentOrchestratorIntegrationTests
         // Arrange
         var sp = BuildNode();
         var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
-        var stripePool = sp.GetRequiredService<IOrchestratorCommandStripePool>();
+        var stripePool = sp.GetRequiredService<IDocumentCommandStripePool>();
 
         stripePool.StripeCount.ShouldBeGreaterThanOrEqualTo(4);
 

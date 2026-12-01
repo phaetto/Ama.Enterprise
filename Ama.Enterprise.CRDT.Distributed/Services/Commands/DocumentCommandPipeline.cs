@@ -20,6 +20,13 @@ public sealed class DocumentCommandPipeline : IDocumentCommandPipeline, IDisposa
     public bool IsCurrentThreadPipelineProcessor => stripePool.IsCurrentThreadStripeProcessor;
 
     /// <inheritdoc />
+    public bool IsCurrentThreadProcessingTarget(IDocumentCommandTarget target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        return stripePool.IsCurrentThreadProcessingTarget(target);
+    }
+
+    /// <inheritdoc />
     public int PendingCommandCount => Math.Max(0, Volatile.Read(ref scopePendingCommandCount));
 
     /// <summary>

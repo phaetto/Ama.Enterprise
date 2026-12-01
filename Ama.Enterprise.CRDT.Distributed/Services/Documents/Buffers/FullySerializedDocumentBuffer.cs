@@ -11,11 +11,16 @@ using Ama.Enterprise.CRDT.Distributed.Models;
 /// <summary>
 /// In-memory document buffer that keeps the entire <see cref="CrdtDocument{TState}"/> serialized inside an in-place
 /// reusable <see cref="ArrayPool{T}"/> byte buffer to minimize managed heap objects and eliminate checkpoint serialization overhead.
+/// Supports optional O(1) LRU caching of the unpacked <see cref="CrdtDocument{TState}"/> for hot documents.
 /// </summary>
 /// <typeparam name="TState">The CRDT state model type.</typeparam>
-public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<TState> where TState : class, new()
+public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<TState>, ICrdtPackedBufferCacheable where TState : class, new()
 {
+    private readonly object bufferSyncRoot = new();
     private readonly ICrdtSerializer serializer;
+    private readonly ICrdtPackedBufferLruCache? lruCache;
+    private CrdtDocument<TState>? cachedDocument;
+    private bool isByteBufferDirty;
     private byte[]? rentedDocumentBuffer;
     private int documentLength;
     private bool isDisposed;
@@ -28,18 +33,24 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
     /// </summary>
     /// <param name="initialDocument">The initial CRDT document to serialize into the pooled buffer.</param>
     /// <param name="serializer">The CRDT serializer.</param>
-    public FullySerializedDocumentBuffer(CrdtDocument<TState> initialDocument, ICrdtSerializer serializer)
+    /// <param name="lruCache">Optional LRU cache to keep hot unpacked documents in memory.</param>
+    public FullySerializedDocumentBuffer(
+        CrdtDocument<TState> initialDocument,
+        ICrdtSerializer serializer,
+        ICrdtPackedBufferLruCache? lruCache = null)
     {
         ArgumentNullException.ThrowIfNull(initialDocument.Data);
         ArgumentNullException.ThrowIfNull(initialDocument.Metadata);
         this.serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
-        StoreFullDocument(initialDocument);
+        this.lruCache = lruCache is { Capacity: > 0 } ? lruCache : null;
+
+        var serialized = this.serializer.SerializeToBytes(initialDocument);
+        CopyIntoPooledBuffer(serialized);
     }
 
     /// <inheritdoc />
     public TState GetData()
     {
-        ObjectDisposedException.ThrowIf(isDisposed, this);
         var fullDoc = UnpackFullDocument();
         return fullDoc.Data!;
     }
@@ -47,53 +58,118 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
     /// <inheritdoc />
     public CrdtDocument<TState> UnpackFullDocument()
     {
-        ObjectDisposedException.ThrowIf(isDisposed, this);
+        CrdtDocument<TState> result;
+        var shouldTouchLru = false;
 
-        if (rentedDocumentBuffer == null || documentLength <= 0)
+        lock (bufferSyncRoot)
         {
-            throw new InvalidOperationException("The serialized document buffer is empty.");
+            ObjectDisposedException.ThrowIf(isDisposed, this);
+
+            if (cachedDocument.HasValue)
+            {
+                result = cachedDocument.Value;
+                shouldTouchLru = lruCache != null;
+            }
+            else
+            {
+                if (rentedDocumentBuffer == null || documentLength <= 0)
+                {
+                    throw new InvalidOperationException("The serialized document buffer is empty.");
+                }
+
+                var span = new ReadOnlySpan<byte>(rentedDocumentBuffer, 0, documentLength);
+                result = serializer.DeserializeFromBytes<CrdtDocument<TState>>(span);
+
+                if (lruCache != null)
+                {
+                    cachedDocument = result;
+                    isByteBufferDirty = false;
+                    shouldTouchLru = true;
+                }
+            }
         }
 
-        var span = new ReadOnlySpan<byte>(rentedDocumentBuffer, 0, documentLength);
-        return serializer.DeserializeFromBytes<CrdtDocument<TState>>(span);
+        if (shouldTouchLru)
+        {
+            lruCache!.Touch(this);
+        }
+
+        return result;
     }
 
     /// <inheritdoc />
     public void StoreFullDocument(CrdtDocument<TState> document)
     {
-        ObjectDisposedException.ThrowIf(isDisposed, this);
         ArgumentNullException.ThrowIfNull(document.Data);
         ArgumentNullException.ThrowIfNull(document.Metadata);
 
-        var serialized = serializer.SerializeToBytes(document);
-        CopyIntoPooledBuffer(serialized);
+        var shouldTouchLru = false;
+
+        lock (bufferSyncRoot)
+        {
+            ObjectDisposedException.ThrowIf(isDisposed, this);
+
+            if (lruCache != null)
+            {
+                cachedDocument = document;
+                isByteBufferDirty = true;
+                shouldTouchLru = true;
+            }
+            else
+            {
+                var serialized = serializer.SerializeToBytes(document);
+                CopyIntoPooledBuffer(serialized);
+            }
+        }
+
+        if (shouldTouchLru)
+        {
+            lruCache!.Touch(this);
+        }
     }
 
     /// <inheritdoc />
     public void StoreSerializedBytes(ReadOnlySpan<byte> serializedDocumentBytes)
     {
-        ObjectDisposedException.ThrowIf(isDisposed, this);
         if (serializedDocumentBytes.IsEmpty)
         {
             throw new ArgumentException("Serialized document bytes cannot be empty.", nameof(serializedDocumentBytes));
         }
 
-        CopyIntoPooledBuffer(serializedDocumentBytes);
+        lock (bufferSyncRoot)
+        {
+            ObjectDisposedException.ThrowIf(isDisposed, this);
+            cachedDocument = null;
+            isByteBufferDirty = false;
+            CopyIntoPooledBuffer(serializedDocumentBytes);
+        }
+
+        lruCache?.Remove(this);
     }
 
     /// <inheritdoc />
     public byte[] GetSerializedBytes()
     {
-        ObjectDisposedException.ThrowIf(isDisposed, this);
-
-        if (rentedDocumentBuffer == null || documentLength <= 0)
+        lock (bufferSyncRoot)
         {
-            return Array.Empty<byte>();
-        }
+            ObjectDisposedException.ThrowIf(isDisposed, this);
 
-        var copy = new byte[documentLength];
-        Buffer.BlockCopy(rentedDocumentBuffer, 0, copy, 0, documentLength);
-        return copy;
+            if (cachedDocument.HasValue && (isByteBufferDirty || rentedDocumentBuffer == null || documentLength <= 0))
+            {
+                var serialized = serializer.SerializeToBytes(cachedDocument.Value);
+                CopyIntoPooledBuffer(serialized);
+                isByteBufferDirty = false;
+            }
+
+            if (rentedDocumentBuffer == null || documentLength <= 0)
+            {
+                return Array.Empty<byte>();
+            }
+
+            var copy = new byte[documentLength];
+            Buffer.BlockCopy(rentedDocumentBuffer, 0, copy, 0, documentLength);
+            return copy;
+        }
     }
 
     /// <inheritdoc />
@@ -105,30 +181,86 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
         ShardVersionVectorMap shardDvv,
         IReadOnlyList<CrdtAotContext> aotContexts)
     {
-        ObjectDisposedException.ThrowIf(isDisposed, this);
         ArgumentNullException.ThrowIfNull(estimator);
 
-        return estimator.EstimateFullySerializedDocumentFootprint(
-            documentLength,
-            documentId,
-            shardId,
-            debounceBufferCapacity,
-            shardDvv,
-            rentedDocumentBuffer?.Length ?? 0);
+        lock (bufferSyncRoot)
+        {
+            ObjectDisposedException.ThrowIf(isDisposed, this);
+
+            if (cachedDocument.HasValue)
+            {
+                var unpackedFootprint = estimator.EstimateDocumentFootprint(
+                    cachedDocument.Value,
+                    documentId,
+                    shardId,
+                    debounceBufferCapacity,
+                    shardDvv,
+                    aotContexts);
+
+                if (rentedDocumentBuffer is { Length: > 0 })
+                {
+                    var bufferBytes = 24L + rentedDocumentBuffer.Length;
+                    return unpackedFootprint with
+                    {
+                        WholeDocumentBytes = unpackedFootprint.WholeDocumentBytes + bufferBytes
+                    };
+                }
+
+                return unpackedFootprint;
+            }
+
+            return estimator.EstimateFullySerializedDocumentFootprint(
+                documentLength,
+                documentId,
+                shardId,
+                debounceBufferCapacity,
+                shardDvv,
+                rentedDocumentBuffer?.Length ?? 0);
+        }
+    }
+
+    /// <inheritdoc />
+    public void EvictUnpackedFromLruCache()
+    {
+        lock (bufferSyncRoot)
+        {
+            if (isDisposed || !cachedDocument.HasValue)
+            {
+                return;
+            }
+
+            if (isByteBufferDirty || rentedDocumentBuffer == null || documentLength <= 0)
+            {
+                var serialized = serializer.SerializeToBytes(cachedDocument.Value);
+                CopyIntoPooledBuffer(serialized);
+                isByteBufferDirty = false;
+            }
+
+            cachedDocument = null;
+        }
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
-        if (isDisposed)
+        byte[]? bufferToReturn;
+
+        lock (bufferSyncRoot)
         {
-            return;
+            if (isDisposed)
+            {
+                return;
+            }
+
+            isDisposed = true;
+            cachedDocument = null;
+            isByteBufferDirty = false;
+            bufferToReturn = rentedDocumentBuffer;
+            rentedDocumentBuffer = null;
+            documentLength = 0;
         }
 
-        isDisposed = true;
-        var bufferToReturn = rentedDocumentBuffer;
-        rentedDocumentBuffer = null;
-        documentLength = 0;
+        lruCache?.Remove(this);
 
         if (bufferToReturn != null)
         {

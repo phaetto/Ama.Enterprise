@@ -36,6 +36,24 @@ public sealed class SystemRegistryDocumentIdProviderDecorator : IDocumentIdProvi
     {
         ArgumentNullException.ThrowIfNull(serviceProvider);
 
+        if (serviceProvider.GetService(typeof(IEnumerable<IDocumentIdProvider>)) is IEnumerable<IDocumentIdProvider> allProviders)
+        {
+            IDocumentIdProvider? latestCustom = null;
+            foreach (var candidate in allProviders)
+            {
+                if (!ReferenceEquals(candidate, this) && candidate is not SystemRegistryDocumentIdProviderDecorator)
+                {
+                    latestCustom = candidate;
+                }
+            }
+
+            if (latestCustom != null)
+            {
+                Volatile.Write(ref inner, latestCustom);
+                return;
+            }
+        }
+
         if (Volatile.Read(ref inner) != null || innerDescriptor == null)
         {
             return;
