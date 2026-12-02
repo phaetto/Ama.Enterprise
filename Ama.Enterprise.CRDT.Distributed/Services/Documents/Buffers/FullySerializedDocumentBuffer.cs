@@ -3,6 +3,7 @@ namespace Ama.Enterprise.CRDT.Distributed.Services.Documents.Buffers;
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Threading;
 using Ama.CRDT.Models;
 using Ama.CRDT.Models.Aot;
 using Ama.CRDT.Services.Serialization;
@@ -23,10 +24,17 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
     private bool isByteBufferDirty;
     private byte[]? rentedDocumentBuffer;
     private int documentLength;
+    private int lockDepth;
+    private int pinCount;
+    private long currentLruVersion;
+    private long pendingEvictionVersion;
     private bool isDisposed;
 
     /// <inheritdoc />
     public CrdtDocumentResidencyMode Mode => CrdtDocumentResidencyMode.FullySerialized;
+
+    /// <inheritdoc />
+    public bool IsPinned => Volatile.Read(ref pinCount) > 0;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="FullySerializedDocumentBuffer{TState}"/> class.
@@ -49,6 +57,72 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
     }
 
     /// <inheritdoc />
+    public void EnterLock()
+    {
+        Monitor.Enter(bufferSyncRoot);
+        lockDepth++;
+    }
+
+    /// <inheritdoc />
+    public void ExitLock()
+    {
+        var checkPostExitEviction = false;
+        try
+        {
+            if (--lockDepth == 0 && pinCount == 0)
+            {
+                DrainPendingEvictionUnderLock();
+                checkPostExitEviction = true;
+            }
+        }
+        finally
+        {
+            Monitor.Exit(bufferSyncRoot);
+        }
+
+        if (checkPostExitEviction)
+        {
+            var postExitPending = Volatile.Read(ref pendingEvictionVersion);
+            if (postExitPending > 0)
+            {
+                TryEvictFromLruCache(postExitPending);
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public void Pin()
+    {
+        EnterLock();
+        try
+        {
+            ObjectDisposedException.ThrowIf(isDisposed, this);
+            Interlocked.Increment(ref pinCount);
+        }
+        finally
+        {
+            ExitLock();
+        }
+    }
+
+    /// <inheritdoc />
+    public void Unpin()
+    {
+        EnterLock();
+        try
+        {
+            if (Interlocked.Decrement(ref pinCount) == 0 && lockDepth == 1)
+            {
+                DrainPendingEvictionUnderLock();
+            }
+        }
+        finally
+        {
+            ExitLock();
+        }
+    }
+
+    /// <inheritdoc />
     public TState GetData()
     {
         var fullDoc = UnpackFullDocument();
@@ -58,17 +132,15 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
     /// <inheritdoc />
     public CrdtDocument<TState> UnpackFullDocument()
     {
-        CrdtDocument<TState> result;
-        var shouldTouchLru = false;
-
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             ObjectDisposedException.ThrowIf(isDisposed, this);
 
+            CrdtDocument<TState> result;
             if (cachedDocument.HasValue)
             {
                 result = cachedDocument.Value;
-                shouldTouchLru = lruCache != null;
             }
             else
             {
@@ -84,17 +156,16 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
                 {
                     cachedDocument = result;
                     isByteBufferDirty = false;
-                    shouldTouchLru = true;
                 }
             }
-        }
 
-        if (shouldTouchLru)
+            lruCache?.Touch(this);
+            return result;
+        }
+        finally
         {
-            lruCache!.Touch(this);
+            ExitLock();
         }
-
-        return result;
     }
 
     /// <inheritdoc />
@@ -103,9 +174,8 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
         ArgumentNullException.ThrowIfNull(document.Data);
         ArgumentNullException.ThrowIfNull(document.Metadata);
 
-        var shouldTouchLru = false;
-
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             ObjectDisposedException.ThrowIf(isDisposed, this);
 
@@ -113,7 +183,7 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
             {
                 cachedDocument = document;
                 isByteBufferDirty = true;
-                shouldTouchLru = true;
+                lruCache.Touch(this);
             }
             else
             {
@@ -121,10 +191,9 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
                 CopyIntoPooledBuffer(serialized);
             }
         }
-
-        if (shouldTouchLru)
+        finally
         {
-            lruCache!.Touch(this);
+            ExitLock();
         }
     }
 
@@ -136,21 +205,28 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
             throw new ArgumentException("Serialized document bytes cannot be empty.", nameof(serializedDocumentBytes));
         }
 
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             ObjectDisposedException.ThrowIf(isDisposed, this);
+            lruCache?.Remove(this);
             cachedDocument = null;
             isByteBufferDirty = false;
+            Volatile.Write(ref currentLruVersion, 0);
+            Interlocked.Exchange(ref pendingEvictionVersion, 0);
             CopyIntoPooledBuffer(serializedDocumentBytes);
         }
-
-        lruCache?.Remove(this);
+        finally
+        {
+            ExitLock();
+        }
     }
 
     /// <inheritdoc />
     public byte[] GetSerializedBytes()
     {
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             ObjectDisposedException.ThrowIf(isDisposed, this);
 
@@ -170,6 +246,10 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
             Buffer.BlockCopy(rentedDocumentBuffer, 0, copy, 0, documentLength);
             return copy;
         }
+        finally
+        {
+            ExitLock();
+        }
     }
 
     /// <inheritdoc />
@@ -183,11 +263,12 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
     {
         ArgumentNullException.ThrowIfNull(estimator);
 
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             ObjectDisposedException.ThrowIf(isDisposed, this);
 
-            if (cachedDocument.HasValue)
+            if (cachedDocument.HasValue && Volatile.Read(ref pinCount) == 0)
             {
                 var unpackedFootprint = estimator.EstimateDocumentFootprint(
                     cachedDocument.Value,
@@ -217,26 +298,100 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
                 shardDvv,
                 rentedDocumentBuffer?.Length ?? 0);
         }
+        finally
+        {
+            ExitLock();
+        }
+    }
+
+    /// <inheritdoc />
+    public void OnLruVersionAssigned(long version)
+    {
+        Volatile.Write(ref currentLruVersion, version);
     }
 
     /// <inheritdoc />
     public void EvictUnpackedFromLruCache()
     {
-        lock (bufferSyncRoot)
+        var version = Volatile.Read(ref currentLruVersion);
+        if (version > 0)
         {
-            if (isDisposed || !cachedDocument.HasValue)
+            TryEvictFromLruCache(version);
+            return;
+        }
+
+        EnterLock();
+        try
+        {
+            if (!isDisposed && pinCount == 0)
             {
-                return;
+                EvictUnpackedCore();
+            }
+        }
+        finally
+        {
+            ExitLock();
+        }
+    }
+
+    /// <inheritdoc />
+    public void TryEvictFromLruCache(long expectedVersion)
+    {
+        if (expectedVersion <= 0 || Volatile.Read(ref currentLruVersion) != expectedVersion)
+        {
+            return;
+        }
+
+        if (Monitor.TryEnter(bufferSyncRoot))
+        {
+            try
+            {
+                if (isDisposed || Volatile.Read(ref currentLruVersion) != expectedVersion)
+                {
+                    return;
+                }
+
+                if (pinCount > 0)
+                {
+                    SetPendingEvictionVersion(expectedVersion);
+                    return;
+                }
+
+                Interlocked.Exchange(ref pendingEvictionVersion, 0);
+                EvictUnpackedCore();
+            }
+            finally
+            {
+                Monitor.Exit(bufferSyncRoot);
             }
 
-            if (isByteBufferDirty || rentedDocumentBuffer == null || documentLength <= 0)
-            {
-                var serialized = serializer.SerializeToBytes(cachedDocument.Value);
-                CopyIntoPooledBuffer(serialized);
-                isByteBufferDirty = false;
-            }
+            return;
+        }
 
-            cachedDocument = null;
+        SetPendingEvictionVersion(expectedVersion);
+
+        if (Monitor.TryEnter(bufferSyncRoot))
+        {
+            try
+            {
+                if (isDisposed || Volatile.Read(ref currentLruVersion) != expectedVersion)
+                {
+                    return;
+                }
+
+                if (pinCount > 0)
+                {
+                    SetPendingEvictionVersion(expectedVersion);
+                    return;
+                }
+
+                Interlocked.Exchange(ref pendingEvictionVersion, 0);
+                EvictUnpackedCore();
+            }
+            finally
+            {
+                Monitor.Exit(bufferSyncRoot);
+            }
         }
     }
 
@@ -245,7 +400,8 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
     {
         byte[]? bufferToReturn;
 
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             if (isDisposed)
             {
@@ -253,18 +409,74 @@ public sealed class FullySerializedDocumentBuffer<TState> : ICrdtDocumentBuffer<
             }
 
             isDisposed = true;
+            lruCache?.Remove(this);
             cachedDocument = null;
             isByteBufferDirty = false;
+            Volatile.Write(ref currentLruVersion, 0);
+            Interlocked.Exchange(ref pendingEvictionVersion, 0);
             bufferToReturn = rentedDocumentBuffer;
             rentedDocumentBuffer = null;
             documentLength = 0;
         }
-
-        lruCache?.Remove(this);
+        finally
+        {
+            ExitLock();
+        }
 
         if (bufferToReturn != null)
         {
             ArrayPool<byte>.Shared.Return(bufferToReturn);
+        }
+    }
+
+    private void DrainPendingEvictionUnderLock()
+    {
+        var pending = Interlocked.Exchange(ref pendingEvictionVersion, 0);
+        if (pending <= 0 || isDisposed)
+        {
+            return;
+        }
+
+        var currentVersion = Volatile.Read(ref currentLruVersion);
+        if (currentVersion > 0 && currentVersion <= pending)
+        {
+            EvictUnpackedCore();
+        }
+    }
+
+    private void EvictUnpackedCore()
+    {
+        Volatile.Write(ref currentLruVersion, 0);
+
+        if (isDisposed || !cachedDocument.HasValue)
+        {
+            return;
+        }
+
+        if (isByteBufferDirty || rentedDocumentBuffer == null || documentLength <= 0)
+        {
+            var serialized = serializer.SerializeToBytes(cachedDocument.Value);
+            CopyIntoPooledBuffer(serialized);
+            isByteBufferDirty = false;
+        }
+
+        cachedDocument = null;
+    }
+
+    private void SetPendingEvictionVersion(long version)
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref pendingEvictionVersion);
+            if (version <= current)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref pendingEvictionVersion, version, current) == current)
+            {
+                return;
+            }
         }
     }
 

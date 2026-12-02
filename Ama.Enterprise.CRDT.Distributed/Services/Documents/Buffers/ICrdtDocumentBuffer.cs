@@ -7,58 +7,93 @@ using Ama.CRDT.Models.Aot;
 using Ama.Enterprise.CRDT.Distributed.Models;
 
 /// <summary>
-/// Defines the pluggable in-memory representation strategy for a distributed CRDT document,
-/// managing how the domain state and CRDT metadata are stored, unpacked, serialized, and disposed.
+/// Pluggable in-memory storage buffer for a single distributed CRDT document, abstracting whether the document
+/// is kept fully materialized (<see cref="CrdtDocumentResidencyMode.Unpacked"/>), with packed metadata
+/// (<see cref="CrdtDocumentResidencyMode.PackedMetadata"/>), or fully serialized (<see cref="CrdtDocumentResidencyMode.FullySerialized"/>).
 /// </summary>
-/// <typeparam name="TState">The CRDT state model type.</typeparam>
+/// <typeparam name="TState">The POCO domain state type of the document.</typeparam>
 /// <example>
 /// <code>
-/// using ICrdtDocumentBuffer&lt;MyState&gt; buffer = new PackedMetadataDocumentBuffer&lt;MyState&gt;(initialDoc, metadataManager, serializer);
-/// var data = buffer.GetData();
-/// var fullDoc = buffer.UnpackFullDocument();
+/// buffer.EnterLock();
+/// try
+/// {
+///     TState state = buffer.GetData();
+/// }
+/// finally
+/// {
+///     buffer.ExitLock();
+/// }
 /// </code>
 /// </example>
 public interface ICrdtDocumentBuffer<TState> : IDisposable where TState : class, new()
 {
     /// <summary>
-    /// Gets the active residency mode managed by this buffer implementation.
+    /// Gets the active residency mode of this buffer.
     /// </summary>
     CrdtDocumentResidencyMode Mode { get; }
 
     /// <summary>
-    /// Retrieves the domain data model (<typeparamref name="TState"/>).
-    /// In <see cref="CrdtDocumentResidencyMode.Unpacked"/> and <see cref="CrdtDocumentResidencyMode.PackedMetadata"/> modes, this returns the materialized reference in O(1) without unpacking metadata.
-    /// In <see cref="CrdtDocumentResidencyMode.FullySerialized"/> mode, this deserializes the document on demand.
+    /// Gets a value indicating whether the buffer's unpacked state is currently pinned across an asynchronous operation.
     /// </summary>
-    /// <returns>The domain data model instance.</returns>
+    bool IsPinned { get; }
+
+    /// <summary>
+    /// Acquires the re-entrant synchronization lock protecting this document buffer and any in-place unpacked mutations,
+    /// deferring concurrent LRU cache evictions until the outermost lock scope exits.
+    /// </summary>
+    void EnterLock();
+
+    /// <summary>
+    /// Releases the synchronization lock acquired by <see cref="EnterLock"/> and executes any deferred LRU cache eviction
+    /// once the outermost lock scope exits and the buffer is not pinned.
+    /// </summary>
+    void ExitLock();
+
+    /// <summary>
+    /// Pins the unpacked state of this buffer so background LRU cache evictions and opportunistic checkpoints
+    /// do not serialize or clear the unpacked state while an asynchronous mutation is in progress.
+    /// </summary>
+    void Pin();
+
+    /// <summary>
+    /// Releases a pin previously acquired via <see cref="Pin"/> and flushes any deferred LRU eviction if no pins or outer locks remain.
+    /// </summary>
+    void Unpin();
+
+    /// <summary>
+    /// Reads the materialized domain data without unpacking CRDT metadata when supported by the residency mode.
+    /// </summary>
+    /// <returns>The domain state instance.</returns>
     TState GetData();
 
     /// <summary>
-    /// Retrieves or unpacks the full <see cref="CrdtDocument{TState}"/> including both domain data and <see cref="CrdtMetadata"/>.
+    /// Unpacks or deserializes the full <see cref="CrdtDocument{TState}"/> (data + metadata) for CRDT patch generation,
+    /// patch application, state merging, or metadata compaction.
     /// </summary>
-    /// <returns>The full materialized CRDT document.</returns>
+    /// <returns>The materialized <see cref="CrdtDocument{TState}"/>.</returns>
     CrdtDocument<TState> UnpackFullDocument();
 
     /// <summary>
-    /// Stores an updated full <see cref="CrdtDocument{TState}"/> into the buffer according to its residency mode.
+    /// Stores an updated <see cref="CrdtDocument{TState}"/> back into the buffer, packing or serializing it in-place
+    /// into pooled buffers according to <see cref="Mode"/>.
     /// </summary>
-    /// <param name="document">The full CRDT document to store.</param>
+    /// <param name="document">The updated document.</param>
     void StoreFullDocument(CrdtDocument<TState> document);
 
     /// <summary>
-    /// Populates the buffer directly from a raw serialized <see cref="CrdtDocument{TState}"/> byte payload.
+    /// Hydrates the buffer directly from raw serialized <see cref="CrdtDocument{TState}"/> bytes loaded from storage or wire snapshots.
     /// </summary>
-    /// <param name="serializedDocumentBytes">The raw serialized document bytes.</param>
+    /// <param name="serializedDocumentBytes">The serialized document payload.</param>
     void StoreSerializedBytes(ReadOnlySpan<byte> serializedDocumentBytes);
 
     /// <summary>
-    /// Serializes or copies the full <see cref="CrdtDocument{TState}"/> as a byte array for checkpointing or wire snapshot transmission.
+    /// Produces the serialized byte representation of the full <see cref="CrdtDocument{TState}"/> for checkpointing or snapshot transfer.
     /// </summary>
-    /// <returns>A byte array containing the serialized CRDT document.</returns>
+    /// <returns>A byte array containing the serialized <see cref="CrdtDocument{TState}"/>.</returns>
     byte[] GetSerializedBytes();
 
     /// <summary>
-    /// Estimates the memory footprint of the buffered document and its local shard version vector.
+    /// Estimates the managed heap footprint of this buffer and its surrounding document wrapper structures.
     /// </summary>
     /// <param name="estimator">The memory estimator service.</param>
     /// <param name="documentId">The document identifier.</param>

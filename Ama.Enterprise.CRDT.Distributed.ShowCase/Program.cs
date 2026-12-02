@@ -1297,8 +1297,7 @@ public static class Program
         ArgumentNullException.ThrowIfNull(replicaId);
         ArgumentNullException.ThrowIfNull(orchestrator);
 
-        var gcBeforeCollectBytes = GC.GetTotalMemory(forceFullCollection: false);
-        var gcAllocatedBytes = GC.GetTotalMemory(forceFullCollection: true);
+        var gcAllocatedBytes = GC.GetTotalMemory(forceFullCollection: false);
         var gcInfo = GC.GetGCMemoryInfo();
         var gcCommittedBytes = gcInfo.TotalCommittedBytes;
         using var currentProcess = Process.GetCurrentProcess();
@@ -1366,7 +1365,6 @@ public static class Program
         long shardDvvCacheBytes = 80L + ((long)ReusableShardDvvBytesCache.Count * 32L);
         long reportBuffersBytes = statsListBytes + shardDvvCacheBytes;
         long orchestratorMapsBytes = (long)activeDocsCount * 224L;
-        long reclaimableGarbageBytes = Math.Max(0L, gcBeforeCollectBytes - gcAllocatedBytes);
 
         lock (ConsoleLock)
         {
@@ -1393,7 +1391,7 @@ public static class Program
             Console.WriteLine($" Orchestrator & Pools   : {FormatBytes(orchestratorMapsBytes)} ({orchestratorMapsBytes:N0} B)");
             Console.WriteLine($" Total Shard DVV Est.   : {FormatBytes(totalGlobalStateBytes)} ({totalGlobalStateBytes:N0} B)");
             Console.WriteLine($" Mem Report Buffers Est.: {FormatBytes(reportBuffersBytes)} ({reportBuffersBytes:N0} B) [StatsList Cap={ReusableMemoryStatsList.Capacity:N0}: {FormatBytes(statsListBytes)}]");
-            Console.WriteLine($" Total Live GC Heap     : {FormatBytes(gcAllocatedBytes)} ({gcAllocatedBytes:N0} B) [Reclaimed Garbage: {FormatBytes(reclaimableGarbageBytes)}]");
+            Console.WriteLine($" Total Live GC Heap     : {FormatBytes(gcAllocatedBytes)} ({gcAllocatedBytes:N0} B)");
             Console.WriteLine($" Total GC Committed     : {FormatBytes(gcCommittedBytes)} ({gcCommittedBytes:N0} B)");
             Console.WriteLine($" Process Private Bytes  : {FormatBytes(privateBytes)} ({privateBytes:N0} B)");
             Console.WriteLine($" Process Working Set    : {FormatBytes(workingSetBytes)} ({workingSetBytes:N0} B)");

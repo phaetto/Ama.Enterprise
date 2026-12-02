@@ -58,7 +58,6 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     private readonly int activeSyncDebounceMs;
     private readonly bool avoidBlindWrites;
     
-    private readonly object syncRoot = new();
     private readonly ICrdtDocumentBuffer<TState> documentBuffer;
     private readonly SemaphoreSlim initializeLock = new(1, 1);
     private readonly TaskCompletionSource initializationGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -183,7 +182,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     /// <inheritdoc />
     public TState ReadData()
     {
-        lock (syncRoot)
+        using (EnterDocumentLock())
         {
             return documentBuffer.GetData();
         }
@@ -192,7 +191,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     /// <inheritdoc />
     public CrdtDocument<TState> ReadFullDocument()
     {
-        lock (syncRoot)
+        using (EnterDocumentLock())
         {
             return documentBuffer.UnpackFullDocument();
         }
@@ -408,7 +407,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         if (isDisposed || commandPipeline.IsCurrentThreadProcessingTarget(this))
         {
             byte[] snapshotData;
-            lock (syncRoot)
+            using (EnterDocumentLock())
             {
                 snapshotData = documentBuffer.GetSerializedBytes();
             }
@@ -487,12 +486,31 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     }
 
     /// <inheritdoc />
-    public Task CheckpointAsync(CancellationToken cancellationToken = default)
+    public async Task CheckpointAsync(CancellationToken cancellationToken = default)
     {
-        if (isDisposed) return Task.CompletedTask;
-        if (avoidBlindWrites && !isDirty) return Task.CompletedTask;
+        if (isDisposed) return;
+        if (avoidBlindWrites && !isDirty) return;
 
-        return ExecuteCheckpointDirectAsync(cancellationToken);
+        if ((!((IDocumentCommandTarget)this).IsInitialized || documentBuffer.IsPinned) &&
+            !commandPipeline.IsCurrentThreadProcessingTarget(this))
+        {
+            var cmd = commandPipeline.RentCommand();
+            cmd.Target = this;
+            cmd.Type = DocumentCommandType.Checkpoint;
+            cmd.CancellationToken = cancellationToken;
+
+            try
+            {
+                await commandPipeline.EnqueueAndWaitAsync(cmd, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            finally
+            {
+                commandPipeline.ReturnCommand(cmd);
+            }
+        }
+
+        await ExecuteCheckpointDirectAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -510,9 +528,9 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         }
 
         byte[] snapshotBytes;
-        lock (syncRoot)
+        using (EnterDocumentLock())
         {
-            if (avoidBlindWrites && !isDirty)
+            if (documentBuffer.IsPinned || (avoidBlindWrites && !isDirty))
             {
                 return false;
             }
@@ -533,7 +551,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             return;
         }
 
-        lock (syncRoot)
+        using (EnterDocumentLock())
         {
             isDirty = true;
         }
@@ -696,7 +714,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         var aotContexts = GetAotContexts();
 
         DocumentMemoryFootprintDto footprint;
-        lock (syncRoot)
+        using (EnterDocumentLock())
         {
             footprint = documentBuffer.EstimateFootprint(
                 estimator,
@@ -766,11 +784,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             debounceBuffer = null;
         }
 
-        lock (syncRoot)
-        {
-            documentBuffer.Dispose();
-        }
-
+        documentBuffer.Dispose();
         initializeLock.Dispose();
     }
 
@@ -873,7 +887,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             if (rawStoredBytes is { Length: > 0 } && orphanedDoc == null)
             {
                 var hasUnpersistedLocalMutations = false;
-                lock (syncRoot)
+                using (EnterDocumentLock())
                 {
                     if (!isDirty)
                     {
@@ -891,30 +905,36 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
 
                 if (!hasUnpersistedLocalMutations)
                 {
-                    CrdtDocument<TState> unpackedStoredDoc;
-                    lock (syncRoot)
+                    using (EnterDocumentLock())
                     {
-                        unpackedStoredDoc = documentBuffer.UnpackFullDocument();
+                        var unpackedStoredDoc = documentBuffer.UnpackFullDocument();
+                        MergeDocumentMetadataIntoShardVersionVector(unpackedStoredDoc, forceMergeForSingleDocumentShard: true);
                     }
-
-                    MergeDocumentMetadataIntoShardVersionVector(unpackedStoredDoc, forceMergeForSingleDocumentShard: true);
                 }
                 else
                 {
                     var storedDocFromRaw = serializer.DeserializeFromBytes<CrdtDocument<TState>>(rawStoredBytes);
                     CrdtDocument<TState> currentDoc;
-                    lock (syncRoot)
+                    using (EnterDocumentLock())
                     {
                         currentDoc = documentBuffer.UnpackFullDocument();
+                        documentBuffer.Pin();
                     }
 
-                    await merger.MergeStateAsync(currentDoc, storedDocFromRaw, cancellationToken).ConfigureAwait(false);
-                    MergeDocumentMetadataIntoShardVersionVector(currentDoc, forceMergeForSingleDocumentShard: true);
-
-                    lock (syncRoot)
+                    try
                     {
-                        documentBuffer.StoreFullDocument(currentDoc);
-                        isDirty = true;
+                        await merger.MergeStateAsync(currentDoc, storedDocFromRaw, cancellationToken).ConfigureAwait(false);
+
+                        using (EnterDocumentLock())
+                        {
+                            MergeDocumentMetadataIntoShardVersionVector(currentDoc, forceMergeForSingleDocumentShard: true);
+                            documentBuffer.StoreFullDocument(currentDoc);
+                            isDirty = true;
+                        }
+                    }
+                    finally
+                    {
+                        documentBuffer.Unpin();
                     }
                 }
 
@@ -952,7 +972,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             if (storedDoc != null)
             {
                 var hasUnpersistedLocalMutations = false;
-                lock (syncRoot)
+                using (EnterDocumentLock())
                 {
                     if (!isDirty)
                     {
@@ -961,6 +981,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                         {
                             isDirty = true;
                         }
+
+                        MergeDocumentMetadataIntoShardVersionVector(storedDoc.Value, forceMergeForSingleDocumentShard: true);
                     }
                     else
                     {
@@ -968,103 +990,29 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     }
                 }
 
-                if (!hasUnpersistedLocalMutations)
+                if (hasUnpersistedLocalMutations)
                 {
-                    CrdtDocument<TState> unpackedStoredDoc;
-                    lock (syncRoot)
-                    {
-                        unpackedStoredDoc = documentBuffer.UnpackFullDocument();
-                    }
-
-                    MergeDocumentMetadataIntoShardVersionVector(unpackedStoredDoc, forceMergeForSingleDocumentShard: true);
-                }
-                else
-                {
-                    var storedDocFromRaw = serializer.DeserializeFromBytes<CrdtDocument<TState>>(rawStoredBytes);
                     CrdtDocument<TState> currentDoc;
-                    lock (syncRoot)
+                    using (EnterDocumentLock())
                     {
                         currentDoc = documentBuffer.UnpackFullDocument();
+                        documentBuffer.Pin();
                     }
 
-                    await merger.MergeStateAsync(currentDoc, storedDocFromRaw, cancellationToken).ConfigureAwait(false);
-                    MergeDocumentMetadataIntoShardVersionVector(currentDoc, forceMergeForSingleDocumentShard: true);
-
-                    lock (syncRoot)
+                    try
                     {
-                        documentBuffer.StoreFullDocument(currentDoc);
-                        isDirty = true;
-                    }
-                }
+                        await merger.MergeStateAsync(currentDoc, storedDoc.Value, cancellationToken).ConfigureAwait(false);
 
-                Volatile.Write(ref hasCompletedInitialStorageLoad, 1);
-                initializationGate.TrySetResult();
-
-                await NotifyStateChangedAsync(cancellationToken).ConfigureAwait(false);
-                logger.LogInformation("Loaded initial serialized state for document {DocumentId} ({TypeAlias}) from storage.", DocumentId, TypeAlias);
-                return;
-            }
-
-            if (rawStoredBytes is { Length: > 0 } && localStoredDoc == null)
-            {
-                localStoredDoc = serializer.DeserializeFromBytes<CrdtDocument<TState>>(rawStoredBytes);
-            }
-
-            if (localStoredDoc != null && orphanedDoc != null)
-            {
-                var mergedStoredDoc = localStoredDoc.Value;
-                await merger.MergeStateAsync(mergedStoredDoc, orphanedDoc.Value, cancellationToken).ConfigureAwait(false);
-                storedDoc = mergedStoredDoc;
-                logger.LogInformation("Merged local and orphaned state for document {DocumentId} ({TypeAlias}) from storage.", DocumentId, TypeAlias);
-            }
-            else if (localStoredDoc != null)
-            {
-                storedDoc = localStoredDoc;
-            }
-            else if (orphanedDoc != null)
-            {
-                storedDoc = orphanedDoc;
-                logger.LogInformation("Loaded orphaned state for document {DocumentId} ({TypeAlias}) from storage.", DocumentId, TypeAlias);
-            }
-
-            if (storedDoc != null)
-            {
-                var hasUnpersistedLocalMutations = false;
-                lock (syncRoot)
-                {
-                    if (!isDirty)
-                    {
-                        documentBuffer.StoreFullDocument(storedDoc.Value);
-                        if ((localStoredDoc != null && orphanedDoc != null) || loadedFromMigratedShard)
+                        using (EnterDocumentLock())
                         {
+                            MergeDocumentMetadataIntoShardVersionVector(currentDoc, forceMergeForSingleDocumentShard: true);
+                            documentBuffer.StoreFullDocument(currentDoc);
                             isDirty = true;
                         }
                     }
-                    else
+                    finally
                     {
-                        hasUnpersistedLocalMutations = true;
-                    }
-                }
-
-                if (!hasUnpersistedLocalMutations)
-                {
-                    MergeDocumentMetadataIntoShardVersionVector(storedDoc.Value, forceMergeForSingleDocumentShard: true);
-                }
-                else
-                {
-                    CrdtDocument<TState> currentDoc;
-                    lock (syncRoot)
-                    {
-                        currentDoc = documentBuffer.UnpackFullDocument();
-                    }
-
-                    await merger.MergeStateAsync(currentDoc, storedDoc.Value, cancellationToken).ConfigureAwait(false);
-                    MergeDocumentMetadataIntoShardVersionVector(currentDoc, forceMergeForSingleDocumentShard: true);
-
-                    lock (syncRoot)
-                    {
-                        documentBuffer.StoreFullDocument(currentDoc);
-                        isDirty = true;
+                        documentBuffer.Unpin();
                     }
                 }
 
@@ -1160,7 +1108,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             if (cmd.Patcher is ICrdtPatcher syncPatcher)
             {
                 CrdtOperation operation;
-                lock (syncRoot)
+                using (EnterDocumentLock())
                 {
                     var docState = documentBuffer.UnpackFullDocument();
                     lock (versionVectorManager.SyncRoot)
@@ -1194,28 +1142,36 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             else
             {
                 CrdtDocument<TState> docState;
-                lock (syncRoot)
+                using (EnterDocumentLock())
                 {
                     docState = documentBuffer.UnpackFullDocument();
+                    documentBuffer.Pin();
                 }
 
-                var operation = await cmd.Patcher!.GenerateOperationAsync(docState, propertySelector, cmd.Intent!, cmd.CancellationToken).ConfigureAwait(false);
-                lock (versionVectorManager.SyncRoot)
+                try
                 {
-                    operation = NormalizeGeneratedOperationShardAndClock(operation);
-                }
-
-                generatedPatch = new CrdtPatch([operation]);
-                cmd.Patch = generatedPatch;
-
-                lock (syncRoot)
-                {
+                    var operation = await cmd.Patcher!.GenerateOperationAsync(docState, propertySelector, cmd.Intent!, cmd.CancellationToken).ConfigureAwait(false);
                     lock (versionVectorManager.SyncRoot)
                     {
-                        var result = syncApplicator.ApplyPatch(docState, generatedPatch);
-                        documentBuffer.StoreFullDocument(result.Document);
+                        operation = NormalizeGeneratedOperationShardAndClock(operation);
                     }
-                    isDirty = true;
+
+                    generatedPatch = new CrdtPatch([operation]);
+                    cmd.Patch = generatedPatch;
+
+                    using (EnterDocumentLock())
+                    {
+                        lock (versionVectorManager.SyncRoot)
+                        {
+                            var result = syncApplicator.ApplyPatch(docState, generatedPatch);
+                            documentBuffer.StoreFullDocument(result.Document);
+                        }
+                        isDirty = true;
+                    }
+                }
+                finally
+                {
+                    documentBuffer.Unpin();
                 }
 
                 var storageDocKey = GetStorageDocumentKey();
@@ -1261,7 +1217,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         try
         {
             CrdtPatch patchToApply;
-            lock (syncRoot)
+            using (EnterDocumentLock())
             {
                 var currentDoc = documentBuffer.UnpackFullDocument();
                 lock (versionVectorManager.SyncRoot)
@@ -1443,7 +1399,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 }
             }
 
-            lock (syncRoot)
+            using (EnterDocumentLock())
             {
                 var currentDoc = documentBuffer.UnpackFullDocument();
                 lock (versionVectorManager.SyncRoot)
@@ -1626,7 +1582,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     {
         try
         {
-            lock (syncRoot)
+            using (EnterDocumentLock())
             {
                 var currentDoc = documentBuffer.UnpackFullDocument();
                 lock (versionVectorManager.SyncRoot)
@@ -1653,7 +1609,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         try
         {
             byte[] snapshotBytes;
-            lock (syncRoot)
+            using (EnterDocumentLock())
             {
                 snapshotBytes = documentBuffer.GetSerializedBytes();
             }
@@ -1678,25 +1634,35 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             var snapshotDoc = serializer.DeserializeFromBytes<CrdtDocument<TState>>(cmd.SnapshotData!);
 
             CrdtDocument<TState> currentDoc;
-            bool wasAlreadyDirty;
-            lock (syncRoot)
+            bool stateChanged;
+            using (EnterDocumentLock())
             {
                 currentDoc = documentBuffer.UnpackFullDocument();
-                wasAlreadyDirty = isDirty;
-            }
+                stateChanged = !isDirty
+                    ? HasIncomingSnapshotAdvance(currentDoc.Metadata, snapshotDoc.Metadata, cmd.GlobalState)
+                    : true;
 
-            var stateChanged = !wasAlreadyDirty
-                ? HasIncomingSnapshotAdvance(currentDoc.Metadata, snapshotDoc.Metadata, cmd.GlobalState)
-                : true;
+                if (stateChanged)
+                {
+                    documentBuffer.Pin();
+                }
+            }
 
             if (stateChanged)
             {
-                await merger.MergeStateAsync(currentDoc, snapshotDoc, cmd.CancellationToken).ConfigureAwait(false);
-
-                lock (syncRoot)
+                try
                 {
-                    documentBuffer.StoreFullDocument(currentDoc);
-                    isDirty = true;
+                    await merger.MergeStateAsync(currentDoc, snapshotDoc, cmd.CancellationToken).ConfigureAwait(false);
+
+                    using (EnterDocumentLock())
+                    {
+                        documentBuffer.StoreFullDocument(currentDoc);
+                        isDirty = true;
+                    }
+                }
+                finally
+                {
+                    documentBuffer.Unpin();
                 }
             }
 
@@ -1734,7 +1700,10 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             }
             else
             {
-                MergeDocumentMetadataIntoShardVersionVector(currentDoc);
+                using (EnterDocumentLock())
+                {
+                    MergeDocumentMetadataIntoShardVersionVector(currentDoc);
+                }
             }
 
             telemetry.RecordDocumentSnapshotMerged(DocumentId);
@@ -1957,9 +1926,9 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
 
         try
         {
-            lock (syncRoot)
+            using (EnterDocumentLock())
             {
-                if (avoidBlindWrites && !isDirty)
+                if (documentBuffer.IsPinned || (avoidBlindWrites && !isDirty))
                 {
                     return;
                 }
@@ -1986,14 +1955,20 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         {
             if (shouldSave)
             {
-                lock (syncRoot) { isDirty = true; }
+                using (EnterDocumentLock())
+                {
+                    isDirty = true;
+                }
             }
         }
         catch (Exception ex)
         {
             if (shouldSave)
             {
-                lock (syncRoot) { isDirty = true; }
+                using (EnterDocumentLock())
+                {
+                    isDirty = true;
+                }
             }
 
             logger.LogError(ex, "Failed to save checkpoint to storage for document {DocumentId}.", DocumentId);
@@ -2005,7 +1980,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     {
         try
         {
-            lock (syncRoot)
+            using (EnterDocumentLock())
             {
                 var currentDoc = documentBuffer.UnpackFullDocument();
                 metadataManager.EvictReplica(currentDoc, cmd.ReplicaIdToEvict!);
@@ -2027,7 +2002,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     {
         try
         {
-            lock (syncRoot)
+            using (EnterDocumentLock())
             {
                 var documentIdProvider = serviceProvider.GetService<IDocumentIdProvider>();
                 var freshInitialState = documentIdProvider != null
@@ -2056,7 +2031,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         {
             var policyFactories = serviceProvider.GetServices<ICompactionPolicyFactory>();
 
-            lock (syncRoot)
+            using (EnterDocumentLock())
             {
                 CrdtDocument<TState>? currentDoc = null;
                 var compactedAny = false;
@@ -2083,6 +2058,27 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         {
             logger.LogError(ex, "Failed to compact metadata for document {DocumentId}.", DocumentId);
             throw;
+        }
+    }
+
+    private DocumentBufferLockScope EnterDocumentLock()
+    {
+        documentBuffer.EnterLock();
+        return new DocumentBufferLockScope(documentBuffer);
+    }
+
+    private readonly struct DocumentBufferLockScope : IDisposable
+    {
+        private readonly ICrdtDocumentBuffer<TState> buffer;
+
+        public DocumentBufferLockScope(ICrdtDocumentBuffer<TState> buffer)
+        {
+            this.buffer = buffer;
+        }
+
+        public void Dispose()
+        {
+            buffer.ExitLock();
         }
     }
 

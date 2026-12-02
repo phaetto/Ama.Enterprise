@@ -6,14 +6,17 @@ using Ama.Enterprise.CRDT.Distributed.Models;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Default O(1) thread-safe implementation of <see cref="ICrdtPackedBufferLruCache"/> backed by a hash table and doubly-linked list.
+/// Default O(1) thread-safe implementation of <see cref="ICrdtPackedBufferLruCache"/> backed by a hash table and intrusive doubly-linked list,
+/// using monotonic version tokens to prevent stale or concurrent eviction races under heavy multi-stripe load.
 /// </summary>
 public sealed class CrdtPackedBufferLruCache : ICrdtPackedBufferLruCache
 {
     private readonly object syncRoot = new();
     private readonly int capacity;
-    private readonly Dictionary<ICrdtPackedBufferCacheable, LinkedListNode<ICrdtPackedBufferCacheable>> nodeMap;
-    private readonly LinkedList<ICrdtPackedBufferCacheable> lruList;
+    private readonly Dictionary<ICrdtPackedBufferCacheable, CacheNode> nodeMap;
+    private CacheNode? head;
+    private CacheNode? tail;
+    private long nextVersion;
 
     /// <inheritdoc />
     public int Capacity => capacity;
@@ -56,10 +59,9 @@ public sealed class CrdtPackedBufferLruCache : ICrdtPackedBufferLruCache
         }
 
         this.capacity = capacity;
-        this.nodeMap = new Dictionary<ICrdtPackedBufferCacheable, LinkedListNode<ICrdtPackedBufferCacheable>>(
+        this.nodeMap = new Dictionary<ICrdtPackedBufferCacheable, CacheNode>(
             capacity > 0 ? Math.Min(capacity, 256) : 0,
             ReferenceEqualityComparer.Instance);
-        this.lruList = new LinkedList<ICrdtPackedBufferCacheable>();
     }
 
     /// <inheritdoc />
@@ -73,39 +75,52 @@ public sealed class CrdtPackedBufferLruCache : ICrdtPackedBufferLruCache
         }
 
         ICrdtPackedBufferCacheable? evictedBuffer = null;
+        long evictedVersion = 0;
 
         lock (syncRoot)
         {
+            var assignedVersion = ++nextVersion;
+
             if (nodeMap.TryGetValue(buffer, out var existingNode))
             {
-                if (lruList.First != existingNode)
+                existingNode.Version = assignedVersion;
+                buffer.OnLruVersionAssigned(assignedVersion);
+
+                if (!ReferenceEquals(head, existingNode))
                 {
-                    lruList.Remove(existingNode);
-                    lruList.AddFirst(existingNode);
+                    DetachNode(existingNode);
+                    AttachFirst(existingNode);
                 }
 
                 return;
             }
 
-            if (nodeMap.Count >= capacity && lruList.Last is { } oldestNode)
+            if (nodeMap.Count >= capacity && tail is { } oldestNode)
             {
-                evictedBuffer = oldestNode.Value;
-                lruList.RemoveLast();
+                evictedBuffer = oldestNode.Buffer;
+                evictedVersion = oldestNode.Version;
+
+                DetachNode(oldestNode);
                 nodeMap.Remove(evictedBuffer);
 
-                oldestNode.Value = buffer;
-                lruList.AddFirst(oldestNode);
+                oldestNode.Buffer = buffer;
+                oldestNode.Version = assignedVersion;
+                buffer.OnLruVersionAssigned(assignedVersion);
+
+                AttachFirst(oldestNode);
                 nodeMap.Add(buffer, oldestNode);
             }
             else
             {
-                var newNode = new LinkedListNode<ICrdtPackedBufferCacheable>(buffer);
-                lruList.AddFirst(newNode);
+                var newNode = new CacheNode(buffer, assignedVersion);
+                buffer.OnLruVersionAssigned(assignedVersion);
+
+                AttachFirst(newNode);
                 nodeMap.Add(buffer, newNode);
             }
         }
 
-        evictedBuffer?.EvictUnpackedFromLruCache();
+        evictedBuffer?.TryEvictFromLruCache(evictedVersion);
     }
 
     /// <inheritdoc />
@@ -122,7 +137,8 @@ public sealed class CrdtPackedBufferLruCache : ICrdtPackedBufferLruCache
         {
             if (nodeMap.Remove(buffer, out var existingNode))
             {
-                lruList.Remove(existingNode);
+                DetachNode(existingNode);
+                buffer.OnLruVersionAssigned(0);
             }
         }
     }
@@ -135,7 +151,7 @@ public sealed class CrdtPackedBufferLruCache : ICrdtPackedBufferLruCache
             return;
         }
 
-        ICrdtPackedBufferCacheable[] buffersToEvict;
+        EvictionEntry[] entriesToEvict;
 
         lock (syncRoot)
         {
@@ -144,20 +160,83 @@ public sealed class CrdtPackedBufferLruCache : ICrdtPackedBufferLruCache
                 return;
             }
 
-            buffersToEvict = new ICrdtPackedBufferCacheable[lruList.Count];
+            entriesToEvict = new EvictionEntry[nodeMap.Count];
             var idx = 0;
-            for (var node = lruList.First; node != null; node = node.Next)
+            for (var node = head; node != null; node = node.Next)
             {
-                buffersToEvict[idx++] = node.Value;
+                entriesToEvict[idx++] = new EvictionEntry(node.Buffer, node.Version);
+                node.Previous = null;
             }
 
-            lruList.Clear();
+            head = null;
+            tail = null;
             nodeMap.Clear();
         }
 
-        for (var i = 0; i < buffersToEvict.Length; i++)
+        for (var i = 0; i < entriesToEvict.Length; i++)
         {
-            buffersToEvict[i].EvictUnpackedFromLruCache();
+            var entry = entriesToEvict[i];
+            entry.Buffer.TryEvictFromLruCache(entry.Version);
+        }
+    }
+
+    private void AttachFirst(CacheNode node)
+    {
+        node.Previous = null;
+        node.Next = head;
+
+        if (head != null)
+        {
+            head.Previous = node;
+        }
+        else
+        {
+            tail = node;
+        }
+
+        head = node;
+    }
+
+    private void DetachNode(CacheNode node)
+    {
+        var prev = node.Previous;
+        var next = node.Next;
+
+        if (prev != null)
+        {
+            prev.Next = next;
+        }
+        else
+        {
+            head = next;
+        }
+
+        if (next != null)
+        {
+            next.Previous = prev;
+        }
+        else
+        {
+            tail = prev;
+        }
+
+        node.Previous = null;
+        node.Next = null;
+    }
+
+    private readonly record struct EvictionEntry(ICrdtPackedBufferCacheable Buffer, long Version);
+
+    private sealed class CacheNode
+    {
+        public ICrdtPackedBufferCacheable Buffer;
+        public long Version;
+        public CacheNode? Previous;
+        public CacheNode? Next;
+
+        public CacheNode(ICrdtPackedBufferCacheable buffer, long version)
+        {
+            Buffer = buffer;
+            Version = version;
         }
     }
 }

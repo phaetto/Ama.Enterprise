@@ -3,6 +3,7 @@ namespace Ama.Enterprise.CRDT.Distributed.Services.Documents.Buffers;
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Threading;
 using Ama.CRDT.Models;
 using Ama.CRDT.Models.Aot;
 using Ama.CRDT.Services;
@@ -26,10 +27,17 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
     private bool isMetadataByteBufferDirty;
     private byte[]? rentedMetadataBuffer;
     private int metadataLength;
+    private int lockDepth;
+    private int pinCount;
+    private long currentLruVersion;
+    private long pendingEvictionVersion;
     private bool isDisposed;
 
     /// <inheritdoc />
     public CrdtDocumentResidencyMode Mode => CrdtDocumentResidencyMode.PackedMetadata;
+
+    /// <inheritdoc />
+    public bool IsPinned => Volatile.Read(ref pinCount) > 0;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PackedMetadataDocumentBuffer{TState}"/> class.
@@ -54,29 +62,98 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
     }
 
     /// <inheritdoc />
+    public void EnterLock()
+    {
+        Monitor.Enter(bufferSyncRoot);
+        lockDepth++;
+    }
+
+    /// <inheritdoc />
+    public void ExitLock()
+    {
+        var checkPostExitEviction = false;
+        try
+        {
+            if (--lockDepth == 0 && pinCount == 0)
+            {
+                DrainPendingEvictionUnderLock();
+                checkPostExitEviction = true;
+            }
+        }
+        finally
+        {
+            Monitor.Exit(bufferSyncRoot);
+        }
+
+        if (checkPostExitEviction)
+        {
+            var postExitPending = Volatile.Read(ref pendingEvictionVersion);
+            if (postExitPending > 0)
+            {
+                TryEvictFromLruCache(postExitPending);
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public void Pin()
+    {
+        EnterLock();
+        try
+        {
+            ObjectDisposedException.ThrowIf(isDisposed, this);
+            Interlocked.Increment(ref pinCount);
+        }
+        finally
+        {
+            ExitLock();
+        }
+    }
+
+    /// <inheritdoc />
+    public void Unpin()
+    {
+        EnterLock();
+        try
+        {
+            if (Interlocked.Decrement(ref pinCount) == 0 && lockDepth == 1)
+            {
+                DrainPendingEvictionUnderLock();
+            }
+        }
+        finally
+        {
+            ExitLock();
+        }
+    }
+
+    /// <inheritdoc />
     public TState GetData()
     {
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             ObjectDisposedException.ThrowIf(isDisposed, this);
             return data;
+        }
+        finally
+        {
+            ExitLock();
         }
     }
 
     /// <inheritdoc />
     public CrdtDocument<TState> UnpackFullDocument()
     {
-        CrdtDocument<TState> result;
-        var shouldTouchLru = false;
-
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             ObjectDisposedException.ThrowIf(isDisposed, this);
 
+            CrdtDocument<TState> result;
             if (cachedMetadata != null)
             {
                 result = new CrdtDocument<TState>(data, cachedMetadata);
-                shouldTouchLru = lruCache != null;
             }
             else
             {
@@ -91,17 +168,16 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
                 {
                     cachedMetadata = result.Metadata;
                     isMetadataByteBufferDirty = false;
-                    shouldTouchLru = true;
                 }
             }
-        }
 
-        if (shouldTouchLru)
+            lruCache?.Touch(this);
+            return result;
+        }
+        finally
         {
-            lruCache!.Touch(this);
+            ExitLock();
         }
-
-        return result;
     }
 
     /// <inheritdoc />
@@ -110,9 +186,8 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
         ArgumentNullException.ThrowIfNull(document.Data);
         ArgumentNullException.ThrowIfNull(document.Metadata);
 
-        var shouldTouchLru = false;
-
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             ObjectDisposedException.ThrowIf(isDisposed, this);
             data = document.Data;
@@ -121,17 +196,16 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
             {
                 cachedMetadata = document.Metadata;
                 isMetadataByteBufferDirty = true;
-                shouldTouchLru = true;
+                lruCache.Touch(this);
             }
             else
             {
                 PackAndCopyMetadata(document);
             }
         }
-
-        if (shouldTouchLru)
+        finally
         {
-            lruCache!.Touch(this);
+            ExitLock();
         }
     }
 
@@ -147,27 +221,33 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
         ArgumentNullException.ThrowIfNull(fullDoc.Data);
         ArgumentNullException.ThrowIfNull(fullDoc.Metadata);
 
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             ObjectDisposedException.ThrowIf(isDisposed, this);
+            lruCache?.Remove(this);
             data = fullDoc.Data;
             cachedMetadata = null;
             isMetadataByteBufferDirty = false;
+            Volatile.Write(ref currentLruVersion, 0);
+            Interlocked.Exchange(ref pendingEvictionVersion, 0);
             PackAndCopyMetadata(fullDoc);
         }
-
-        lruCache?.Remove(this);
+        finally
+        {
+            ExitLock();
+        }
     }
 
     /// <inheritdoc />
     public byte[] GetSerializedBytes()
     {
-        CrdtDocument<TState> fullDoc;
-
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             ObjectDisposedException.ThrowIf(isDisposed, this);
 
+            CrdtDocument<TState> fullDoc;
             if (cachedMetadata != null)
             {
                 fullDoc = new CrdtDocument<TState>(data, cachedMetadata);
@@ -181,9 +261,13 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
                 var packed = new PackedCrdtDocument<TState>(data, metadataMemory);
                 fullDoc = metadataManager.Unpack(packed);
             }
-        }
 
-        return serializer.SerializeToBytes(fullDoc);
+            return serializer.SerializeToBytes(fullDoc);
+        }
+        finally
+        {
+            ExitLock();
+        }
     }
 
     /// <inheritdoc />
@@ -197,9 +281,21 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
     {
         ArgumentNullException.ThrowIfNull(estimator);
 
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             ObjectDisposedException.ThrowIf(isDisposed, this);
+
+            if (Volatile.Read(ref pinCount) > 0)
+            {
+                return estimator.EstimateFullySerializedDocumentFootprint(
+                    metadataLength,
+                    documentId,
+                    shardId,
+                    debounceBufferCapacity,
+                    shardDvv,
+                    rentedMetadataBuffer?.Length ?? 0);
+            }
 
             if (cachedMetadata != null)
             {
@@ -234,25 +330,100 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
                 aotContexts,
                 rentedMetadataBuffer?.Length ?? 0);
         }
+        finally
+        {
+            ExitLock();
+        }
+    }
+
+    /// <inheritdoc />
+    public void OnLruVersionAssigned(long version)
+    {
+        Volatile.Write(ref currentLruVersion, version);
     }
 
     /// <inheritdoc />
     public void EvictUnpackedFromLruCache()
     {
-        lock (bufferSyncRoot)
+        var version = Volatile.Read(ref currentLruVersion);
+        if (version > 0)
         {
-            if (isDisposed || cachedMetadata == null)
+            TryEvictFromLruCache(version);
+            return;
+        }
+
+        EnterLock();
+        try
+        {
+            if (!isDisposed && pinCount == 0)
             {
-                return;
+                EvictUnpackedCore();
+            }
+        }
+        finally
+        {
+            ExitLock();
+        }
+    }
+
+    /// <inheritdoc />
+    public void TryEvictFromLruCache(long expectedVersion)
+    {
+        if (expectedVersion <= 0 || Volatile.Read(ref currentLruVersion) != expectedVersion)
+        {
+            return;
+        }
+
+        if (Monitor.TryEnter(bufferSyncRoot))
+        {
+            try
+            {
+                if (isDisposed || Volatile.Read(ref currentLruVersion) != expectedVersion)
+                {
+                    return;
+                }
+
+                if (pinCount > 0)
+                {
+                    SetPendingEvictionVersion(expectedVersion);
+                    return;
+                }
+
+                Interlocked.Exchange(ref pendingEvictionVersion, 0);
+                EvictUnpackedCore();
+            }
+            finally
+            {
+                Monitor.Exit(bufferSyncRoot);
             }
 
-            if (isMetadataByteBufferDirty || rentedMetadataBuffer == null)
-            {
-                PackAndCopyMetadata(new CrdtDocument<TState>(data, cachedMetadata));
-                isMetadataByteBufferDirty = false;
-            }
+            return;
+        }
 
-            cachedMetadata = null;
+        SetPendingEvictionVersion(expectedVersion);
+
+        if (Monitor.TryEnter(bufferSyncRoot))
+        {
+            try
+            {
+                if (isDisposed || Volatile.Read(ref currentLruVersion) != expectedVersion)
+                {
+                    return;
+                }
+
+                if (pinCount > 0)
+                {
+                    SetPendingEvictionVersion(expectedVersion);
+                    return;
+                }
+
+                Interlocked.Exchange(ref pendingEvictionVersion, 0);
+                EvictUnpackedCore();
+            }
+            finally
+            {
+                Monitor.Exit(bufferSyncRoot);
+            }
         }
     }
 
@@ -261,7 +432,8 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
     {
         byte[]? bufferToReturn;
 
-        lock (bufferSyncRoot)
+        EnterLock();
+        try
         {
             if (isDisposed)
             {
@@ -269,18 +441,73 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
             }
 
             isDisposed = true;
+            lruCache?.Remove(this);
             cachedMetadata = null;
             isMetadataByteBufferDirty = false;
+            Volatile.Write(ref currentLruVersion, 0);
+            Interlocked.Exchange(ref pendingEvictionVersion, 0);
             bufferToReturn = rentedMetadataBuffer;
             rentedMetadataBuffer = null;
             metadataLength = 0;
         }
-
-        lruCache?.Remove(this);
+        finally
+        {
+            ExitLock();
+        }
 
         if (bufferToReturn != null)
         {
             ArrayPool<byte>.Shared.Return(bufferToReturn);
+        }
+    }
+
+    private void DrainPendingEvictionUnderLock()
+    {
+        var pending = Interlocked.Exchange(ref pendingEvictionVersion, 0);
+        if (pending <= 0 || isDisposed)
+        {
+            return;
+        }
+
+        var currentVersion = Volatile.Read(ref currentLruVersion);
+        if (currentVersion > 0 && currentVersion <= pending)
+        {
+            EvictUnpackedCore();
+        }
+    }
+
+    private void EvictUnpackedCore()
+    {
+        Volatile.Write(ref currentLruVersion, 0);
+
+        if (isDisposed || cachedMetadata == null)
+        {
+            return;
+        }
+
+        if (isMetadataByteBufferDirty || rentedMetadataBuffer == null)
+        {
+            PackAndCopyMetadata(new CrdtDocument<TState>(data, cachedMetadata));
+            isMetadataByteBufferDirty = false;
+        }
+
+        cachedMetadata = null;
+    }
+
+    private void SetPendingEvictionVersion(long version)
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref pendingEvictionVersion);
+            if (version <= current)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref pendingEvictionVersion, version, current) == current)
+            {
+                return;
+            }
         }
     }
 

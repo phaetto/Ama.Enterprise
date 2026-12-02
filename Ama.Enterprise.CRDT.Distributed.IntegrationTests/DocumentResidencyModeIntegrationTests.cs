@@ -1,17 +1,12 @@
 namespace Ama.Enterprise.CRDT.Distributed.IntegrationTests;
 
-using System;
-using System.Collections.Generic;
-using System.Reflection;
-using System.Text.Json.Serialization;
-using System.Threading;
-using System.Threading.Tasks;
 using Ama.CRDT.Attributes;
 using Ama.CRDT.Attributes.Strategies;
 using Ama.CRDT.Extensions;
 using Ama.CRDT.Models;
 using Ama.CRDT.Models.Aot;
 using Ama.CRDT.Models.Intents;
+using Ama.CRDT.Services.Providers;
 using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
@@ -25,6 +20,13 @@ using Ama.Enterprise.Project.Tests.Common.Attributes;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
 using Shouldly;
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
 
 [CrdtAotType(typeof(DocumentResidencyModeIntegrationTests.ResidencyTestState))]
 [CrdtAotType(typeof(List<string>))]
@@ -485,6 +487,121 @@ public sealed class DocumentResidencyModeIntegrationTests
         }
     }
 
+    [IntegrationFact]
+    public async Task PackedDocumentLruCache_UnderHighConcurrencyMultiStripeContention_ShouldNeverThrowCollectionModifiedOrLoseUpdates()
+    {
+        var modes = new[]
+        {
+            CrdtDocumentResidencyMode.PackedMetadata,
+            CrdtDocumentResidencyMode.FullySerialized
+        };
+
+        const int documentCount = 32;
+        const int lruCapacity = 6;
+        const int operationsPerDocument = 40;
+
+        foreach (var mode in modes)
+        {
+            using var provider = BuildNode("ReplicaLruStress", mode, lruCacheSize: lruCapacity, perDocumentShards: true);
+            var lruCache = provider.GetRequiredService<ICrdtPackedBufferLruCache>();
+            var scope = await provider.GetRequiredService<DistributedCrdtScopeManager>()
+                .GetOrCreateScopeAsync("ReplicaLruStress", cancellationToken: CancellationToken.None);
+            var orch = scope.Orchestrator;
+
+            for (var d = 0; d < documentCount; d++)
+            {
+                await orch.CreateDocumentAsync($"stress-lru-doc-{d}", "residency-doc", CancellationToken.None);
+            }
+
+            var workerTasks = new List<Task>(documentCount + 2);
+            using var stopBackgroundWorkersCts = new CancellationTokenSource();
+
+            for (var d = 0; d < documentCount; d++)
+            {
+                var docIndex = d;
+                var docId = $"stress-lru-doc-{docIndex}";
+
+                workerTasks.Add(Task.Run(async () =>
+                {
+                    for (var op = 0; op < operationsPerDocument; op++)
+                    {
+                        await orch.ApplyIntentAsync<ResidencyTestState>(docId, new IncrementIntent(1), nameof(ResidencyTestState.Counter), CancellationToken.None);
+                        await orch.ApplyIntentAsync<ResidencyTestState>(docId, new AddIntent($"tag-{op}"), nameof(ResidencyTestState.Tags), CancellationToken.None);
+                        await orch.ApplyIntentAsync<ResidencyTestState>(docId, new MapSetIntent($"metric-{op}", op), nameof(ResidencyTestState.Metrics), CancellationToken.None);
+
+                        if (op % 5 == 0)
+                        {
+                            var localDoc = orch.TryGetLocalDocument<ResidencyTestState>(docId)!;
+                            _ = localDoc.ReadFullDocument();
+                        }
+                    }
+                }));
+            }
+
+            // Concurrent cache clears and opportunistic batch checkpoint preparations during active multi-stripe mutations
+            workerTasks.Add(Task.Run(async () =>
+            {
+                while (!stopBackgroundWorkersCts.Token.IsCancellationRequested)
+                {
+                    lruCache.Clear();
+                    var activeDocs = orch.GetActiveDocuments();
+                    for (var i = 0; i < activeDocs.Count; i++)
+                    {
+                        if (activeDocs[i].TryPrepareCheckpoint(out _))
+                        {
+                            activeDocs[i].RestoreDirtyAfterFailedCheckpoint();
+                        }
+                    }
+
+                    await Task.Yield();
+                }
+            }));
+
+            await Task.WhenAll(workerTasks.GetRange(0, documentCount));
+            await stopBackgroundWorkersCts.CancelAsync();
+            await workerTasks[documentCount];
+
+            lruCache.Count.ShouldBeLessThanOrEqualTo(lruCapacity);
+
+            for (var d = 0; d < documentCount; d++)
+            {
+                var docId = $"stress-lru-doc-{d}";
+                var data = await orch.GetDocumentDataAsync<ResidencyTestState>(docId, CancellationToken.None);
+                data.Counter.ShouldBe(operationsPerDocument);
+                data.Tags.Count.ShouldBe(operationsPerDocument);
+                data.Metrics.Count.ShouldBe(operationsPerDocument);
+            }
+        }
+    }
+
+    private sealed class PerDocumentStressShardIdProvider : IShardIdProvider
+    {
+        public string GetShardId<T>(CrdtDocument<T> document) where T : class
+        {
+            if (document.Data is ResidencyTestState residencyState && !string.IsNullOrEmpty(residencyState.Id))
+            {
+                return $"shard-{residencyState.Id}";
+            }
+
+            return "shard-default";
+        }
+
+        public string GetShardId(string documentId, string? scope = null)
+        {
+            return string.IsNullOrEmpty(documentId) ? "shard-default" : $"shard-{documentId}";
+        }
+
+        public string GetShardId<T>(IComparable documentId) where T : class
+        {
+            return documentId != null ? "shard-default" : $"shard-{documentId}";
+        }
+
+        public string GetShardId(IComparable documentId, Type documentType)
+        {
+            return documentId != null ? "shard-default" : $"shard-{documentId}";
+        }
+    }
+
     private static MemoryCrdtStorage CreateMemoryStorage(
         out ServiceProvider serviceProvider,
         string replicaId,
@@ -498,7 +615,8 @@ public sealed class DocumentResidencyModeIntegrationTests
         string replicaId,
         CrdtDocumentResidencyMode residencyMode,
         IDistributedCrdtStorage? sharedStorage = null,
-        int lruCacheSize = 0)
+        int lruCacheSize = 0,
+        bool perDocumentShards = false)
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -515,6 +633,11 @@ public sealed class DocumentResidencyModeIntegrationTests
         services.AddCrdt()
                 .AddCrdtAotContext(new ResidencyModeTestAotContext())
                 .AddCrdtJsonTypeInfoResolver(ResidencyModeTestJsonContext.Default);
+
+        if (perDocumentShards)
+        {
+            services.AddSingleton<Ama.CRDT.Services.Providers.IShardIdProvider, PerDocumentStressShardIdProvider>();
+        }
 
         services.AddDistributedDocumentType<ResidencyTestState>("residency-doc", residencyMode);
         services.AddDistributedCrdtQuery<ResidencyTestState, ResidencyQueryInputDto, ResidencyQueryResultDto, ResidencyStateClusterQuery>("residency-state-query");
