@@ -51,18 +51,42 @@ public sealed class SystemRegistryShardIdProviderDecorator : IShardIdProvider
 
         if (serviceProvider.GetService(typeof(IEnumerable<IShardIdProvider>)) is IEnumerable<IShardIdProvider> allProviders)
         {
+            var seenSelf = false;
+            IShardIdProvider? latestAfterSelf = null;
             IShardIdProvider? latestCustom = null;
+
             foreach (var candidate in allProviders)
             {
-                if (!ReferenceEquals(candidate, this) && candidate is not SystemRegistryShardIdProviderDecorator)
+                if (ReferenceEquals(candidate, this))
+                {
+                    seenSelf = true;
+                    latestAfterSelf = null;
+                    continue;
+                }
+
+                if (seenSelf)
+                {
+                    latestAfterSelf = candidate;
+                }
+                else if (candidate is not SystemRegistryShardIdProviderDecorator)
                 {
                     latestCustom = candidate;
                 }
             }
 
-            if (latestCustom != null)
+            var overrideCandidate = seenSelf
+                ? latestAfterSelf
+                : (Volatile.Read(ref inner) == null ? latestCustom : null);
+
+            if (overrideCandidate != null)
             {
-                Volatile.Write(ref inner, latestCustom);
+                if (overrideCandidate is SystemRegistryShardIdProviderDecorator laterDecorator)
+                {
+                    laterDecorator.EnsureInnerResolved(serviceProvider);
+                    overrideCandidate = laterDecorator.inner ?? laterDecorator;
+                }
+
+                Volatile.Write(ref inner, overrideCandidate);
                 return;
             }
         }

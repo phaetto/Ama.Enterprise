@@ -1087,6 +1087,11 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         {
             for (int i = 0; i < orchestrators.Length; i++)
             {
+                if (!orchestrators[i].Registry.ReadData().Documents.ContainsKey("dvv-doc:alpha-gossip-item"))
+                {
+                    return false;
+                }
+
                 var localDoc = orchestrators[i].TryGetLocalDocument<DvvTestState>("alpha-gossip-item");
                 if (localDoc == null)
                 {
@@ -1103,6 +1108,7 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
             return true;
         }, TimeSpan.FromSeconds(5));
 
+        await network.DrainAsync();
         recordedMessages.Clear();
 
         // Act 2 - All 5 servers exchange anti-entropy CrdtSync messages with each other across multiple rounds

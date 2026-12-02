@@ -44,23 +44,15 @@ public sealed class SystemRegistryServiceProvider : IServiceProvider, IKeyedServ
                 return decoratedShardIdProvider;
             }
 
-            IShardIdProvider? resolved = null;
-            if (inner.GetService(typeof(IEnumerable<IShardIdProvider>)) is IEnumerable<IShardIdProvider> allProviders)
+            var resolved = inner.GetService(typeof(IShardIdProvider)) as IShardIdProvider;
+            if (resolved == null && inner.GetService(typeof(IEnumerable<IShardIdProvider>)) is IEnumerable<IShardIdProvider> allProviders)
             {
                 foreach (var candidate in allProviders)
                 {
-                    if (candidate is not SystemRegistryShardIdProviderDecorator)
-                    {
-                        resolved = candidate;
-                    }
-                    else
-                    {
-                        resolved ??= candidate;
-                    }
+                    resolved = candidate;
                 }
             }
 
-            resolved ??= inner.GetService(typeof(IShardIdProvider)) as IShardIdProvider;
             if (resolved == null)
             {
                 return null;
@@ -86,23 +78,15 @@ public sealed class SystemRegistryServiceProvider : IServiceProvider, IKeyedServ
                 return decoratedDocumentIdProvider;
             }
 
-            IDocumentIdProvider? resolved = null;
-            if (inner.GetService(typeof(IEnumerable<IDocumentIdProvider>)) is IEnumerable<IDocumentIdProvider> allProviders)
+            var resolved = inner.GetService(typeof(IDocumentIdProvider)) as IDocumentIdProvider;
+            if (resolved == null && inner.GetService(typeof(IEnumerable<IDocumentIdProvider>)) is IEnumerable<IDocumentIdProvider> allProviders)
             {
                 foreach (var candidate in allProviders)
                 {
-                    if (candidate is not SystemRegistryDocumentIdProviderDecorator)
-                    {
-                        resolved = candidate;
-                    }
-                    else
-                    {
-                        resolved ??= candidate;
-                    }
+                    resolved = candidate;
                 }
             }
 
-            resolved ??= inner.GetService(typeof(IDocumentIdProvider)) as IDocumentIdProvider;
             if (resolved == null)
             {
                 return null;

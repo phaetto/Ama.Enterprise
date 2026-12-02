@@ -1568,12 +1568,26 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         }
 
         List<CrdtOperation>? normalized = null;
-        Dictionary<string, long>? maxShardClockByReplica = null;
+        var replicaContext = serviceProvider.GetService<ReplicaContext>();
+        DottedVersionVector? shardDvv = null;
+
+        if (replicaContext != null)
+        {
+            if (!replicaContext.ShardVersionVectors.TryGetValue(ShardId, out shardDvv))
+            {
+                shardDvv = new DottedVersionVector();
+                replicaContext.ShardVersionVectors[ShardId] = shardDvv;
+            }
+        }
 
         for (int i = 0; i < ops.Count; i++)
         {
             var op = ops[i];
-            if (!string.Equals(op.ShardId, ShardId, StringComparison.Ordinal))
+            var effectiveClock = op.ShardClock > 0 ? op.ShardClock : op.Clock;
+            var needsShardIdNormalization = !string.Equals(op.ShardId, ShardId, StringComparison.Ordinal);
+            var needsClockNormalization = op.ShardClock <= 0 && effectiveClock > 0;
+
+            if (needsShardIdNormalization || needsClockNormalization)
             {
                 if (normalized == null)
                 {
@@ -1584,7 +1598,11 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     }
                 }
 
-                op = op with { ShardId = ShardId };
+                op = op with
+                {
+                    ShardId = ShardId,
+                    ShardClock = effectiveClock > 0 ? effectiveClock : op.ShardClock
+                };
                 normalized.Add(op);
             }
             else if (normalized != null)
@@ -1592,27 +1610,13 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 normalized.Add(op);
             }
 
-            if (!string.IsNullOrEmpty(op.ReplicaId))
+            if (shardDvv != null && effectiveClock > 0 && !string.IsNullOrEmpty(op.ReplicaId))
             {
-                var effectiveClock = op.ShardClock > 0 ? op.ShardClock : op.Clock;
-                if (effectiveClock > 0)
+                lock (shardDvv)
                 {
-                    maxShardClockByReplica ??= new Dictionary<string, long>(StringComparer.Ordinal);
-                    if (!maxShardClockByReplica.TryGetValue(op.ReplicaId, out var existingClock) || effectiveClock > existingClock)
-                    {
-                        maxShardClockByReplica[op.ReplicaId] = effectiveClock;
-                    }
+                    shardDvv.Add(stringPool.GetOrAdd(op.ReplicaId), effectiveClock);
                 }
             }
-        }
-
-        if (maxShardClockByReplica is { Count: > 0 })
-        {
-            var map = new ShardVersionVectorMap
-            {
-                [ShardId] = new DottedVersionVector(maxShardClockByReplica, new Dictionary<string, ISet<long>>(StringComparer.Ordinal))
-            };
-            versionVectorManager.MergeShardState(ShardId, map);
         }
 
         return normalized != null ? new CrdtPatch(normalized) : patch;

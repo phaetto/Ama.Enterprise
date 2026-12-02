@@ -30,9 +30,15 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
 {
     private readonly ICrdtSerializer serializer;
     private readonly ILogger<CrdtStateSyncPayloadProcessor> logger;
-    private readonly ConcurrentDictionary<(string ScopeReplicaId, string PeerReplicaId, string ShardId), SnapshotDispatchState> recentSnapshotDispatches = new();
+    private readonly ConcurrentDictionary<SnapshotDispatchKey, SnapshotDispatchState> recentSnapshotDispatches = new();
 
-    private readonly record struct SnapshotDispatchState(long DispatchedAtTicks, long CooldownMs, DottedVersionVector DispatchedDvv);
+    private readonly record struct SnapshotDispatchKey(string ScopeReplicaId, string PeerReplicaId, string ShardId);
+
+    private readonly record struct SnapshotDispatchState(
+        long DispatchedAtTicks,
+        long CooldownMs,
+        DottedVersionVector DispatchedDvv,
+        DottedVersionVector PeerSourceDvv);
 
     public CrdtStateSyncPayloadProcessor(
         ICrdtSerializer serializer,
@@ -241,44 +247,52 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                     missingOpsStreams.Add(journalManager.GetMissingOperationsAsync(shardId, req, cancellationToken));
                 }
 
-                    if (!req.IsBehind && IsVersionVectorEmpty(sourceVector))
+                var addedNoCausalOverlap = false;
+                if (!req.IsBehind && IsVersionVectorEmpty(sourceVector))
+                {
+                    var registryDocInstance = scope.Orchestrator.Registry;
+                    if (syncMsg.IsTopologyAnnouncementOnly &&
+                        registryDocInstance != null &&
+                        string.Equals(shardId, registryDocInstance.ShardId, StringComparison.Ordinal))
                     {
-                        var registryDocInstance = scope.Orchestrator.Registry;
-                        if (syncMsg.IsTopologyAnnouncementOnly &&
-                            registryDocInstance != null &&
-                            string.Equals(shardId, registryDocInstance.ShardId, StringComparison.Ordinal))
+                        var localRegistryData = registryDocInstance.ReadData();
+                        if (localRegistryData?.Documents is { Count: > 0 })
                         {
-                            var localRegistryData = registryDocInstance.ReadData();
-                            if (localRegistryData?.Documents is { Count: > 0 })
-                            {
-                                shardsWithNoCausalOverlap.Add(shardId);
-                            }
+                            shardsWithNoCausalOverlap.Add(shardId);
+                            addedNoCausalOverlap = true;
                         }
-                        else if (!syncMsg.IsTopologyAnnouncementOnly
-                             && !(IsVersionVectorEmpty(sourceVector) && IsVersionVectorEmpty(targetVector)))
+                    }
+                    else if (!syncMsg.IsTopologyAnnouncementOnly
+                         && !(IsVersionVectorEmpty(sourceVector) && IsVersionVectorEmpty(targetVector)))
+                    {
+                        var shouldIncludeShard = !shardingEnabled;
+                        if (shardingEnabled)
                         {
-                            var shouldIncludeShard = !shardingEnabled;
-                            if (shardingEnabled)
-                            {
-                                var targetNodes = await distributionManager.GetTargetNodesForShardAsync(shardId, cancellationToken).ConfigureAwait(false);
-                                shouldIncludeShard = targetNodes.Contains(syncMsg.ReplicaId, StringComparer.Ordinal);
-                            }
+                            var targetNodes = await distributionManager.GetTargetNodesForShardAsync(shardId, cancellationToken).ConfigureAwait(false);
+                            shouldIncludeShard = targetNodes.Contains(syncMsg.ReplicaId, StringComparer.Ordinal);
+                        }
 
-                            if (shouldIncludeShard)
+                        if (shouldIncludeShard)
+                        {
+                            for (int d = 0; d < documents.Count; d++)
                             {
-                                for (int d = 0; d < documents.Count; d++)
+                                if (string.Equals(documents[d].ShardId, shardId, StringComparison.Ordinal) &&
+                                    !string.Equals(documents[d].DocumentId, scope.Orchestrator.Registry.DocumentId, StringComparison.Ordinal))
                                 {
-                                    if (string.Equals(documents[d].ShardId, shardId, StringComparison.Ordinal) &&
-                                        !string.Equals(documents[d].DocumentId, scope.Orchestrator.Registry.DocumentId, StringComparison.Ordinal))
-                                    {
-                                        shardsWithNoCausalOverlap.Add(shardId);
-                                        break;
-                                    }
+                                    shardsWithNoCausalOverlap.Add(shardId);
+                                    addedNoCausalOverlap = true;
+                                    break;
                                 }
                             }
                         }
                     }
                 }
+
+                if (!req.IsBehind && !addedNoCausalOverlap && !syncMsg.IsTopologyAnnouncementOnly)
+                {
+                    recentSnapshotDispatches.TryRemove(new SnapshotDispatchKey(scope.ReplicaId, syncMsg.ReplicaId, shardId), out _);
+                }
+            }
 
             if (requirements.Count == 0 && shardsWithNoCausalOverlap.Count == 0)
             {
@@ -307,30 +321,16 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
 
                 shardsRequiringSnapshot.RemoveWhere(shardId =>
                 {
-                    var key = (scope.ReplicaId, syncMsg.ReplicaId, shardId);
-                    if (!recentSnapshotDispatches.TryGetValue(key, out var prevDispatch))
-                    {
-                        return false;
-                    }
-
-                    if (nowTicks - prevDispatch.DispatchedAtTicks >= prevDispatch.CooldownMs)
-                    {
-                        return false;
-                    }
-
-                    if (!safeLocalState.TryGetValue(shardId, out var currentLocalDvv))
-                    {
-                        return true;
-                    }
-
-                    var deltaReq = syncService.CalculateRequirement(
+                    var peerSourceVector = syncMsg.State.TryGetValue(shardId, out var psv) ? psv : new DottedVersionVector();
+                    return ShouldThrottleShardDispatch(
+                        scope.ReplicaId,
                         syncMsg.ReplicaId,
-                        prevDispatch.DispatchedDvv,
                         replicaContext.ReplicaId,
-                        currentLocalDvv,
-                        shardId);
-
-                    return !deltaReq.IsBehind;
+                        shardId,
+                        nowTicks,
+                        peerSourceVector,
+                        safeLocalState,
+                        syncService);
                 });
 
                 if (shardsRequiringSnapshot.Count > 0)
@@ -463,12 +463,17 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                             : Math.Clamp(baseDynamicCooldownMs + (docsInShard.Count * 25L), baseDynamicCooldownMs, 300_000L);
 
                         ShardVersionVectorMap? consistentShardState = null;
+                        var peerShardSourceDvv = syncMsg.State.TryGetValue(shardId, out var rawPeerShardDvv)
+                            ? CloneDvv(rawPeerShardDvv)
+                            : new DottedVersionVector();
+                        var dispatchKey = new SnapshotDispatchKey(scope.ReplicaId, syncMsg.ReplicaId, shardId);
+
                         if (latestSnapshotState.TryGetValue(shardId, out var shardDvv) ||
                             safeLocalState.TryGetValue(shardId, out shardDvv))
                         {
                             consistentShardState = new ShardVersionVectorMap { [shardId] = shardDvv };
                             dispatchedShardState[shardId] = shardDvv;
-                            recentSnapshotDispatches[(scope.ReplicaId, syncMsg.ReplicaId, shardId)] = new SnapshotDispatchState(Environment.TickCount64, dynamicCooldownMs, shardDvv);
+                            recentSnapshotDispatches[dispatchKey] = new SnapshotDispatchState(Environment.TickCount64, dynamicCooldownMs, shardDvv, peerShardSourceDvv);
                         }
 
                         for (int i = 0; i < docsInShard.Count; i++)
@@ -508,7 +513,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
 
                             if (consistentShardState != null && (i + 1) % 25 == 0 && consistentShardState.TryGetValue(shardId, out var refreshedDvv))
                             {
-                                recentSnapshotDispatches[(scope.ReplicaId, syncMsg.ReplicaId, shardId)] = new SnapshotDispatchState(Environment.TickCount64, dynamicCooldownMs, refreshedDvv);
+                                recentSnapshotDispatches[dispatchKey] = new SnapshotDispatchState(Environment.TickCount64, dynamicCooldownMs, refreshedDvv, peerShardSourceDvv);
                             }
                         }
                     }
@@ -535,23 +540,19 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                 foreach (var shardOpKvp in opsByShard)
                 {
                     var shardId = shardOpKvp.Key;
-                    var key = (scope.ReplicaId, syncMsg.ReplicaId, shardId);
-                    if (recentSnapshotDispatches.TryGetValue(key, out var prevDispatch) &&
-                        nowTicks - prevDispatch.DispatchedAtTicks < prevDispatch.CooldownMs &&
-                        safeLocalState.TryGetValue(shardId, out var currentLocalDvv))
+                    var peerSourceVector = syncMsg.State.TryGetValue(shardId, out var psv) ? psv : new DottedVersionVector();
+                    if (ShouldThrottleShardDispatch(
+                        scope.ReplicaId,
+                        syncMsg.ReplicaId,
+                        replicaContext.ReplicaId,
+                        shardId,
+                        nowTicks,
+                        peerSourceVector,
+                        safeLocalState,
+                        syncService))
                     {
-                        var deltaReq = syncService.CalculateRequirement(
-                            syncMsg.ReplicaId,
-                            prevDispatch.DispatchedDvv,
-                            replicaContext.ReplicaId,
-                            currentLocalDvv,
-                            shardId);
-
-                        if (!deltaReq.IsBehind)
-                        {
-                            throttledPatchShards.Add(shardId);
-                            continue;
-                        }
+                        throttledPatchShards.Add(shardId);
+                        continue;
                     }
 
                     if (safeLocalState.TryGetValue(shardId, out var dispatchedDvv))
@@ -559,7 +560,8 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                         var dynamicPatchCooldownMs = startupSec <= 1
                             ? basePatchCooldownMs
                             : Math.Clamp(basePatchCooldownMs + (shardOpKvp.Value * 5L), basePatchCooldownMs, 300_000L);
-                        recentSnapshotDispatches[key] = new SnapshotDispatchState(nowTicks, dynamicPatchCooldownMs, dispatchedDvv);
+                        var key = new SnapshotDispatchKey(scope.ReplicaId, syncMsg.ReplicaId, shardId);
+                        recentSnapshotDispatches[key] = new SnapshotDispatchState(nowTicks, dynamicPatchCooldownMs, dispatchedDvv, CloneDvv(peerSourceVector));
                     }
                 }
 
@@ -674,5 +676,75 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
         }
 
         return true;
+    }
+
+    private bool ShouldThrottleShardDispatch(
+        string scopeReplicaId,
+        string peerReplicaId,
+        string localReplicaId,
+        string shardId,
+        long nowTicks,
+        DottedVersionVector peerSourceVector,
+        ShardVersionVectorMap safeLocalState,
+        IVersionVectorSyncService syncService)
+    {
+        var key = new SnapshotDispatchKey(scopeReplicaId, peerReplicaId, shardId);
+        if (!recentSnapshotDispatches.TryGetValue(key, out var prevDispatch))
+        {
+            return false;
+        }
+
+        if (nowTicks - prevDispatch.DispatchedAtTicks >= prevDispatch.CooldownMs)
+        {
+            return false;
+        }
+
+        var peerRegressionCheck = syncService.CalculateRequirement(
+            peerReplicaId,
+            peerSourceVector,
+            peerReplicaId,
+            prevDispatch.PeerSourceDvv,
+            shardId);
+
+        if (peerRegressionCheck.IsBehind)
+        {
+            recentSnapshotDispatches.TryRemove(key, out _);
+            return false;
+        }
+
+        if (!safeLocalState.TryGetValue(shardId, out var currentLocalDvv))
+        {
+            return true;
+        }
+
+        var deltaReq = syncService.CalculateRequirement(
+            peerReplicaId,
+            prevDispatch.DispatchedDvv,
+            localReplicaId,
+            currentLocalDvv,
+            shardId);
+
+        return !deltaReq.IsBehind;
+    }
+
+    private static DottedVersionVector CloneDvv(DottedVersionVector source)
+    {
+        var versions = source.Versions != null && source.Versions.Count > 0
+            ? new Dictionary<string, long>(source.Versions, StringComparer.Ordinal)
+            : new Dictionary<string, long>(StringComparer.Ordinal);
+
+        var dots = new Dictionary<string, ISet<long>>(StringComparer.Ordinal);
+        if (source.Dots != null)
+        {
+            foreach (var kvp in source.Dots)
+            {
+                if (kvp.Value != null && kvp.Value.Count > 0)
+                {
+                    dots[kvp.Key] = new HashSet<long>(kvp.Value);
+                }
+            }
+        }
+
+        return new DottedVersionVector(versions, dots);
     }
 }
