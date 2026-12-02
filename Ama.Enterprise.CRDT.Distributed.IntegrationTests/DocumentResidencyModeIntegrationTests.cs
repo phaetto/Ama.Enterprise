@@ -6,7 +6,9 @@ using Ama.CRDT.Extensions;
 using Ama.CRDT.Models;
 using Ama.CRDT.Models.Aot;
 using Ama.CRDT.Models.Intents;
+using Ama.CRDT.Services;
 using Ama.CRDT.Services.Providers;
+using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
@@ -571,6 +573,203 @@ public sealed class DocumentResidencyModeIntegrationTests
                 data.Tags.Count.ShouldBe(operationsPerDocument);
                 data.Metrics.Count.ShouldBe(operationsPerDocument);
             }
+        }
+    }
+
+    [IntegrationFact]
+    public async Task EstimateMemoryFootprint_ShouldNeverUnpackOrTouchLruCache_AndShouldReflectCurrentInMemoryForm()
+    {
+        // Part 1: Direct buffer verification using spy mocks and opaque non-deserializable bytes
+        using (var sp = BuildNode("ReplicaEstimatorDirect", CrdtDocumentResidencyMode.PackedMetadata))
+        {
+            var realMetadataManager = sp.GetRequiredService<ICrdtMetadataManager>();
+            var realSerializer = sp.GetRequiredService<ICrdtSerializer>();
+            var estimator = sp.GetRequiredService<ICrdtMemoryEstimator>();
+            var aotContexts = new CrdtAotContext[] { new ResidencyModeTestAotContext() };
+            var emptyDvv = new ShardVersionVectorMap();
+
+            var sampleState = new ResidencyTestState
+            {
+                Id = "est-buffer-doc",
+                Title = "DirectBufferTest",
+                Counter = 42,
+                Tags = new List<string> { "t1", "t2", "t3" },
+                Metrics = new Dictionary<string, int>(StringComparer.Ordinal) { ["cpu"] = 90, ["mem"] = 75 }
+            };
+            var sampleMetadata = realMetadataManager.Initialize(sampleState);
+            sampleMetadata.VersionVector["ReplicaEstimatorDirect"] = 12;
+            var sampleDoc = new CrdtDocument<ResidencyTestState>(sampleState, sampleMetadata);
+
+            var mockMetadataManager = new Mock<ICrdtMetadataManager>();
+            mockMetadataManager
+                .Setup(m => m.Pack(It.IsAny<CrdtDocument<ResidencyTestState>>()))
+                .Returns((CrdtDocument<ResidencyTestState> doc) => realMetadataManager.Pack(doc));
+            mockMetadataManager
+                .Setup(m => m.Unpack(It.IsAny<PackedCrdtDocument<ResidencyTestState>>()))
+                .Returns((PackedCrdtDocument<ResidencyTestState> packed) => realMetadataManager.Unpack(packed));
+
+            var mockLruCache = new Mock<ICrdtPackedBufferLruCache>();
+            mockLruCache.SetupGet(c => c.Capacity).Returns(4);
+
+            // 1a. PackedMetadataDocumentBuffer: packed form, pinned form, and already-cached form must never call Unpack or Touch
+            using (var packedBuffer = new PackedMetadataDocumentBuffer<ResidencyTestState>(
+                sampleDoc,
+                mockMetadataManager.Object,
+                realSerializer,
+                mockLruCache.Object))
+            {
+                var cachedMetaField = typeof(PackedMetadataDocumentBuffer<ResidencyTestState>)
+                    .GetField("cachedMetadata", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+                mockMetadataManager.Invocations.Clear();
+                mockLruCache.Invocations.Clear();
+
+                var packedFootprint = packedBuffer.EstimateFootprint(estimator, "est-buffer-doc", "shard-est", -1, emptyDvv, aotContexts);
+
+                mockMetadataManager.Verify(m => m.Unpack(It.IsAny<PackedCrdtDocument<ResidencyTestState>>()), Times.Never);
+                mockMetadataManager.Verify(m => m.Pack(It.IsAny<CrdtDocument<ResidencyTestState>>()), Times.Never);
+                mockLruCache.Verify(c => c.Touch(It.IsAny<ICrdtPackedBufferCacheable>()), Times.Never);
+                cachedMetaField.GetValue(packedBuffer).ShouldBeNull();
+                packedFootprint.DataBytes.ShouldBeGreaterThan(0L);
+                packedFootprint.MetadataBytes.ShouldBeGreaterThan(0L);
+
+                // Pinned state must not unpack or misreport packed metadata bytes as data bytes
+                packedBuffer.Pin();
+                var pinnedFootprint = packedBuffer.EstimateFootprint(estimator, "est-buffer-doc", "shard-est", -1, emptyDvv, aotContexts);
+                packedBuffer.Unpin();
+
+                pinnedFootprint.DataBytes.ShouldBe(0L);
+                pinnedFootprint.MetadataBytes.ShouldBeGreaterThan(0L);
+                mockMetadataManager.Verify(m => m.Unpack(It.IsAny<PackedCrdtDocument<ResidencyTestState>>()), Times.Never);
+
+                // Explicitly unpack into LRU cache, then verify estimation measures the current unpacked form without unpacking or touching LRU again
+                _ = packedBuffer.UnpackFullDocument();
+                cachedMetaField.GetValue(packedBuffer).ShouldNotBeNull();
+                mockMetadataManager.Invocations.Clear();
+                mockLruCache.Invocations.Clear();
+
+                var hotPackedFootprint = packedBuffer.EstimateFootprint(estimator, "est-buffer-doc", "shard-est", -1, emptyDvv, aotContexts);
+
+                mockMetadataManager.Verify(m => m.Unpack(It.IsAny<PackedCrdtDocument<ResidencyTestState>>()), Times.Never);
+                mockLruCache.Verify(c => c.Touch(It.IsAny<ICrdtPackedBufferCacheable>()), Times.Never);
+                hotPackedFootprint.MetadataBytes.ShouldBeGreaterThan(0L);
+                hotPackedFootprint.WholeDocumentBytes.ShouldBeGreaterThan(packedFootprint.WholeDocumentBytes);
+            }
+
+            // 1b. FullySerializedDocumentBuffer: opaque non-deserializable bytes prove deserialization never occurs during estimation
+            using (var opaqueSerializedBuffer = new FullySerializedDocumentBuffer<ResidencyTestState>(
+                sampleDoc,
+                realSerializer,
+                mockLruCache.Object))
+            {
+                var cachedDocField = typeof(FullySerializedDocumentBuffer<ResidencyTestState>)
+                    .GetField("cachedDocument", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+                var opaqueBytes = new byte[] { 0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA };
+                opaqueSerializedBuffer.StoreSerializedBytes(opaqueBytes);
+                mockLruCache.Invocations.Clear();
+
+                var opaqueFootprint = opaqueSerializedBuffer.EstimateFootprint(estimator, "est-opaque-doc", "shard-est", -1, emptyDvv, aotContexts);
+
+                cachedDocField.GetValue(opaqueSerializedBuffer).ShouldBeNull();
+                mockLruCache.Verify(c => c.Touch(It.IsAny<ICrdtPackedBufferCacheable>()), Times.Never);
+                opaqueFootprint.DataBytes.ShouldBe((long)opaqueBytes.Length);
+                opaqueFootprint.MetadataBytes.ShouldBe(0L);
+                opaqueFootprint.DataAndMetadataBytes.ShouldBe(24L + opaqueBytes.Length);
+            }
+
+            // 1c. FullySerializedDocumentBuffer: serialized vs already-cached form reflects current state without touching LRU
+            using (var serializedBuffer = new FullySerializedDocumentBuffer<ResidencyTestState>(
+                sampleDoc,
+                realSerializer,
+                mockLruCache.Object))
+            {
+                var cachedDocField = typeof(FullySerializedDocumentBuffer<ResidencyTestState>)
+                    .GetField("cachedDocument", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+                mockLruCache.Invocations.Clear();
+                var serializedFootprint = serializedBuffer.EstimateFootprint(estimator, "est-buffer-doc", "shard-est", -1, emptyDvv, aotContexts);
+
+                cachedDocField.GetValue(serializedBuffer).ShouldBeNull();
+                mockLruCache.Verify(c => c.Touch(It.IsAny<ICrdtPackedBufferCacheable>()), Times.Never);
+                serializedFootprint.DataBytes.ShouldBeGreaterThan(0L);
+                serializedFootprint.MetadataBytes.ShouldBe(0L);
+
+                _ = serializedBuffer.UnpackFullDocument();
+                cachedDocField.GetValue(serializedBuffer).ShouldNotBeNull();
+                mockLruCache.Invocations.Clear();
+
+                var hotSerializedFootprint = serializedBuffer.EstimateFootprint(estimator, "est-buffer-doc", "shard-est", -1, emptyDvv, aotContexts);
+
+                mockLruCache.Verify(c => c.Touch(It.IsAny<ICrdtPackedBufferCacheable>()), Times.Never);
+                hotSerializedFootprint.MetadataBytes.ShouldBeGreaterThan(0L);
+                hotSerializedFootprint.WholeDocumentBytes.ShouldBeGreaterThan(serializedFootprint.WholeDocumentBytes);
+            }
+        }
+
+        // Part 2: End-to-end orchestrator + LRU cache verification across PackedMetadata and FullySerialized modes
+        var modes = new[]
+        {
+            CrdtDocumentResidencyMode.PackedMetadata,
+            CrdtDocumentResidencyMode.FullySerialized
+        };
+
+        foreach (var mode in modes)
+        {
+            using var provider = BuildNode("ReplicaEstimatorE2E", mode, lruCacheSize: 1);
+            var lruCache = provider.GetRequiredService<ICrdtPackedBufferLruCache>();
+            var scope = await provider.GetRequiredService<DistributedCrdtScopeManager>()
+                .GetOrCreateScopeAsync("ReplicaEstimatorE2E", cancellationToken: CancellationToken.None);
+            var orch = scope.Orchestrator;
+
+            await orch.CreateDocumentAsync("est-doc-1", "residency-doc", CancellationToken.None);
+            await orch.CreateDocumentAsync("est-doc-2", "residency-doc", CancellationToken.None);
+
+            // Populate both documents identically; est-doc-2 is modified last so est-doc-1 is evicted from LRU (capacity = 1)
+            foreach (var docId in new[] { "est-doc-1", "est-doc-2" })
+            {
+                await orch.ApplyIntentAsync<ResidencyTestState>(docId, new SetIntent("Payload"), nameof(ResidencyTestState.Title), CancellationToken.None);
+                await orch.ApplyIntentAsync<ResidencyTestState>(docId, new IncrementIntent(10), nameof(ResidencyTestState.Counter), CancellationToken.None);
+                for (var i = 0; i < 5; i++)
+                {
+                    await orch.ApplyIntentAsync<ResidencyTestState>(docId, new AddIntent($"tag-{i}"), nameof(ResidencyTestState.Tags), CancellationToken.None);
+                    await orch.ApplyIntentAsync<ResidencyTestState>(docId, new MapSetIntent($"m-{i}", i * 10), nameof(ResidencyTestState.Metrics), CancellationToken.None);
+                }
+            }
+
+            var doc1 = orch.TryGetLocalDocument<ResidencyTestState>("est-doc-1")!;
+            var doc2 = orch.TryGetLocalDocument<ResidencyTestState>("est-doc-2")!;
+
+            var bufferField = typeof(DistributedCrdtDocument<ResidencyTestState>)
+                .GetField("documentBuffer", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var buffer1 = bufferField.GetValue(doc1)!;
+            var buffer2 = bufferField.GetValue(doc2)!;
+            var cachedFieldName = mode == CrdtDocumentResidencyMode.PackedMetadata ? "cachedMetadata" : "cachedDocument";
+            var cachedField = buffer1.GetType().GetField(cachedFieldName, BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+            cachedField.GetValue(buffer1).ShouldBeNull();
+            cachedField.GetValue(buffer2).ShouldNotBeNull();
+            lruCache.Count.ShouldBe(1);
+
+            var doc1Footprint = await doc1.EstimateMemoryFootprintAsync(CancellationToken.None);
+            var doc1WholeSize = await doc1.EstimateObjectSizeAsync(CancellationToken.None);
+            var doc2HotFootprint = await doc2.EstimateMemoryFootprintAsync(CancellationToken.None);
+
+            // Estimating memory must never unpack est-doc-1 or evict est-doc-2
+            cachedField.GetValue(buffer1).ShouldBeNull();
+            cachedField.GetValue(buffer2).ShouldNotBeNull();
+            lruCache.Count.ShouldBe(1);
+            doc1WholeSize.ShouldBe(doc1Footprint.WholeDocumentBytes);
+            doc1Footprint.WholeDocumentBytes.ShouldBeLessThan(doc2HotFootprint.WholeDocumentBytes);
+
+            // Clearing the LRU cache packs est-doc-2; subsequent estimation must stay packed and report the reduced footprint
+            lruCache.Clear();
+            cachedField.GetValue(buffer2).ShouldBeNull();
+
+            var doc2PackedFootprint = await doc2.EstimateMemoryFootprintAsync(CancellationToken.None);
+            cachedField.GetValue(buffer2).ShouldBeNull();
+            lruCache.Count.ShouldBe(0);
+            doc2PackedFootprint.WholeDocumentBytes.ShouldBeLessThan(doc2HotFootprint.WholeDocumentBytes);
         }
     }
 

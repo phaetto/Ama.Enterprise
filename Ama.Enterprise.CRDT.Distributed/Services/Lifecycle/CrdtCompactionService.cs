@@ -90,6 +90,7 @@ public sealed class CrdtCompactionService : BackgroundService
 
                 try
                 {
+                    logger.LogInformation("[{ReplicaId}] CRDT metadata will begin for all active documents.", scope.ReplicaId);
                     compactionCyclesCounter.Add(1, tag);
 
                     var compactedCount = 0;
@@ -120,7 +121,7 @@ public sealed class CrdtCompactionService : BackgroundService
                         }
                     }
 
-                    logger.LogTrace("[{ReplicaId}] Completed scheduled CRDT metadata compaction across {Count} active documents.", scope.ReplicaId, compactedCount);
+                    logger.LogInformation("[{ReplicaId}] Completed scheduled CRDT metadata compaction across {Count} active documents.", scope.ReplicaId, compactedCount);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {

@@ -182,14 +182,14 @@ public interface IDistributedCrdtDocument
     Task FlushAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Estimates the total in-memory size in bytes of the entire document manager instance, including state, metadata, channels, pools, and telemetry.
+    /// Estimates the total in-memory size in bytes of the entire document manager instance in its current residency form without serializing, unpacking, or altering LRU cache residency.
     /// </summary>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task that represents the asynchronous operation and contains the estimated size in bytes.</returns>
     ValueTask<long> EstimateObjectSizeAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Estimates the detailed in-memory footprint of the document data, CRDT metadata, whole document manager instance, and shard version vector without serializing.
+    /// Estimates the detailed in-memory footprint of the document data, CRDT metadata, whole document manager instance, and shard version vector in its current residency form without serializing, unpacking, or altering LRU cache residency.
     /// </summary>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task that represents the asynchronous operation and contains the detailed memory footprint estimates.</returns>

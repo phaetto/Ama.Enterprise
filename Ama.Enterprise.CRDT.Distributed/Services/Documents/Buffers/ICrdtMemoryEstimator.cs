@@ -6,7 +6,7 @@ using Ama.CRDT.Models.Aot;
 using Ama.Enterprise.CRDT.Distributed.Models;
 
 /// <summary>
-/// Estimates the in-memory byte footprint of CRDT documents, metadata, and shard version vectors using AOT contexts.
+/// Estimates the current in-memory byte footprint of CRDT documents, metadata, and shard version vectors using AOT contexts without unpacking or serializing documents.
 /// </summary>
 /// <example>
 /// <code>

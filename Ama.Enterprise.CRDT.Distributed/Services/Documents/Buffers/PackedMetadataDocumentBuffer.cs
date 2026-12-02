@@ -288,13 +288,19 @@ public sealed class PackedMetadataDocumentBuffer<TState> : ICrdtDocumentBuffer<T
 
             if (Volatile.Read(ref pinCount) > 0)
             {
-                return estimator.EstimateFullySerializedDocumentFootprint(
+                var pinnedFootprint = estimator.EstimateFullySerializedDocumentFootprint(
                     metadataLength,
                     documentId,
                     shardId,
                     debounceBufferCapacity,
                     shardDvv,
                     rentedMetadataBuffer?.Length ?? 0);
+
+                return pinnedFootprint with
+                {
+                    DataBytes = 0L,
+                    MetadataBytes = pinnedFootprint.DataAndMetadataBytes
+                };
             }
 
             if (cachedMetadata != null)

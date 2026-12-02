@@ -93,7 +93,8 @@ public interface ICrdtDocumentBuffer<TState> : IDisposable where TState : class,
     byte[] GetSerializedBytes();
 
     /// <summary>
-    /// Estimates the managed heap footprint of this buffer and its surrounding document wrapper structures.
+    /// Estimates the managed heap footprint of this buffer in its current in-memory form and its surrounding document wrapper structures
+    /// without unpacking, deserializing, or altering LRU cache residency.
     /// </summary>
     /// <param name="estimator">The memory estimator service.</param>
     /// <param name="documentId">The document identifier.</param>
