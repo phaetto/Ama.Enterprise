@@ -1,7 +1,7 @@
 # Load Tests
 
 The application subjected to these load tests is available here:
-[Ama.Enterprise.Samples.HttpLoadBalancerPollingFeatureFlags](https://github.com/phaetto/Ama.Enterprise.Samples/tree/master/02-Scenarios/02-SassBackend/Ama.Enterprise.Samples.HttpLoadBalancerPollingFeatureFlags)
+[Ama.Enterprise.Samples.HttpLoadBalancerPollingFeatureFlags](https://github.com/phaetto/Ama.Enterprise.Samples/tree/master/02-Scenarios/02-SaasBackend/Ama.Enterprise.Samples.HttpLoadBalancerPollingFeatureFlags)
 
 ## Scenarios
 Two primary scenarios were tested in Azure:

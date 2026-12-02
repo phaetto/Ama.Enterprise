@@ -24,7 +24,7 @@ A .NET 10 enterprise-grade toolkit for building decentralized, masterless Peer-t
 
 The repo is still in preview and I am working to reach the 0.1 version. Until the version reaches 1.0 there will be frequent updates, fixes, but also _refactorings_ that might introduce breaking changes.
 
-The code is running on some PROD systems and is very stable. The main work now is to wrap up protocols, algorithms, and tooling to provide more features out-of-the-box.
+The code is running on some PROD systems and is considered stable for low item count (<10K). The main work now is on linear scaling (documents, nodes, replicas, shards, etc), wrap up protocols, algorithms, and tooling to provide more features out-of-the-box.
 
 ## Quickstart
 
@@ -85,12 +85,6 @@ This repository includes ready-to-use tooling designed to integrate into your de
 
 - P2P Telemetry CLI (`Ama.Enterprise.P2p.Telemetry.Cli`): A terminal UI built with `Terminal.Gui`. It connects to the mesh to gather and display cluster metrics, hardware stats, and network histories.
 
-## Prerequisites
-
-- [.NET 10.0 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) or later.
-- A compatible IDE such as Visual Studio 2022 (latest preview), JetBrains Rider, or VS Code.
-- *(Optional)* Azurite / Azure Storage Emulator if you plan to use the Azure Table Storage backend locally.
-
 ## Installation
 
 The toolkit is highly modular. You only need to install the packages required for your node architecture. 
@@ -116,77 +110,6 @@ dotnet add package Ama.Enterprise.CRDT.Distributed.TableStorage
 
 # MessagePack AOT serialization support
 dotnet add package Ama.Enterprise.CRDT.MessagePack
-```
-
-## Quick Start
-
-### 1. Setup AOT Contexts & DI
-
-Define your CRDT models and hook up the network and distributed orchestration services in your standard DI container.
-
-```csharp
-using Microsoft.Extensions.DependencyInjection;
-using Ama.CRDT.Extensions;
-using Ama.Enterprise.CRDT.Distributed.Extensions;
-using Ama.Enterprise.P2p.Extensions;
-using Ama.Enterprise.Licensing.Extensions;
-using Ama.Enterprise.Licensing.Models;
-
-var services = new ServiceCollection();
-
-// 1. Declare Community (Source-Available) or Enterprise license type
-services.ConfigureAmaCommunityLicense(); 
-
-// 2. Add Distributed CRDT Core Services
-services.AddDistributedCrdtCore(options =>
-{
-    options.ActiveSyncEnabled = true;
-    options.CheckpointIntervalSeconds = 30;
-    options.AntiEntropyIntervalSeconds = 5;
-    options.JournalBackpressureCeilingThreshold = 10000;
-});
-
-// 3. Register your AOT JSON Contexts and Types
-services.AddCrdt()
-        .AddCrdtJsonTypeInfoResolver(MyJsonContext.Default)
-        .AddCrdtAotContext(new MyCrdtAotContext())
-        .AddCrdtSerializableType<TaskItem>("task-item")
-        .AddCrdtSystemTextJson();
-
-// 4. Register generic CRDT documents into the Orchestrator
-services.AddDistributedDocumentType<TaskListState>("task-list");
-
-// 5. Bind the Orchestrator to a specific P2P Mesh architecture
-services.AddDistributedCrdtP2p("internal", replicaId: "node-1");
-
-// 6. Configure the Network Mesh (Transports & Discovery)
-services.AddP2pMesh("internal")
-        .AddGossipNetwork()
-        .AddTcpTransport(options => { options.ListenPort = 8100; })
-        .AddUdpPeerDiscovery(options => 
-        {
-            options.MulticastAddress = "239.255.0.2";
-            options.MulticastPort = 8036;
-        })
-        .AddUdpPeerHandshake(options => { options.ListenPort = 8037; });
-```
-
-### 2. Interact with Distributed Documents
-
-Once booted, retrieve your documents from the orchestrator. Any mutations are automatically broadcast to all connected peers in the mesh.
-
-```csharp
-var scopeManager = provider.GetRequiredService<DistributedCrdtScopeManager>();
-var scope = scopeManager.GetOrCreateScope("node-1");
-
-var orchestrator = scope.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
-var taskManager = scope.ServiceProvider.GetRequiredService<ITaskManager>();
-
-// Create a distributed document locally (it will replicate to the mesh)
-await orchestrator.CreateDocumentAsync("dev-team-list", "task-list", cancellationToken);
-
-// Mutate the state. Changes are synced across the network!
-await taskManager.SetTaskAsync("dev-team-list", "task-1", "Review PR", isDone: false, cancellationToken);
 ```
 
 ## AI Coding Assistance

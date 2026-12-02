@@ -21,7 +21,7 @@
 | `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/ConsistentHashShardDistributionManagerIntegrationTests.cs` | Added edge-case test verifying multi-mesh replica bindings aggregate and deduplicate active peers across bound meshes while ignoring unrelated meshes. |
 | `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/DocumentOrchestratorIntegrationTests.cs` | Updated `OrchestratorCommandStripePool_ShouldMultiplexConcurrentScopes_AndFlushCleanly` to resolve the unified `IDocumentCommandStripePool`. |
 | `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/DocumentResidencyModeIntegrationTests.cs` | Added integration test verifying O(1) LRU caching, promotion, eviction packing, and data integrity for `PackedMetadata` and `FullySerialized` residency modes. |
-| `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/DvvExchangeAndOscillationIntegrationTests.cs` | Flushed `orchB` before draining the second network leg in `TwoReplicas_AmnesiaRestartWithTrimmedRemoteJournal_ShouldRestoreOwnDvvFromSnapshot_AndNeverOscillateSnapshots` so `ProvideSnapshotAsync` enqueued on `orchB`'s stripe is sent over the mock network before flushing `orchA`. |
+| `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/DvvExchangeAndOscillationIntegrationTests.cs` | Verified registry convergence and drained in-flight gossip tasks before steady-state sync assertions in `MultiServer_GossipItemCreation_FollowedByFullMeshSync_ShouldNotSendSnapshotsBackToCreatorOrBounce`. |
 | `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/DynamicShardingTopologyIntegrationTests.cs` | Drained in-flight packets and flushed orchestrator pipelines in `JoinNodeAsync` and `SyncAllNodesAsync`. |
 | `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/EvictionIntegrationTests.cs` | Registered and resolved shared `MemoryCrdtStorage` via DI. |
 | `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/GracefulShutdownIntegrationTests.cs` | Added integration test verifying that repeated `CrdtDocumentOrchestrator.FlushAsync` and shutdown flushes interleaved with fire-and-forget operations never deadlock. |
@@ -117,7 +117,6 @@
 | `$/Ama.Enterprise.CRDT.Distributed/Models/IntentDeliveryMode.cs` | Enum specifying `Acknowledged` vs `FireAndForget` delivery modes when forwarding operation intents to distributed CRDT shards. |
 | `$/Ama.Enterprise.CRDT.Distributed/Models/OrchestratorInitializationStage.cs` | Enum defining `NotStarted`, `Initializing`, and `Initialized` lifecycle stages for `ICrdtDocumentOrchestrator`. |
 | `$/Ama.Enterprise.CRDT.Distributed/Models/PooledDocumentCommand.cs` | Added `DocumentCommandType.TrimJournal` defaulting to `CrdtCommandPriority.High` for reactive soft journal trimming. |
-| `$/Ama.Enterprise.CRDT.Distributed/Models/PooledOrchestratorCommand.cs` | Updated `SetResult`, `SetException`, and `TryReleaseAndReset` to return a boolean indicating when the final lifecycle reference is released so commands are only returned to the pool after both worker and caller have finished. |
 | `$/Ama.Enterprise.CRDT.Distributed/Models/ScopeAccessContext.cs` | Readonly record struct carrying `ScopeId`, `PeerNetworkId`, `MeshId`, and `MessageType` for `IScopeAccessPolicy` evaluations. |
 | `$/Ama.Enterprise.CRDT.Distributed/Models/SerializedDocumentCheckpointDto.cs` | Readonly record struct representing a pre-serialized CRDT document checkpoint payload for batch persistence. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/AntiEntropy/CrdtAntiEntropyCoordinator.cs` | Eliminated $O(N_{\text{documents}})$ active document enumeration in `GetLocalAntiEntropyShardsAsync` when `IShardVersionVectorManager` already tracks registered shard IDs. |
@@ -130,9 +129,6 @@
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Commands/IDocumentCommandPipeline.cs` | Added `IsCurrentThreadProcessingTarget(IDocumentCommandTarget)` to verify target shard stripe affinity before inline execution. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Commands/IDocumentCommandStripePool.cs` | Added `IsCurrentThreadProcessingTarget(IDocumentCommandTarget)` and `TryEnqueueFireAndForget` to the unified command stripe pool contract. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Commands/IDocumentCommandTarget.cs` | Added `IsInitialized` and `WaitForInitializationGateAsync` to gate document stripe command processing until initialization completes. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/Commands/IOrchestratorCommandStripePool.cs` | Interface for the singleton striped orchestrator command processor. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/Commands/IOrchestratorCommandTarget.cs` | Added `IsInitialized` and `WaitForInitializationGateAsync` to gate orchestrator stripe command processing until initialization completes. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/Commands/OrchestratorCommandStripePool.cs` | Fixed `AsyncLocal<int>` stripe index default value (using 1-based `CurrentStripeIndexPlusOne` so uninitialized `ExecutionContext` instances evaluate to `-1` instead of stripe `0`) and ensured commands are only enqueued to `commandPool` when `TryReleaseAndReset()` releases the final reference. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/CrdtDocumentOrchestrator.cs` | Added $O(1)$ delta registry entry evaluation (`EnqueueRegistryEntryEvaluationAsync` and `ProcessDeltaRegistryEntriesInternalAsync`) so sequential document creations do not trigger $O(N^2)$ full registry scans on the system registry stripe. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/DistributedCrdtScopeManager.cs` | Referenced `DistributedCrdtScopeFactory.DistributedCrdtScope` in `GetOrCreateScopeAsync`. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/Buffers/CrdtMemoryEstimator.cs` | Accounted for actual rented `ArrayPool<byte>` buffer capacity and dictionary bucket slack in memory footprint estimates. |
@@ -144,15 +140,15 @@
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/Buffers/ICrdtPackedBufferLruCache.cs` | Interface for the O(1) Least Recently Used (LRU) cache managing unpacked state for hot `PackedMetadata` and `FullySerialized` document buffers. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/Buffers/PackedMetadataDocumentBuffer.cs` | Integrated `ICrdtPackedBufferLruCache` so hot documents retain unpacked `CrdtMetadata` in memory and lazily pack into the pooled byte buffer upon LRU eviction. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/Buffers/UnpackedDocumentBuffer.cs` | `ICrdtDocumentBuffer<TState>` implementation keeping the full `CrdtDocument<TState>` materialized on the heap. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/DistributedCrdtDocument.cs` | Injected `ICrdtPackedBufferLruCache` into `PackedMetadataDocumentBuffer` and `FullySerializedDocumentBuffer`. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/DocumentFactory.cs` | Resolved the latest registered `IShardIdProvider` and ensured `SystemRegistryShardIdProviderDecorator` is initialized in `ScopedDocumentDependencies`. |
+| `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/DistributedCrdtDocument.cs` | Updated `NormalizePatchShardId` to record causal clocks via `DottedVersionVector.Add` instead of contiguous `MergeShardState`, preserving out-of-order dots and gaps. |
+| `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/DocumentFactory.cs` | Simplified `ShardIdProvider` resolution in `ScopedDocumentDependencies` to use the decorated service provider directly. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/DocumentFactoryRegistry.cs` | Default singleton implementation of `IDocumentFactoryRegistry` caching type-to-alias and alias-to-factory mappings across all scopes. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/IDistributedCrdtDocument.cs` | Added `TryPrepareCheckpoint` and `RestoreDirtyAfterFailedCheckpoint` to support zero-overhead batched document checkpointing. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/IDocumentFactory.cs` | Factory interface for AOT-friendly creation and deserialization of strongly-typed distributed CRDT document containers. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/IDocumentFactoryRegistry.cs` | Singleton registry interface mapping document state types and string aliases to `IDocumentFactory` instances. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/SystemRegistryDocumentIdProviderDecorator.cs` | Updated `EnsureInnerResolved` to inspect `IEnumerable<IDocumentIdProvider>` and wrap the latest custom provider registered in DI. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/SystemRegistryServiceProvider.cs` | Implemented `IKeyedServiceProvider`, `IServiceProviderIsService`, and `IServiceProviderIsKeyedService` on `SystemRegistryServiceProvider` so keyed service resolutions (such as `GetKeyedService<ICrdtMapReduceExecutor>`) delegate to the underlying `IServiceProvider`. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/SystemRegistryShardIdProviderDecorator.cs` | Resolved boxed `CrdtDocument<object>` calls from `CrdtPatcher` by extracting the runtime document ID and type and delegating to `IShardIdProvider.GetShardId(IComparable, Type)`. |
+| `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/SystemRegistryServiceProvider.cs` | Fixed `GetService` to resolve the latest registered `IShardIdProvider` and `IDocumentIdProvider` rather than sticking on the first `SystemRegistry*Decorator`. |
+| `$/Ama.Enterprise.CRDT.Distributed/Services/Documents/SystemRegistryShardIdProviderDecorator.cs` | Updated `EnsureInnerResolved` to only override the inner provider when a custom or decorated provider was registered after the current decorator instance. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/ICrdtDocumentOrchestrator.cs` | Added `GetDocumentDataAsync<TState>` to retrieve materialized domain data without unpacking CRDT metadata on local reads. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Lifecycle/CrdtCheckpointService.cs` | Skipped periodic document byte serialization in `CrdtCheckpointService` when backed by ephemeral `MemoryCrdtStorage`. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Lifecycle/CrdtCompactionService.cs` | Used `EnumerateActiveDocuments()` instead of `GetActiveDocuments()` to avoid allocating a full list copy of all active documents during compaction cycles. |
@@ -187,7 +183,7 @@
 | `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtP2pPayloadHandler.cs` | Updated `RelayPatchAcrossBoundMeshesAsync` and `RejectEvictedReplicaAsync` to use `GetWireScopeId(scope)` so default host replica scopes never stamp their local `HostReplicaId` as `wrapper.ScopeId` when relaying across meshes. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtPatchBroadcaster.cs` | Made `CrdtPatchBroadcaster.Dispose()` idempotent so both `DistributedCrdtScope.DisposePatchObservers()` and the DI scope container can safely dispose it. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtRpcPayloadProcessor.cs` | Flushed target document and `IDocumentPatchObserver` instances before returning `CrdtIntentRes` for acknowledged remote intent RPCs so generated patches are dispatched to secondary shard replicas before acknowledging the write. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtStateSyncPayloadProcessor.cs` | Fixed direct `CrdtSnapshot` construction to use `snapshotResult.SnapshotData` instead of the `CrdtSnapshotDataDto` wrapper struct. |
+| `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtStateSyncPayloadProcessor.cs` | Cleared per-shard dispatch cooldowns once peers catch up and bypassed cooldown throttling when a peer's reported shard DVV regresses after an amnesia restart. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtTopologyObserver.cs` | Simplified peer join scope checks to use `IScopeTopologyProvider` directly. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/ICrdtRpcPayloadProcessor.cs` | Interface for processing incoming P2P RPC request and response payloads for remote document reads, intent forwarding, and Map/Reduce batches. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/ICrdtStateSyncPayloadProcessor.cs` | Interface for processing incoming anti-entropy `CrdtSync` messages, evaluating causal journal requirements, and dispatching missing operations or snapshots. |
@@ -528,7 +524,6 @@
 | `$/Ama.Enterprise.Project.Tests.Common/Networking/NetworkResourceManager.cs` | No description provided. |
 | `$/Ama.Enterprise.slnx` | Updated solution structure definitions tracking explicitly configured bounds explicitly modifying renamed structural instances. |
 | `$/CodingStandards.md` | No description provided. |
-| `$/FilesDescription - Old.md` | No description provided. |
 | `$/FilesDescription.md` | No description provided. |
 | `$/Images/Enterprise CRDTs - Distributed CRDTs.png` | No description provided. |
 | `$/Images/Enterprise CRDTs - End Products Overview.png` | No description provided. |
@@ -552,7 +547,6 @@
 | `$/LICENSE` | Dual-license agreement detailing the revenue-capped Community and Enterprise honor-based terms, updated to enforce strictly constrained GPLv3 or standard license bounds for forks and derivative works. |
 | `$/README.md` | Primary introduction documentation explaining the core architecture, capabilities, getting started guide, and repository structure for the decentralized P2P toolkit. Language simplified for easier reading. |
 | `$/apps-todo.txt` | No description provided. |
-| `$/command-stripe-unification-plan.md` | Cleaned up duplicate Phase 5 checklist items. |
 | `$/global.json` | No description provided. |
 | `$/journal-serialization-plan.md` | No description provided. |
 | `$/performance.md` | Contains comprehensive load testing scenarios, architecture setups, and performance metrics validating the system's resilience and throughput under different Azure App Service plans. |
