@@ -131,7 +131,8 @@ public static class Program
             options.CheckpointIntervalSeconds = 3;
             options.AntiEntropyIntervalSeconds = 5;
             options.MaintenanceIntervalSeconds = 5 * 60;
-            options.CompactionTtlSeconds = 5 * 60;
+            options.CompactionTtlSeconds = 10 * 60;
+            options.CompactionIntervalSeconds = 20 * 60;
             options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.PackedMetadata;
             options.ShardReplicationFactor = 2;
             options.EnableSharding = true;
