@@ -18,7 +18,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Extension methods configuring standard isolated dependencies natively mapping internal shared boundaries guaranteeing valid ASP.NET architectures decoupled securely.
+/// Extension methods for registering the ASP.NET Core P2P transport and its supporting services.
 /// </summary>
 public static class ServiceCollectionExtensions
 {
@@ -62,8 +62,12 @@ public static class ServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Registers tracking explicit decoupled inbound handlers abstracting internal dependencies mapping standard underlying mesh generic environments securely.
+    /// Registers the ASP.NET Core HTTP transport, listener, endpoint, and serialization support for the current P2P mesh.
     /// </summary>
+    /// <param name="builder">The P2P mesh builder to configure.</param>
+    /// <param name="configureOptions">An optional delegate used to configure <see cref="AspNetCoreTransportOptions"/>.</param>
+    /// <returns>The same <see cref="IP2pMeshBuilder"/> instance for chaining.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="builder"/> is <see langword="null"/>.</exception>
     public static IP2pMeshBuilder AddAspNetCoreTransport(
         this IP2pMeshBuilder builder,
         Action<AspNetCoreTransportOptions>? configureOptions = null)

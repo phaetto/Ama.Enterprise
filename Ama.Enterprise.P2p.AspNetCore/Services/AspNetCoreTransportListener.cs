@@ -16,7 +16,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Bridge implementation connecting decentralized internal generic processing logic exposing mesh subscriptions directly evaluating hosting modes reliably natively.
+/// Inbound <see cref="ITransportListener"/> implementation that receives P2P messages through an integrated ASP.NET Core pipeline or a standalone Kestrel server.
 /// </summary>
 public sealed class AspNetCoreTransportListener : ITransportListener, IDisposable
 {
@@ -31,6 +31,12 @@ public sealed class AspNetCoreTransportListener : ITransportListener, IDisposabl
     /// <summary>
     /// Initializes a new instance of the <see cref="AspNetCoreTransportListener"/> class.
     /// </summary>
+    /// <param name="meshId">The identifier of the mesh this listener serves.</param>
+    /// <param name="optionsMonitor">The options monitor providing <see cref="AspNetCoreTransportOptions"/>.</param>
+    /// <param name="dispatcher">The inbound HTTP dispatcher used to register and route mesh message callbacks.</param>
+    /// <param name="logger">The logger used to record listener lifecycle events and errors.</param>
+    /// <param name="certificateLoader">An optional certificate loader used to configure HTTPS in standalone mode.</param>
+    /// <exception cref="ArgumentNullException">Thrown when any required dependency is <see langword="null"/>.</exception>
     public AspNetCoreTransportListener(
         string meshId,
         IOptionsMonitor<AspNetCoreTransportOptions> optionsMonitor,

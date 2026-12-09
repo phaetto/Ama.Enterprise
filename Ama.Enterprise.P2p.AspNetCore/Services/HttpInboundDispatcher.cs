@@ -15,7 +15,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// Singleton orchestrator managing decoupling of inbound HTTP frameworks mapping raw payloads into decoupled P2P processing delegates.
+/// Default <see cref="IHttpInboundDispatcher"/> implementation that decodes inbound HTTP payloads and routes them to the registered mesh listener.
 /// </summary>
 public sealed class HttpInboundDispatcher : IHttpInboundDispatcher, IDisposable
 {
@@ -31,6 +31,10 @@ public sealed class HttpInboundDispatcher : IHttpInboundDispatcher, IDisposable
     /// <summary>
     /// Initializes a new instance of the <see cref="HttpInboundDispatcher"/> class.
     /// </summary>
+    /// <param name="serviceProvider">The service provider used to resolve keyed wire encoders per mesh.</param>
+    /// <param name="logger">The logger used to record inbound dispatch activity and errors.</param>
+    /// <param name="meterFactory">An optional meter factory used to create OpenTelemetry metrics.</param>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="serviceProvider"/> or <paramref name="logger"/> is <see langword="null"/>.</exception>
     public HttpInboundDispatcher(
         IServiceProvider serviceProvider,
         ILogger<HttpInboundDispatcher> logger,

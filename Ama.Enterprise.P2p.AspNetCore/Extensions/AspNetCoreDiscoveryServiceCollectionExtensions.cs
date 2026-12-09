@@ -15,17 +15,17 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Extension methods for registering ASP.NET Core peer discovery and handshaker components decoupled routing meshes natively.
+/// Extension methods for registering ASP.NET Core peer discovery and handshake services on a P2P mesh.
 /// </summary>
 public static class AspNetCoreDiscoveryServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers the Phase 2 isolated ASP.NET Core handshaker implementation under the explicit current targeted generic mesh context natively.
+    /// Registers the ASP.NET Core peer handshaker for the current P2P mesh.
     /// </summary>
-    /// <param name="builder">The mesh builder tracking decoupled topology configurations natively.</param>
-    /// <param name="configureOptions">An explicit action mutating standard handshaker bounds internally.</param>
-    /// <returns>The unified structurally resilient multi-mesh dependency tracker resolving chained assignments natively.</returns>
-    /// <exception cref="ArgumentNullException">Thrown if evaluating bounded parameters returns null natively.</exception>
+    /// <param name="builder">The P2P mesh builder to configure.</param>
+    /// <param name="configureOptions">A delegate used to configure <see cref="AspNetCoreHandshakeOptions"/>.</param>
+    /// <returns>The same <see cref="IP2pMeshBuilder"/> instance for chaining.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="builder"/> or <paramref name="configureOptions"/> is <see langword="null"/>.</exception>
     public static IP2pMeshBuilder AddAspNetCorePeerHandshake(
         this IP2pMeshBuilder builder,
         Action<AspNetCoreHandshakeOptions> configureOptions)
@@ -77,12 +77,12 @@ public static class AspNetCoreDiscoveryServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Registers the Phase 1 ASP.NET Core polling discovery implementation under the explicit current targeted generic mesh context.
+    /// Registers the ASP.NET Core HTTP polling peer discovery service for the current P2P mesh.
     /// </summary>
-    /// <param name="builder">The mesh builder tracking decoupled topology configurations natively.</param>
-    /// <param name="configureOptions">An explicit action mutating standard HTTP discovery bounds internally.</param>
-    /// <returns>The unified structurally resilient multi-mesh dependency tracker resolving chained assignments natively.</returns>
-    /// <exception cref="ArgumentNullException">Thrown if evaluating bounded parameters returns null natively.</exception>
+    /// <param name="builder">The P2P mesh builder to configure.</param>
+    /// <param name="configureOptions">A delegate used to configure <see cref="AspNetCoreDiscoveryOptions"/>.</param>
+    /// <returns>The same <see cref="IP2pMeshBuilder"/> instance for chaining.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="builder"/> or <paramref name="configureOptions"/> is <see langword="null"/>.</exception>
     public static IP2pMeshBuilder AddAspNetCorePeerDiscovery(
         this IP2pMeshBuilder builder,
         Action<AspNetCoreDiscoveryOptions> configureOptions)
@@ -127,7 +127,8 @@ public static class AspNetCoreDiscoveryServiceCollectionExtensions
                 sp.GetRequiredKeyedService<IFailureDetector>(key),
                 sp.GetRequiredService<ILogger<AspNetCorePeerDiscovery>>(),
                 sp.GetService<IMeterFactory>(),
-                sp.GetService<ICertificateLoader>()));
+                sp.GetService<ICertificateLoader>(),
+                sp.GetRequiredService<IPeerRegistry>()));
 
         return builder;
     }

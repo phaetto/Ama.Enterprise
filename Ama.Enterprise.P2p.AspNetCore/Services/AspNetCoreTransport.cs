@@ -16,7 +16,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Implements outbound transport using HTTP POST requests mapped specifically to a target ASP.NET Core mesh listener.
+/// Outbound <see cref="ITransport"/> implementation that sends P2P mesh messages to remote peers using HTTP POST requests.
 /// </summary>
 public sealed class AspNetCoreTransport : ITransport, IDisposable
 {
@@ -34,6 +34,14 @@ public sealed class AspNetCoreTransport : ITransport, IDisposable
     /// <summary>
     /// Initializes a new instance of the <see cref="AspNetCoreTransport"/> class.
     /// </summary>
+    /// <param name="meshId">The identifier of the mesh this transport belongs to.</param>
+    /// <param name="optionsMonitor">The options monitor providing <see cref="AspNetCoreTransportOptions"/>.</param>
+    /// <param name="httpClientFactory">The factory used to create HTTP clients for outbound requests.</param>
+    /// <param name="wireEncoder">The wire encoder used to serialize and protect outbound mesh messages.</param>
+    /// <param name="peerRegistry">The peer registry updated when a remote peer becomes unreachable.</param>
+    /// <param name="logger">The logger used to record transport activity and errors.</param>
+    /// <param name="meterFactory">An optional meter factory used to create OpenTelemetry metrics.</param>
+    /// <exception cref="ArgumentNullException">Thrown when any required dependency is <see langword="null"/>.</exception>
     public AspNetCoreTransport(
         string meshId,
         IOptionsMonitor<AspNetCoreTransportOptions> optionsMonitor,

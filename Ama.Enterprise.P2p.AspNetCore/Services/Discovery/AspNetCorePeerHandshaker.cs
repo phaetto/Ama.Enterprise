@@ -23,7 +23,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Implementation of IPeerHandshaker managing isolated ASP.NET Core HTTP probes.
+/// <see cref="IPeerHandshaker"/> implementation that exchanges peer identity and authentication payloads over HTTP or HTTPS.
 /// </summary>
 public sealed class AspNetCorePeerHandshaker : IPeerHandshaker, IDisposable
 {
@@ -49,6 +49,19 @@ public sealed class AspNetCorePeerHandshaker : IPeerHandshaker, IDisposable
     /// <summary>
     /// Initializes a new instance of the <see cref="AspNetCorePeerHandshaker"/> class.
     /// </summary>
+    /// <param name="meshId">The identifier of the mesh this handshaker belongs to.</param>
+    /// <param name="optionsMonitor">The options monitor providing <see cref="AspNetCoreHandshakeOptions"/>.</param>
+    /// <param name="nodeOptionsMonitor">The options monitor providing <see cref="P2pNodeOptions"/>.</param>
+    /// <param name="localEndpoint">The advertised endpoint of the local node.</param>
+    /// <param name="httpClientFactory">The factory used to create HTTP clients for outbound handshake requests.</param>
+    /// <param name="serializer">The serializer used to encode and decode handshake payloads.</param>
+    /// <param name="logger">The logger used to record handshake activity and errors.</param>
+    /// <param name="authenticator">The authenticator used to verify remote peers and generate local handshake data.</param>
+    /// <param name="peerRegistry">The peer registry updated with authenticated inbound peers.</param>
+    /// <param name="failureDetector">The failure detector notified when an inbound peer authenticates.</param>
+    /// <param name="meterFactory">An optional meter factory used to create OpenTelemetry metrics.</param>
+    /// <param name="certificateLoader">An optional certificate loader used to configure HTTPS in standalone mode.</param>
+    /// <exception cref="ArgumentNullException">Thrown when any required dependency is <see langword="null"/>.</exception>
     public AspNetCorePeerHandshaker(
         string meshId,
         IOptionsMonitor<AspNetCoreHandshakeOptions> optionsMonitor,
@@ -232,9 +245,10 @@ public sealed class AspNetCorePeerHandshaker : IPeerHandshaker, IDisposable
     }
 
     /// <summary>
-    /// Processes inbound HTTP requests extracting generic discovery profiles.
+    /// Handles an inbound HTTP peer handshake request, returns the local peer's handshake payload, and registers the calling peer if authentication succeeds.
     /// </summary>
-    /// <param name="context">The HTTP context executing decoupled standard inbound bounds.</param>
+    /// <param name="context">The <see cref="HttpContext"/> representing the inbound handshake request.</param>
+    /// <returns>A task that completes when the handshake response has been written and inbound authentication has finished.</returns>
     public async Task HandleHandshakeRequestAsync(HttpContext context)
     {
         var nodeOptions = nodeOptionsMonitor.Get(meshId);

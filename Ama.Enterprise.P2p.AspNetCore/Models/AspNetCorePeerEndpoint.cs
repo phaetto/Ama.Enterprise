@@ -4,25 +4,26 @@ using System;
 using Ama.Enterprise.P2p.Models.Core;
 
 /// <summary>
-/// Endpoint model distinguishing standard ASP.NET Core routed nodes mapping remote destination bounds.
+/// Represents a remote peer endpoint reachable over ASP.NET Core HTTP or HTTPS.
 /// </summary>
 public sealed record AspNetCorePeerEndpoint : PeerEndpoint, IEquatable<AspNetCorePeerEndpoint>
 {
     /// <summary>
-    /// Gets the routable remote host mapping.
+    /// Gets the routable hostname or IP address of the remote peer.
     /// </summary>
     public string Host { get; init; }
 
     /// <summary>
-    /// Gets the explicit target port boundary.
+    /// Gets the destination port of the remote peer.
     /// </summary>
     public int Port { get; init; }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AspNetCorePeerEndpoint"/> class.
     /// </summary>
-    /// <param name="host">The routable host identity.</param>
-    /// <param name="port">The destination port.</param>
+    /// <param name="host">The routable hostname or IP address of the remote peer.</param>
+    /// <param name="port">The destination port of the remote peer.</param>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="host"/> is null, empty, or whitespace.</exception>
     public AspNetCorePeerEndpoint(string host, int port)
     {
         if (string.IsNullOrWhiteSpace(host))

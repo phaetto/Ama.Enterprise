@@ -1,17 +1,17 @@
 namespace Ama.Enterprise.P2p.AspNetCore.Models;
 
 /// <summary>
-/// Determines how the ASP.NET Core P2P transport manages its inbound network listening bindings natively.
+/// Specifies how ASP.NET Core P2P components host their inbound HTTP endpoints.
 /// </summary>
 public enum AspNetCoreHostingMode
 {
     /// <summary>
-    /// Relies on the host application's standard HTTP pipeline explicitly routed via MapP2pMeshEndpoints().
+    /// Uses the host application's existing ASP.NET Core HTTP pipeline via endpoint mapping extensions such as <c>MapP2pMeshEndpoints()</c>.
     /// </summary>
     Integrated,
 
     /// <summary>
-    /// Spins up an isolated lightweight Kestrel web server internally to strictly decouple P2P traffic dynamically.
+    /// Starts an internal standalone Kestrel web server dedicated to handling P2P HTTP traffic.
     /// </summary>
     Standalone
 }

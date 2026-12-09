@@ -3,52 +3,54 @@ namespace Ama.Enterprise.P2p.AspNetCore.Models;
 using System;
 
 /// <summary>
-/// Configuration structure for isolated ASP.NET Core handshaking parameters explicitly tracking topologies dynamically.
+/// Configuration options for the ASP.NET Core HTTP peer handshaker.
 /// </summary>
 public sealed record AspNetCoreHandshakeOptions
 {
     /// <summary>
-    /// Gets or sets the decoupled hosting mode establishing Phase 2 handshake receivers.
+    /// Gets or sets the hosting mode that determines whether handshake endpoints run in the host pipeline or in a standalone server.
     /// </summary>
     public AspNetCoreHostingMode HostingMode { get; set; } = AspNetCoreHostingMode.Standalone;
 
     /// <summary>
-    /// The port broadcasted globally to remote peers during Phase 1 discovery explicitly identifying routing topology natively.
+    /// Gets or sets the port advertised to remote peers for incoming peer handshakes.
     /// </summary>
     public int AdvertisedHandshakePort { get; set; } = 8081;
 
     /// <summary>
-    /// The internal host or IP address binding isolated Kestrel handshakers when explicitly evaluated in Standalone mode. Defaults to "+" (Any IP).
+    /// Gets or sets the host address to bind to when <see cref="HostingMode"/> is <see cref="AspNetCoreHostingMode.Standalone"/>.
+    /// Defaults to <c>"+"</c> (any IP address).
     /// </summary>
     public string StandaloneListenHost { get; set; } = "+";
 
     /// <summary>
-    /// The locally assigned port executing underlying inbound isolated handshakes executing strictly during Standalone boundaries natively.
+    /// Gets or sets the local port to listen on when <see cref="HostingMode"/> is <see cref="AspNetCoreHostingMode.Standalone"/>.
     /// </summary>
     public int StandaloneListenPort { get; set; } = 8081;
 
     /// <summary>
-    /// The HTTP base route path prefix mapping distinct decoupled handshakes cleanly natively. Defaults to "/ama-enterprise/p2p-handshake".
+    /// Gets or sets the base URL path prefix used for inbound and outbound handshake requests.
+    /// Defaults to <c>"/ama-enterprise/p2p-handshake"</c>.
     /// </summary>
     public string PathPrefix { get; set; } = "/ama-enterprise/p2p-handshake";
 
     /// <summary>
-    /// The timeout duration safely isolating unstable decoupled outbound handshakes explicitly.
+    /// Gets or sets the maximum duration to wait for an outbound handshake request to complete.
     /// </summary>
     public TimeSpan HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Gets or sets a value indicating whether to strictly broadcast HTTPS schemes mapping generic outbound clients for Phase 2 handshakes.
+    /// Gets or sets a value indicating whether outbound handshake requests should use HTTPS.
     /// </summary>
     public bool UseHttps { get; set; } = false;
 
     /// <summary>
-    /// Gets or sets a value indicating whether the Standalone hosting mode should bind using HTTPS.
+    /// Gets or sets a value indicating whether the standalone Kestrel server should bind using HTTPS.
     /// </summary>
     public bool UseHttpsStandalone { get; set; } = false;
 
     /// <summary>
-    /// Gets or sets the file path to the X.509 certificate used for Standalone HTTPS bindings.
+    /// Gets or sets the file path to the X.509 certificate used for standalone HTTPS bindings.
     /// </summary>
     public string? CertificateFilePath { get; set; }
 
@@ -58,12 +60,12 @@ public sealed record AspNetCoreHandshakeOptions
     public string? CertificatePassword { get; set; }
 
     /// <summary>
-    /// Gets or sets the certificate thumbprint to load from the local Certificate Store for HTTPS bindings.
+    /// Gets or sets the certificate thumbprint to load from the local certificate store for standalone HTTPS bindings.
     /// </summary>
     public string? CertificateThumbprint { get; set; }
 
     /// <summary>
-    /// Gets or sets a value indicating whether outbound HTTP requests should ignore SSL validation errors (e.g., self-signed certificates).
+    /// Gets or sets a value indicating whether outbound HTTP requests should ignore SSL certificate validation errors (for example, self-signed certificates).
     /// </summary>
     public bool IgnoreOutboundSslErrors { get; set; } = false;
 }

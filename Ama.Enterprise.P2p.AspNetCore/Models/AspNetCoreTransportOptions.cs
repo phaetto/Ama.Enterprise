@@ -1,53 +1,54 @@
 namespace Ama.Enterprise.P2p.AspNetCore.Models;
 
 /// <summary>
-/// Configuration bounds mapping ASP.NET Core shared networking topologies decoupled from native port bindings.
+/// Configuration options for the ASP.NET Core HTTP P2P transport and listener.
 /// </summary>
 public sealed record AspNetCoreTransportOptions
 {
     /// <summary>
-    /// Gets or sets the hosting mode determining if the P2P transport relies on the host pipeline or an isolated server.
+    /// Gets or sets the hosting mode that determines whether inbound traffic uses the host pipeline or a standalone server.
     /// </summary>
     public AspNetCoreHostingMode HostingMode { get; set; } = AspNetCoreHostingMode.Integrated;
 
     /// <summary>
-    /// Gets or sets the HTTP URL route path prefix where the host application maps the P2P receiver endpoints.
-    /// Defaults to "/ama-enterprise/p2p-mesh".
+    /// Gets or sets the base URL path prefix where P2P mesh transport endpoints are mapped.
+    /// Defaults to <c>"/ama-enterprise/p2p-mesh"</c>.
     /// </summary>
     public string PathPrefix { get; set; } = "/ama-enterprise/p2p-mesh";
 
     /// <summary>
-    /// Gets or sets the publicly routable Host name or IP address this node advertises strictly to remote peers.
+    /// Gets or sets the publicly routable hostname or IP address advertised to remote peers.
     /// </summary>
     public string AdvertisedHost { get; set; } = "localhost";
 
     /// <summary>
-    /// Gets or sets the publicly routable Port this node advertises securely to external topologies.
+    /// Gets or sets the publicly routable port advertised to remote peers.
     /// </summary>
     public int AdvertisedPort { get; set; } = 80;
 
     /// <summary>
-    /// Gets or sets a value indicating whether to strictly broadcast HTTPS schemes mapping generic outbound clients.
+    /// Gets or sets a value indicating whether outbound transport requests should use HTTPS.
     /// </summary>
     public bool UseHttps { get; set; } = false;
 
     /// <summary>
-    /// Gets or sets the local host address to bind the internal web server exclusively when operating in Standalone mode. Defaults to "+".
+    /// Gets or sets the local host address to bind to when <see cref="HostingMode"/> is <see cref="AspNetCoreHostingMode.Standalone"/>.
+    /// Defaults to <c>"+"</c> (any IP address).
     /// </summary>
     public string StandaloneListenHost { get; set; } = "+";
 
     /// <summary>
-    /// Gets or sets the localized network port bound implicitly for inbound traffic when evaluating Standalone topologies natively.
+    /// Gets or sets the local port to listen on when <see cref="HostingMode"/> is <see cref="AspNetCoreHostingMode.Standalone"/>.
     /// </summary>
     public int StandaloneListenPort { get; set; } = 8080;
 
     /// <summary>
-    /// Gets or sets a value indicating whether the Standalone hosting mode should bind using HTTPS.
+    /// Gets or sets a value indicating whether the standalone Kestrel server should bind using HTTPS.
     /// </summary>
     public bool UseHttpsStandalone { get; set; } = false;
 
     /// <summary>
-    /// Gets or sets the file path to the X.509 certificate used for Standalone HTTPS bindings.
+    /// Gets or sets the file path to the X.509 certificate used for standalone HTTPS bindings.
     /// </summary>
     public string? CertificateFilePath { get; set; }
 
@@ -57,12 +58,12 @@ public sealed record AspNetCoreTransportOptions
     public string? CertificatePassword { get; set; }
 
     /// <summary>
-    /// Gets or sets the certificate thumbprint to load from the local Certificate Store for HTTPS bindings.
+    /// Gets or sets the certificate thumbprint to load from the local certificate store for standalone HTTPS bindings.
     /// </summary>
     public string? CertificateThumbprint { get; set; }
 
     /// <summary>
-    /// Gets or sets a value indicating whether outbound HTTP requests should ignore SSL validation errors (e.g., self-signed certificates).
+    /// Gets or sets a value indicating whether outbound HTTP requests should ignore SSL certificate validation errors (for example, self-signed certificates).
     /// </summary>
     public bool IgnoreOutboundSslErrors { get; set; } = false;
 }

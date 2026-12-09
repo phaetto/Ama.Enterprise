@@ -1,6 +1,7 @@
 namespace Ama.Enterprise.P2p.AspNetCore.IntegrationTests.Services;
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -231,6 +232,134 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
         await appB.StopAsync(cts.Token);
     }
 
+    [IntegrationFact]
+    public async Task AspNetCorePeerDiscovery_IntegratedMode_MultipleTargets_DiscoversAllPeersAndIgnoresSelfAndUnreachable_Successfully()
+    {
+        // Arrange
+        var meshId = $"asp-disc-multi-{Guid.NewGuid():N}";
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+
+        var peerAId = new PeerId(Guid.NewGuid());
+        var peerBId = new PeerId(Guid.NewGuid());
+        var peerCId = new PeerId(Guid.NewGuid());
+
+        var portA = resourceManager.GetNextPort();
+        var portB = resourceManager.GetNextPort();
+        var portC = resourceManager.GetNextPort();
+        var deadPort = resourceManager.GetNextPort();
+
+        var sharedTargets = new[]
+        {
+            $"http://127.0.0.1:{portA}/test-discovery",
+            $"http://127.0.0.1:{portB}/test-discovery",
+            $"http://127.0.0.1:{portC}/test-discovery",
+            $"http://127.0.0.1:{deadPort}/test-discovery"
+        };
+
+        using var topologySemaphore = new SemaphoreSlim(0);
+        Action onTopologyChanged = () =>
+        {
+            try { topologySemaphore.Release(); } catch { }
+        };
+
+        testOutputHelper.WriteLine("Initializing 3 Integrated ASP.NET Core nodes sharing a multi-target URL list...");
+        await using var appA = CreateIntegratedMultiTargetTestNode(meshId, peerAId, portA, sharedTargets, onTopologyChanged);
+        await using var appB = CreateIntegratedMultiTargetTestNode(meshId, peerBId, portB, sharedTargets, onTopologyChanged);
+        await using var appC = CreateIntegratedMultiTargetTestNode(meshId, peerCId, portC, sharedTargets, onTopologyChanged);
+
+        // Act
+        await appA.StartAsync(cts.Token);
+        await appB.StartAsync(cts.Token);
+        await appC.StartAsync(cts.Token);
+
+        // Assert
+        var registryA = appA.Services.GetRequiredService<IPeerRegistry>();
+        var registryB = appB.Services.GetRequiredService<IPeerRegistry>();
+        var registryC = appC.Services.GetRequiredService<IPeerRegistry>();
+
+        var allConverged = false;
+        var timeoutTime = DateTime.UtcNow.AddSeconds(30);
+
+        while (DateTime.UtcNow < timeoutTime && !cts.Token.IsCancellationRequested)
+        {
+            var peersA = (await registryA.GetAllPeersAsync(meshId, cts.Token)).ToList();
+            var peersB = (await registryB.GetAllPeersAsync(meshId, cts.Token)).ToList();
+            var peersC = (await registryC.GetAllPeersAsync(meshId, cts.Token)).ToList();
+
+            var aComplete = peersA.Any(p => p.Id.Equals(peerBId)) && peersA.Any(p => p.Id.Equals(peerCId)) && !peersA.Any(p => p.Id.Equals(peerAId));
+            var bComplete = peersB.Any(p => p.Id.Equals(peerAId)) && peersB.Any(p => p.Id.Equals(peerCId)) && !peersB.Any(p => p.Id.Equals(peerBId));
+            var cComplete = peersC.Any(p => p.Id.Equals(peerAId)) && peersC.Any(p => p.Id.Equals(peerBId)) && !peersC.Any(p => p.Id.Equals(peerCId));
+
+            if (aComplete && bComplete && cComplete)
+            {
+                allConverged = true;
+                break;
+            }
+
+            await topologySemaphore.WaitAsync(TimeSpan.FromMilliseconds(500), cts.Token);
+        }
+
+        allConverged.ShouldBeTrue("All 3 nodes should discover each other via multi-target URLs while ignoring themselves and unreachable targets.");
+
+        await appA.StopAsync(cts.Token);
+        await appB.StopAsync(cts.Token);
+        await appC.StopAsync(cts.Token);
+    }
+
+    [IntegrationFact]
+    public async Task AspNetCorePeerDiscovery_IntegratedMode_OneWayTarget_RegistersCallerBidirectionally_Successfully()
+    {
+        // Arrange
+        var meshId = $"asp-disc-bidir-{Guid.NewGuid():N}";
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+
+        var peerAId = new PeerId(Guid.NewGuid());
+        var peerBId = new PeerId(Guid.NewGuid());
+
+        var portA = resourceManager.GetNextPort();
+        var portB = resourceManager.GetNextPort();
+
+        using var topologySemaphore = new SemaphoreSlim(0);
+        Action onTopologyChanged = () =>
+        {
+            try { topologySemaphore.Release(); } catch { }
+        };
+
+        // Only node A targets node B; node B has no outbound targets configured.
+        await using var appA = CreateIntegratedMultiTargetTestNode(meshId, peerAId, portA, [$"http://127.0.0.1:{portB}"], onTopologyChanged);
+        await using var appB = CreateIntegratedMultiTargetTestNode(meshId, peerBId, portB, Array.Empty<string>(), onTopologyChanged);
+
+        // Act
+        await appA.StartAsync(cts.Token);
+        await appB.StartAsync(cts.Token);
+
+        // Assert
+        var registryA = appA.Services.GetRequiredService<IPeerRegistry>();
+        var registryB = appB.Services.GetRequiredService<IPeerRegistry>();
+
+        var discoveredBidirectionally = false;
+        var timeoutTime = DateTime.UtcNow.AddSeconds(30);
+
+        while (DateTime.UtcNow < timeoutTime && !cts.Token.IsCancellationRequested)
+        {
+            var peersA = await registryA.GetAllPeersAsync(meshId, cts.Token);
+            var peersB = await registryB.GetAllPeersAsync(meshId, cts.Token);
+
+            if (peersA.Any(p => p.Id.Equals(peerBId)) && peersB.Any(p => p.Id.Equals(peerAId)))
+            {
+                discoveredBidirectionally = true;
+                break;
+            }
+
+            await topologySemaphore.WaitAsync(TimeSpan.FromMilliseconds(500), cts.Token);
+        }
+
+        discoveredBidirectionally.ShouldBeTrue("One-way discovery polling should register peers bidirectionally in both registries.");
+
+        await appA.StopAsync(cts.Token);
+        await appB.StopAsync(cts.Token);
+    }
+
     private AspNetCoreTestNode CreateStandaloneNode(string meshId, PeerId peerId, int handshakePort, int discoveryPort, string targetHost, int targetPort, bool targetUseHttps, Action onTopologyChanged, bool useHttps = false, string? certPath = null, string? certPass = null)
     {
         var services = new ServiceCollection();
@@ -344,6 +473,49 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
 
         var app = builder.Build();
         app.MapP2pMeshHandshakes("/test-handshake");
+        app.MapP2pMeshDiscovery("/test-discovery");
+
+        return app;
+    }
+
+    private WebApplication CreateIntegratedMultiTargetTestNode(string meshId, PeerId peerId, int listenPort, IEnumerable<string> targetUrls, Action onTopologyChanged)
+    {
+        var builder = WebApplication.CreateBuilder();
+
+        builder.Logging.AddXunit(testOutputHelper);
+        builder.Logging.SetMinimumLevel(LogLevel.Trace);
+
+        builder.Services.AddCrdt();
+        builder.Services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
+        builder.Services.AddSingleton<IPeerTopologyObserver>(new TestTopologyObserver(onTopologyChanged));
+
+        builder.Services.AddKeyedSingleton<PeerEndpoint>(meshId, new AspNetCorePeerEndpoint("127.0.0.1", listenPort));
+
+        builder.Services.Configure<FailureDetectorOptions>(meshId, options =>
+        {
+            options.HeartbeatInterval = TimeSpan.FromSeconds(120);
+        });
+
+        builder.Services.AddP2pMesh(meshId, options =>
+        {
+            options.LocalPeerId = peerId.Value;
+        })
+        .AddGossipNetwork()
+        .AddAspNetCorePeerDiscovery(options =>
+        {
+            options.HostingMode = AspNetCoreHostingMode.Integrated;
+            options.AddTargets(targetUrls);
+            options.DiscoveryInterval = TimeSpan.FromSeconds(2);
+            options.DiscoveryTimeout = TimeSpan.FromSeconds(5);
+            options.PathPrefix = "/test-discovery/";
+        });
+
+        builder.WebHost.ConfigureKestrel(options =>
+        {
+            options.Listen(IPAddress.Parse("127.0.0.1"), listenPort);
+        });
+
+        var app = builder.Build();
         app.MapP2pMeshDiscovery("/test-discovery");
 
         return app;

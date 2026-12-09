@@ -11,16 +11,17 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 
 /// <summary>
-/// Provides extension methods for routing decentralized ASP.NET Core application HTTP traffic mapped to P2P meshes.
+/// Extension methods for mapping inbound ASP.NET Core endpoints used by P2P meshes.
 /// </summary>
 public static class EndpointRouteBuilderExtensions
 {
     /// <summary>
-    /// Maps generic inbound POST endpoints handling multiple distinct mesh topology roots via standard routes.
+    /// Maps the HTTP POST endpoint that receives P2P mesh transport messages.
     /// </summary>
-    /// <param name="endpoints">The route builder instance tracking internal HTTP structural boundaries.</param>
-    /// <param name="routePrefix">The base path prefix standardizing generic explicit routes. Defaults to "/ama-enterprise/p2p-mesh".</param>
-    /// <returns>A convention builder permitting explicit mapped endpoint customization.</returns>
+    /// <param name="endpoints">The route builder to add the endpoint to.</param>
+    /// <param name="routePrefix">The base URL path prefix for the endpoint. Defaults to <c>"/ama-enterprise/p2p-mesh"</c>.</param>
+    /// <returns>An <see cref="IEndpointConventionBuilder"/> for further endpoint configuration.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="endpoints"/> is <see langword="null"/>.</exception>
     public static IEndpointConventionBuilder MapP2pMeshEndpoints(this IEndpointRouteBuilder endpoints, string routePrefix = "/ama-enterprise/p2p-mesh")
     {
         ArgumentNullException.ThrowIfNull(endpoints);
@@ -55,11 +56,12 @@ public static class EndpointRouteBuilderExtensions
     }
 
     /// <summary>
-    /// Maps phase 2 inbound discovery handshake endpoints tracking decoupled discovery topologies.
+    /// Maps the HTTP POST endpoint that handles inbound peer handshake requests.
     /// </summary>
-    /// <param name="endpoints">The explicitly constrained route builder mapping boundaries.</param>
-    /// <param name="routePrefix">The base path resolving Phase 2 decoupled probes. Defaults to "/ama-enterprise/p2p-handshake".</param>
-    /// <returns>A unified standard ASP.NET convention builder ensuring identical custom configurations.</returns>
+    /// <param name="endpoints">The route builder to add the endpoint to.</param>
+    /// <param name="routePrefix">The base URL path prefix for the endpoint. Defaults to <c>"/ama-enterprise/p2p-handshake"</c>.</param>
+    /// <returns>An <see cref="IEndpointConventionBuilder"/> for further endpoint configuration.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="endpoints"/> is <see langword="null"/>.</exception>
     public static IEndpointConventionBuilder MapP2pMeshHandshakes(this IEndpointRouteBuilder endpoints, string routePrefix = "/ama-enterprise/p2p-handshake")
     {
         ArgumentNullException.ThrowIfNull(endpoints);
@@ -88,11 +90,12 @@ public static class EndpointRouteBuilderExtensions
     }
 
     /// <summary>
-    /// Maps phase 1 inbound HTTP discovery endpoints tracking decoupled discovery topologies natively via ASP.NET Core integrations.
+    /// Maps the HTTP POST endpoint that handles inbound peer discovery requests.
     /// </summary>
-    /// <param name="endpoints">The explicitly constrained route builder mapping boundaries.</param>
-    /// <param name="routePrefix">The base path resolving Phase 1 decoupled probes. Defaults to "/ama-enterprise/p2p-discovery".</param>
-    /// <returns>A unified standard ASP.NET convention builder ensuring identical custom configurations.</returns>
+    /// <param name="endpoints">The route builder to add the endpoint to.</param>
+    /// <param name="routePrefix">The base URL path prefix for the endpoint. Defaults to <c>"/ama-enterprise/p2p-discovery"</c>.</param>
+    /// <returns>An <see cref="IEndpointConventionBuilder"/> for further endpoint configuration.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="endpoints"/> is <see langword="null"/>.</exception>
     public static IEndpointConventionBuilder MapP2pMeshDiscovery(this IEndpointRouteBuilder endpoints, string routePrefix = "/ama-enterprise/p2p-discovery")
     {
         ArgumentNullException.ThrowIfNull(endpoints);
