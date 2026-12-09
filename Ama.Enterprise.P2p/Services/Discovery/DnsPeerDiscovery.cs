@@ -3,6 +3,7 @@ namespace Ama.Enterprise.P2p.Services.Discovery;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
+using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,7 +14,8 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Implementation of IPeerDiscovery using DNS resolution explicitly completely decoupled natively smoothly smoothly explicitly mapped explicitly resolving natively correctly natively efficiently distinctly smoothly efficiently mapped effectively functionally smoothly distinctively correctly natively avoiding loops actively efficiently securely properly elegantly seamlessly structurally mapping.
+/// Implementation of <see cref="IPeerDiscovery"/> that resolves one or more DNS hostnames, URLs, or SRV records
+/// and performs active handshakes against the resolved peer endpoints.
 /// </summary>
 public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
 {
@@ -23,7 +25,6 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
     private readonly PeerEndpoint localEndpoint;
     private readonly IPeerHandshaker handshaker;
     private readonly ILogger<DnsPeerDiscovery> logger;
-    private readonly IPeerRegistry peerRegistry;
     private readonly IPeerAuthenticator authenticator;
     private readonly IFailureDetector failureDetector;
     private readonly IDnsSrvResolver? srvResolver;
@@ -34,6 +35,20 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
     private readonly Counter<long> discoveriesAttemptedCounter;
     private readonly Counter<long> peersFoundCounter;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="DnsPeerDiscovery"/> class.
+    /// </summary>
+    /// <param name="meshId">The identifier of the mesh this discovery service belongs to.</param>
+    /// <param name="discoveryOptionsMonitor">The monitor providing DNS discovery options.</param>
+    /// <param name="nodeOptionsMonitor">The monitor providing local node options.</param>
+    /// <param name="localEndpoint">The local endpoint advertised during handshakes.</param>
+    /// <param name="handshaker">The peer handshaker used to verify discovered peers.</param>
+    /// <param name="logger">The logger instance.</param>
+    /// <param name="peerRegistry">The peer registry instance.</param>
+    /// <param name="authenticator">The peer authenticator used during handshakes.</param>
+    /// <param name="failureDetector">The failure detector used to record heartbeats.</param>
+    /// <param name="srvResolver">Optional DNS SRV resolver required when any target uses SRV records.</param>
+    /// <param name="meterFactory">Optional meter factory for creating telemetry counters.</param>
     public DnsPeerDiscovery(
         string meshId,
         IOptionsMonitor<DnsDiscoveryOptions> discoveryOptionsMonitor,
@@ -53,7 +68,6 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
         this.localEndpoint = localEndpoint ?? throw new ArgumentNullException(nameof(localEndpoint));
         this.handshaker = handshaker ?? throw new ArgumentNullException(nameof(handshaker));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        this.peerRegistry = peerRegistry ?? throw new ArgumentNullException(nameof(peerRegistry));
         this.authenticator = authenticator ?? throw new ArgumentNullException(nameof(authenticator));
         this.failureDetector = failureDetector ?? throw new ArgumentNullException(nameof(failureDetector));
         this.srvResolver = srvResolver;
@@ -72,10 +86,22 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
         ObjectDisposedException.ThrowIf(isDisposed, this);
 
         var options = discoveryOptionsMonitor.Get(meshId);
-        logger.LogInformation(
-            "[{MeshId}] DNS Peer Discovery orchestrator mapped natively to hostname {Hostname}.",
-            meshId,
-            options.Hostname);
+        var effectiveTargets = GetEffectiveTargets(options);
+
+        if (effectiveTargets.Count == 0)
+        {
+            logger.LogWarning(
+                "[{MeshId}] DNS Peer Discovery started without any configured hostnames or targets.",
+                meshId);
+        }
+        else
+        {
+            logger.LogInformation(
+                "[{MeshId}] DNS Peer Discovery orchestrator configured with {TargetCount} target(s): {Targets}.",
+                meshId,
+                effectiveTargets.Count,
+                string.Join(", ", effectiveTargets.Select(t => t.ToString())));
+        }
 
         return Task.CompletedTask;
     }
@@ -97,73 +123,42 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
         var options = discoveryOptionsMonitor.Get(meshId);
         var nodeOptions = nodeOptionsMonitor.Get(meshId);
         var discoveredPeers = new HashSet<PeerNode>();
+        var effectiveTargets = GetEffectiveTargets(options);
+
+        if (effectiveTargets.Count == 0)
+        {
+            logger.LogWarning("[{MeshId}] DNS Peer Discovery has no hostnames or targets configured.", meshId);
+            return discoveredPeers;
+        }
+
         var localNode = new PeerNode(new PeerId(nodeOptions.LocalPeerId), localEndpoint);
 
-        var handshakeTasks = new List<Task>();
-
-        if (options.UseSrvRecords)
+        var resolutionTasks = new List<Task<IReadOnlyList<IPEndPoint>>>(effectiveTargets.Count);
+        foreach (var target in effectiveTargets)
         {
-            if (srvResolver is null)
-            {
-                logger.LogError("[{MeshId}] DNS Discovery is configured to use SRV records, but no IDnsSrvResolver is registered in the DI container.", meshId);
-                return discoveredPeers;
-            }
+            resolutionTasks.Add(ResolveTargetEndpointsAsync(target, cancellationToken));
+        }
 
-            IEnumerable<SrvRecordTarget> srvTargets;
-            try
-            {
-                srvTargets = await srvResolver.ResolveSrvAsync(options.Hostname, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "[{MeshId}] Failed to resolve DNS SRV records for {Hostname}.", meshId, options.Hostname);
-                return discoveredPeers;
-            }
+        var resolvedEndpointBatches = await Task.WhenAll(resolutionTasks).ConfigureAwait(false);
 
-            if (srvTargets is not null)
+        var uniqueEndpoints = new HashSet<IPEndPoint>();
+        foreach (var batch in resolvedEndpointBatches)
+        {
+            foreach (var endpoint in batch)
             {
-                foreach (var target in srvTargets)
-                {
-                    if (string.IsNullOrWhiteSpace(target.Hostname))
-                    {
-                        continue;
-                    }
-
-                    IPAddress[] resolvedAddresses;
-                    try
-                    {
-                        resolvedAddresses = await Dns.GetHostAddressesAsync(target.Hostname, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.LogWarning(ex, "[{MeshId}] Failed to resolve IP for SRV target {TargetHostname}.", meshId, target.Hostname);
-                        continue;
-                    }
-
-                    foreach (var ip in resolvedAddresses)
-                    {
-                        handshakeTasks.Add(PerformHandshakeAsync(ip, target.Port, options, nodeOptions, localNode, discoveredPeers, cancellationToken));
-                    }
-                }
+                uniqueEndpoints.Add(endpoint);
             }
         }
-        else
-        {
-            IPAddress[] resolvedAddresses;
-            try
-            {
-                resolvedAddresses = await Dns.GetHostAddressesAsync(options.Hostname, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "[{MeshId}] Failed to resolve DNS hostname {Hostname}.", meshId, options.Hostname);
-                return discoveredPeers;
-            }
 
-            foreach (var ip in resolvedAddresses)
-            {
-                handshakeTasks.Add(PerformHandshakeAsync(ip, options.TargetPort, options, nodeOptions, localNode, discoveredPeers, cancellationToken));
-            }
+        if (uniqueEndpoints.Count == 0)
+        {
+            return discoveredPeers;
+        }
+
+        var handshakeTasks = new List<Task>(uniqueEndpoints.Count);
+        foreach (var endpoint in uniqueEndpoints)
+        {
+            handshakeTasks.Add(PerformHandshakeAsync(endpoint, options, nodeOptions, localNode, discoveredPeers, cancellationToken));
         }
 
         await Task.WhenAll(handshakeTasks).ConfigureAwait(false);
@@ -184,16 +179,143 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
         isDisposed = true;
     }
 
+    private static HashSet<DnsDiscoveryTarget> GetEffectiveTargets(DnsDiscoveryOptions options)
+    {
+        var effectiveTargets = new HashSet<DnsDiscoveryTarget>();
+
+        if (options.Targets is not null)
+        {
+            foreach (var target in options.Targets)
+            {
+                if (!string.IsNullOrWhiteSpace(target.Hostname))
+                {
+                    effectiveTargets.Add(target);
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.Hostname))
+        {
+            var legacyTarget = DnsDiscoveryTarget.Parse(options.Hostname, options.TargetPort, options.UseSrvRecords);
+            effectiveTargets.Add(legacyTarget);
+        }
+
+        return effectiveTargets;
+    }
+
+    private async Task<IReadOnlyList<IPEndPoint>> ResolveTargetEndpointsAsync(
+        DnsDiscoveryTarget target,
+        CancellationToken cancellationToken)
+    {
+        var endpoints = new List<IPEndPoint>();
+
+        if (target.UseSrvRecords)
+        {
+            if (srvResolver is null)
+            {
+                logger.LogError(
+                    "[{MeshId}] DNS Discovery is configured to use SRV records for {Hostname}, but no IDnsSrvResolver is registered in the DI container.",
+                    meshId,
+                    target.Hostname);
+                return endpoints;
+            }
+
+            IEnumerable<SrvRecordTarget> srvTargets;
+            try
+            {
+                srvTargets = await srvResolver.ResolveSrvAsync(target.Hostname, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "[{MeshId}] Failed to resolve DNS SRV records for {Hostname}.", meshId, target.Hostname);
+                return endpoints;
+            }
+
+            if (srvTargets is not null)
+            {
+                foreach (var srvTarget in srvTargets)
+                {
+                    if (string.IsNullOrWhiteSpace(srvTarget.Hostname) || srvTarget.Port < 1 || srvTarget.Port > 65535)
+                    {
+                        continue;
+                    }
+
+                    var resolvedAddresses = await ResolveHostAddressesAsync(srvTarget.Hostname, isSrvTarget: true, cancellationToken).ConfigureAwait(false);
+                    foreach (var ip in resolvedAddresses)
+                    {
+                        endpoints.Add(new IPEndPoint(ip, srvTarget.Port));
+                    }
+                }
+            }
+
+            return endpoints;
+        }
+
+        if (target.Port < 1 || target.Port > 65535)
+        {
+            logger.LogWarning(
+                "[{MeshId}] Skipping DNS target {Hostname} because port {Port} is out of range.",
+                meshId,
+                target.Hostname,
+                target.Port);
+            return endpoints;
+        }
+
+        var addresses = await ResolveHostAddressesAsync(target.Hostname, isSrvTarget: false, cancellationToken).ConfigureAwait(false);
+        foreach (var ip in addresses)
+        {
+            endpoints.Add(new IPEndPoint(ip, target.Port));
+        }
+
+        return endpoints;
+    }
+
+    private async Task<IPAddress[]> ResolveHostAddressesAsync(
+        string hostname,
+        bool isSrvTarget,
+        CancellationToken cancellationToken)
+    {
+        if (IPAddress.TryParse(hostname, out var literalAddress))
+        {
+            return [literalAddress];
+        }
+
+        try
+        {
+            return await Dns.GetHostAddressesAsync(hostname, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            if (isSrvTarget)
+            {
+                logger.LogWarning(ex, "[{MeshId}] Failed to resolve IP for SRV target {TargetHostname}.", meshId, hostname);
+            }
+            else
+            {
+                logger.LogWarning(ex, "[{MeshId}] Failed to resolve DNS hostname {Hostname}.", meshId, hostname);
+            }
+
+            return [];
+        }
+    }
+
     private async Task PerformHandshakeAsync(
-        IPAddress ip,
-        int port,
+        IPEndPoint endpoint,
         DnsDiscoveryOptions options,
         P2pNodeOptions nodeOptions,
         PeerNode localNode,
         HashSet<PeerNode> discoveredPeers,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(ip);
+        ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(nodeOptions);
         ArgumentNullException.ThrowIfNull(discoveredPeers);
@@ -203,8 +325,6 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
             using var timeoutCancellationSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCancellationSource.CancelAfter(options.HandshakeTimeout);
 
-            var endpoint = new IPEndPoint(ip, port);
-            
             var localHandshakeData = await authenticator.GetLocalHandshakeDataAsync(timeoutCancellationSource.Token).ConfigureAwait(false);
             var localPayload = new PeerHandshakePayload
             {
@@ -235,7 +355,7 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            logger.LogTrace(ex, "[{MeshId}] Active handshake failed for IP {IpAddress}:{Port}.", meshId, ip, port);
+            logger.LogTrace(ex, "[{MeshId}] Active handshake failed for endpoint {Endpoint}.", meshId, endpoint);
         }
     }
 }

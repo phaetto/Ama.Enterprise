@@ -1,6 +1,7 @@
 namespace Ama.Enterprise.P2p.Extensions;
 
 using System;
+using System.Diagnostics.Metrics;
 using Ama.CRDT.Services.Pooling;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Models.Discovery;
@@ -49,7 +50,9 @@ public static class DnsDiscoveryServiceCollectionExtensions
                 sp.GetRequiredService<ILogger<DnsPeerDiscovery>>(),
                 sp.GetRequiredService<IPeerRegistry>(),
                 sp.GetRequiredKeyedService<IPeerAuthenticator>(key),
-                sp.GetRequiredKeyedService<IFailureDetector>(key)));
+                sp.GetRequiredKeyedService<IFailureDetector>(key),
+                sp.GetKeyedService<IDnsSrvResolver>(key) ?? sp.GetService<IDnsSrvResolver>(),
+                sp.GetService<IMeterFactory>()));
 
         return builder;
     }
