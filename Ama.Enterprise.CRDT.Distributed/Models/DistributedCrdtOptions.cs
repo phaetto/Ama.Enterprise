@@ -172,7 +172,7 @@ public sealed class DistributedCrdtOptions
     /// When set to a positive value, the channel is bounded to prevent unbounded memory growth under heavy load.
     /// Defaults to 100.
     /// </summary>
-    public int ChannelCapacity { get; set; } = 1000;
+    public int ChannelCapacity { get; set; } = 100;
 
     /// <summary>
     /// Gets or sets the target replication factor determining how many active replica nodes should host a given isolated shard.
@@ -220,9 +220,10 @@ public sealed class DistributedCrdtOptions
 
     /// <summary>
     /// Gets or sets the maximum number of uncommitted operations buffered in the WAL channel before applying backpressure to writers.
-    /// Defaults to 10,000. Must be greater than 0.
+    /// Should be at least as large as <see cref="WalMaxBatchSize"/> (ideally 2x or more) so writers can stage subsequent operations while a batch is flushing.
+    /// Defaults to 1000. Must be greater than 0.
     /// </summary>
-    public int WalChannelCapacity { get; set; } = 10_000;
+    public int WalChannelCapacity { get; set; } = 1_000;
 
     /// <summary>
     /// Gets or sets the maximum number of journaled operations flushed in a single batch to the underlying storage.

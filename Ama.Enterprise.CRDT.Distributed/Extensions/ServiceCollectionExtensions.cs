@@ -53,68 +53,8 @@ public static class ServiceCollectionExtensions
             optionsBuilder.Configure(configure);
         }
 
-        optionsBuilder
-            .Validate(options => options.CheckpointIntervalSeconds > 0, 
-                "CheckpointIntervalSeconds must be greater than zero.")
-            .Validate(options => options.MaintenanceIntervalSeconds > 0, 
-                "MaintenanceIntervalSeconds must be greater than zero.")
-            .Validate(options => options.AntiEntropyIntervalSeconds > 0, 
-                "AntiEntropyIntervalSeconds must be greater than zero.")
-            .Validate(options => options.AntiEntropyInitialDelaySeconds >= 0, 
-                "AntiEntropyInitialDelaySeconds cannot be negative.")
-            .Validate(options => options.AntiEntropyInitialMaxJitterMilliseconds >= 0, 
-                "AntiEntropyInitialMaxJitterMilliseconds cannot be negative.")
-            .Validate(options => options.AntiEntropyStartupDurationSeconds >= 0, 
-                "AntiEntropyStartupDurationSeconds cannot be negative.")
-            .Validate(options => options.AntiEntropyStartupIntervalSeconds > 0, 
-                "AntiEntropyStartupIntervalSeconds must be greater than zero.")
-            .Validate(options => options.TopologyStabilizationDelayMilliseconds >= 0,
-                "TopologyStabilizationDelayMilliseconds cannot be negative.")
-            .Validate(options => options.AntiEntropyBusyQueueThreshold >= 0,
-                "AntiEntropyBusyQueueThreshold cannot be negative.")
-            .Validate(options => options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds >= 0,
-                "AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds cannot be negative.")
-            .Validate(options => options.AntiEntropyMaxAdaptiveIntervalSeconds >= options.AntiEntropyIntervalSeconds,
-                "AntiEntropyMaxAdaptiveIntervalSeconds must be greater than or equal to AntiEntropyIntervalSeconds.")
-            .Validate(options => options.PeerEvictionTtlSeconds == 0 || options.PeerEvictionTtlSeconds >= options.AntiEntropyIntervalSeconds * 3, 
-                "PeerEvictionTtlSeconds must be at least 3 times the AntiEntropyIntervalSeconds to prevent peer topology oscillation.")
-            .Validate(options => options.PeerEvictionTtlSeconds == 0 || options.PeerEvictionTtlSeconds >= options.MaintenanceIntervalSeconds, 
-                "PeerEvictionTtlSeconds must be greater than or equal to the MaintenanceIntervalSeconds as evictions are processed during maintenance cycles.")
-            .Validate(options => options.DynamicScopeIdleTtlSeconds >= 0,
-                "DynamicScopeIdleTtlSeconds cannot be negative.")
-            .Validate(options => options.JournalSoftTrimThreshold >= 0,
-                "JournalSoftTrimThreshold cannot be negative.")
-            .Validate(options => options.JournalHardTrimThreshold >= 0,
-                "JournalHardTrimThreshold cannot be negative.")
-            .Validate(options => options.CompactionTtlSeconds >= 0, 
-                "CompactionTtlSeconds cannot be negative.")
-            .Validate(options => options.CompactionIntervalSeconds > 0,
-                "CompactionIntervalSeconds must be greater than zero.")
-            .Validate(options => options.ShardReplicationFactor > 0,
-                "ShardReplicationFactor must be greater than zero.")
-            .Validate(options => options.VirtualNodesPerReplica > 0,
-                "VirtualNodesPerReplica must be greater than zero.")
-            .Validate(options => options.RpcTimeoutMilliseconds > 0,
-                "RpcTimeoutMilliseconds must be greater than zero.")
-            .Validate(options => options.RpcMaxRetries > 0,
-                "RpcMaxRetries must be greater than zero.")
-            .Validate(options => options.RpcRetryDelayMilliseconds >= 0,
-                "RpcRetryDelayMilliseconds cannot be negative.")
-            .Validate(options => options.WalChannelCapacity > 0,
-                "WalChannelCapacity must be greater than zero.")
-            .Validate(options => options.WalMaxBatchSize > 0,
-                "WalMaxBatchSize must be greater than zero.")
-            .Validate(options => options.WalFlushIntervalMilliseconds > 0,
-                "WalFlushIntervalMilliseconds must be greater than zero.")
-            .Validate(options => options.ShutdownTimeoutMilliseconds > 0,
-                "ShutdownTimeoutMilliseconds must be greater than zero.")
-            .Validate(options => options.MaintenanceSoftGcFragmentationPercent >= 0 && options.MaintenanceSoftGcFragmentationPercent <= 100,
-                "MaintenanceSoftGcFragmentationPercent must be between 0 and 100.")
-            .Validate(options => options.MaintenanceHardGcFragmentationPercent >= 0 && options.MaintenanceHardGcFragmentationPercent <= 100,
-                "MaintenanceHardGcFragmentationPercent must be between 0 and 100.")
-            .Validate(options => options.PackedDocumentLruCacheSize >= 0,
-                "PackedDocumentLruCacheSize cannot be negative.")
-            .ValidateOnStart();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<DistributedCrdtOptions>, DistributedCrdtOptionsValidator>());
+        optionsBuilder.ValidateOnStart();
 
         services.AddCrdt()
                 .AddCrdtJsonTypeInfoResolver(DistributedCrdtP2pJsonContext.Default)

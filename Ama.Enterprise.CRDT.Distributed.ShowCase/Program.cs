@@ -125,7 +125,7 @@ public static class Program
         // Add core CRDT distributed services and resolve the orchestrator
         services.AddDistributedCrdtCore(options =>
         {
-            options.ActiveSyncEnabled = true;
+            options.ActiveSyncEnabled = false;
             options.PeerEvictionTtlSeconds = 0;
             options.AntiEntropyInitialDelaySeconds = 0;
             options.CheckpointIntervalSeconds = 3;

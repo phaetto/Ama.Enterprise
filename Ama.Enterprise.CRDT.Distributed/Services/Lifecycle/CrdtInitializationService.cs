@@ -53,6 +53,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         logger.LogInformation("Initializing distributed CRDT global state and dynamically orchestrated documents...");
 
         var scopes = scopeManager.GetActiveScopes();
+        var shouldCompactHeap = false;
         foreach (var scope in scopes)
         {
             var options = scope.ServiceProvider.GetRequiredService<IOptions<DistributedCrdtOptions>>().Value;
@@ -66,7 +67,8 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
 
                 try
                 {
-                    await InitializeScopeAsync(scope, options, cancellationToken).ConfigureAwait(false);
+                    var hadHydrationOrReplayWork = await InitializeScopeAsync(scope, options, cancellationToken).ConfigureAwait(false);
+                    shouldCompactHeap |= hadHydrationOrReplayWork;
                     lastException = null;
                     break;
                 }
@@ -109,10 +111,13 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
             }
         }
 
-        // Reclaim temporary deserialization buffers, unpacked document states, and WAL replay allocations
-        // before the node begins processing live P2P network traffic.
-        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        if (shouldCompactHeap)
+        {
+            // Reclaim temporary deserialization buffers, unpacked document states, and WAL replay allocations
+            // before the node begins processing live P2P network traffic.
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        }
         
         logger.LogInformation("Distributed CRDT replica matrices initialized.");
     }
@@ -128,7 +133,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         meter.Dispose();
     }
 
-    private async Task InitializeScopeAsync(
+    private async Task<bool> InitializeScopeAsync(
         IDistributedCrdtScope scope,
         DistributedCrdtOptions options,
         CancellationToken cancellationToken)
@@ -137,6 +142,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         var replicaContext = scope.ServiceProvider.GetRequiredService<ReplicaContext>();
         var versionVectorManager = scope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
         var tombstoneCooldown = TimeSpan.FromSeconds(options.PeerTombstoneCooldownSeconds);
+        var hadPersistedStateOrReplay = false;
 
         // 0. Recover any uncommitted local disk WAL segments into the primary storage before loading checkpoints or replaying journals
         if (globalStorage is BufferedDistributedCrdtStorageDecorator bufferedDecorator)
@@ -161,6 +167,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
 
         if (savedMap != null)
         {
+            hadPersistedStateOrReplay = true;
             versionVectorManager.RestoreFullState(savedMap);
             
             globalDvvRestoredCounter.Add(1, new KeyValuePair<string, object?>("replica_id", replicaContext.ReplicaId));
@@ -181,6 +188,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
 
         if (savedClusterState != null)
         {
+            hadPersistedStateOrReplay = true;
             scope.ClusterTracker.InitializeState(savedClusterState, tombstoneCooldown);
             logger.LogInformation("Re-initialized in-place cluster tracking state matrix for replica {ReplicaId}.", replicaContext.ReplicaId);
         }
@@ -199,9 +207,15 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         var orchestrator = scope.Orchestrator;
         await orchestrator.InitializeAsync(cancellationToken).ConfigureAwait(false);
 
+        if (orchestrator.GetActiveDocuments().Count > 1)
+        {
+            hadPersistedStateOrReplay = true;
+        }
+
         if (seedStorage != null && !primaryRegistryHadEntriesBeforeReplay && orchestrator.Registry.ReadData().Documents.Count > 0)
         {
             hydratedFromSeed = true;
+            hadPersistedStateOrReplay = true;
         }
 
         // 4. Replay uncheckpointed WAL operations from primary storage, or fall back to seed storage journal if primary storage was empty
@@ -226,6 +240,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
 
         if (operationsByDocAndShard.Count > 0)
         {
+            hadPersistedStateOrReplay = true;
             var totalReplayed = operationsByDocAndShard.Values.Sum(l => l.Count);
             replayedOperationsCounter.Add(totalReplayed, new KeyValuePair<string, object?>("replica_id", replicaContext.ReplicaId));
             logger.LogInformation("Replaying {Count} journaled operations for replica {ReplicaId}.", totalReplayed, replicaContext.ReplicaId);
@@ -261,6 +276,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         // 6. Streamline persistence of hydrated seed state into primary storage so subsequent restarts load directly from the local primary DB
         if (hydratedFromSeed)
         {
+            hadPersistedStateOrReplay = true;
             await PersistHydratedSeedStateToPrimaryStorageAsync(
                 scope,
                 globalStorage,
@@ -270,6 +286,8 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
                 replayedFromSeedJournal,
                 cancellationToken).ConfigureAwait(false);
         }
+
+        return hadPersistedStateOrReplay;
     }
 
     private static async Task CollectJournalOperationsAsync(

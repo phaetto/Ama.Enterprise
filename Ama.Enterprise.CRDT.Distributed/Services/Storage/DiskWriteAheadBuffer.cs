@@ -132,7 +132,10 @@ public sealed class DiskWriteAheadBuffer : ICrdtWriteAheadBuffer
             }
 
             this.queue.Enqueue(operations[i]);
-            Interlocked.Increment(ref this.pendingCount);
+            if (Interlocked.Increment(ref this.pendingCount) == 1 || this.capacitySemaphore.CurrentCount == 0)
+            {
+                this.SignalItemAvailable();
+            }
         }
 
         this.SignalItemAvailable();
@@ -190,7 +193,10 @@ public sealed class DiskWriteAheadBuffer : ICrdtWriteAheadBuffer
             }
 
             this.queue.Enqueue(operations[i]);
-            Interlocked.Increment(ref this.pendingCount);
+            if (Interlocked.Increment(ref this.pendingCount) == 1 || this.capacitySemaphore.CurrentCount == 0)
+            {
+                this.SignalItemAvailable();
+            }
         }
 
         this.SignalItemAvailable();
