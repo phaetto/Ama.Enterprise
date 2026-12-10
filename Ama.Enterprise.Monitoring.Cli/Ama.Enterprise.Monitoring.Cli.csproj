@@ -53,9 +53,9 @@
 	</ItemGroup>
 
 	<ItemGroup Condition="'$(TargetFramework)' == 'net11.0'">
-		<PackageReference Include="Microsoft.Extensions.Configuration" Version="11.0.0" />
-		<PackageReference Include="Microsoft.Extensions.Configuration.CommandLine" Version="11.0.0" />
-		<PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.0" />
+		<PackageReference Include="Microsoft.Extensions.Configuration" Version="11.0.1" />
+		<PackageReference Include="Microsoft.Extensions.Configuration.CommandLine" Version="11.0.1" />
+		<PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.1" />
 	</ItemGroup>
 
 	<ItemGroup>

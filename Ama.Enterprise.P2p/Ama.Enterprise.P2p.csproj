@@ -40,7 +40,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="Ama.CRDT" Version="5.1.261126-ci1622" />
+		<PackageReference Include="Ama.CRDT" Version="5.1.261128" />
 	</ItemGroup>
 
 	<ItemGroup>

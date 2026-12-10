@@ -36,7 +36,7 @@
 	</PropertyGroup>
 
 	<ItemGroup>
-		<PackageReference Include="SIPSorcery" Version="10.0.17" />
+		<PackageReference Include="SIPSorcery" Version="10.0.21" />
 	</ItemGroup>
 
 	<ItemGroup>
