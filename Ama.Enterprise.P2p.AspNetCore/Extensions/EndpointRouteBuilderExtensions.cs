@@ -88,38 +88,4 @@ public static class EndpointRouteBuilderExtensions
             }
         }));
     }
-
-    /// <summary>
-    /// Maps the HTTP POST endpoint that handles inbound peer discovery requests.
-    /// </summary>
-    /// <param name="endpoints">The route builder to add the endpoint to.</param>
-    /// <param name="routePrefix">The base URL path prefix for the endpoint. Defaults to <c>"/ama-enterprise/p2p-discovery"</c>.</param>
-    /// <returns>An <see cref="IEndpointConventionBuilder"/> for further endpoint configuration.</returns>
-    /// <exception cref="ArgumentNullException">Thrown when <paramref name="endpoints"/> is <see langword="null"/>.</exception>
-    public static IEndpointConventionBuilder MapP2pMeshDiscovery(this IEndpointRouteBuilder endpoints, string routePrefix = "/ama-enterprise/p2p-discovery")
-    {
-        ArgumentNullException.ThrowIfNull(endpoints);
-
-        var pattern = $"{routePrefix.TrimEnd('/')}/{{meshId}}";
-
-        return endpoints.MapPost(pattern, new RequestDelegate(async context =>
-        {
-            var meshId = context.GetRouteValue("meshId")?.ToString();
-            if (string.IsNullOrEmpty(meshId))
-            {
-                context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                return;
-            }
-
-            var discovery = context.RequestServices.GetKeyedService<IPeerDiscovery>(meshId) as AspNetCorePeerDiscovery;
-            if (discovery is not null)
-            {
-                await discovery.HandleDiscoveryRequestAsync(context).ConfigureAwait(false);
-            }
-            else
-            {
-                context.Response.StatusCode = StatusCodes.Status404NotFound;
-            }
-        }));
-    }
 }

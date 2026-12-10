@@ -14,7 +14,6 @@ using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
-using Ama.Enterprise.CRDT.Distributed.Services.Documents;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Microsoft.Extensions.DependencyInjection;

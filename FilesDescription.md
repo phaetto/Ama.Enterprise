@@ -279,9 +279,9 @@
 | `$/Ama.Enterprise.Monitoring/Models/MonitoringOptions.cs` | Added explicit decoupled properties `UseBinarySerialization` and `ConfigureBinarySerialization` exposing format orchestration hooks directly within the monitoring DI bounds. |
 | `$/Ama.Enterprise.Monitoring/Services/WebRtcMonitoringBootstrapper.cs` | Background hosted service managing automatic out-of-band WebRTC signaling connections discovering a central monitoring aggregator node. |
 | `$/Ama.Enterprise.P2p.AspNetCore.IntegrationTests/Ama.Enterprise.P2p.AspNetCore.IntegrationTests.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
-| `$/Ama.Enterprise.P2p.AspNetCore.IntegrationTests/Models/AspNetCoreDiscoveryTargetTests.cs` | Unit tests verifying `AspNetCoreDiscoveryTarget` URL/host parsing, validation, IPv6 support, URI building, and `AspNetCoreDiscoveryOptions` multi-target helpers and equality. |
-| `$/Ama.Enterprise.P2p.AspNetCore.IntegrationTests/Services/AspNetCorePeerDiscoveryIntegrationTests.cs` | Added multi-target 3-node convergence and one-way bidirectional registration integration tests for `AspNetCorePeerDiscovery`. |
-| `$/Ama.Enterprise.P2p.AspNetCore.IntegrationTests/Services/AspNetCorePeerHandshakeIntegrationTests.cs` | Refactored integration tests verifying the decoupled ASP.NET Core Standalone peer handshaker discovering topologies. |
+| `$/Ama.Enterprise.P2p.AspNetCore.IntegrationTests/Models/AspNetCoreDiscoveryTargetTests.cs` | Replaced retired `AspNetCoreDiscoveryTarget` tests with `AspNetCoreHandshakeOptions` and `AspNetCorePeerHandshaker` `HandshakeAddress` advertisement, normalization, and scheme filtering tests. |
+| `$/Ama.Enterprise.P2p.AspNetCore.IntegrationTests/Services/AspNetCorePeerDiscoveryIntegrationTests.cs` | Migrated discovery integration tests to `StaticPeerDiscovery` + `AspNetCorePeerHandshaker` across Standalone HTTP/HTTPS, Integrated mode, 3-node multi-target convergence, one-way bidirectional registration, and custom reverse-proxy path prefixes. |
+| `$/Ama.Enterprise.P2p.AspNetCore.IntegrationTests/Services/AspNetCorePeerHandshakeIntegrationTests.cs` | Migrated direct handshake integration tests to `HandshakeAddress` (bare `host:port` and full HTTP/HTTPS URLs) and added an inbound authentication rejection test. |
 | `$/Ama.Enterprise.P2p.AspNetCore.IntegrationTests/Services/AspNetCoreTransportIntegrationTests.cs` | Upgraded end-to-end multi-mesh generic routing tests evaluating ASP.NET Core and Standalone structures. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Ama.Enterprise.P2p.AspNetCore.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Extensions/AspNetCoreDiscoveryServiceCollectionExtensions.cs` | Injected `IPeerRegistry` into `AspNetCorePeerDiscovery` for bidirectional inbound peer registration. |
@@ -289,7 +289,7 @@
 | `$/Ama.Enterprise.P2p.AspNetCore/Extensions/ServiceCollectionExtensions.cs` | Removed implicit `IsEnabled` assignments mapping abstract generic pipeline dependencies. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreDiscoveryOptions.cs` | Added `Targets` collection, fluent `AddTarget`/`AddTargets` helpers for multiple HTTP/HTTPS endpoints, and explicit structural equality/copy handling while maintaining backwards compatibility with `TargetHost`/`TargetPort`/`TargetUseHttps`. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreDiscoveryTarget.cs` | Readonly record struct representing a normalized HTTP/HTTPS discovery target (host, port, scheme, and optional path prefix) with URL parsing and URI construction. |
-| `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreHandshakeOptions.cs` | Configuration structure for isolated ASP.NET Core handshaking parameters tracking decoupled Integrated and Standalone topological bounding. |
+| `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreHandshakeOptions.cs` | Added optional `AdvertisedAddress` and `AdvertisedHost` properties for advertising public HTTP/HTTPS handshake URLs. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreHostingMode.cs` | Determines whether the ASP.NET Core P2P transport relies on the host application's HTTP pipeline routed via MapP2pMeshEndpoints() or spins up an isolated Standalone Kestrel web server decoupled internally. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreJsonContext.cs` | Generates isolated interoperability processing structured models. Appended Kestrel bounds resolving AOT serialization bounds. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCorePeerEndpoint.cs` | Identifies and bridges standard inbound external mapping boundaries and routed ports. |
@@ -298,7 +298,7 @@
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/AspNetCoreTransport.cs` | Removed `IsEnabled` validations relying on DI registration for lifecycle execution. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/AspNetCoreTransportListener.cs` | Refactored standalone listener initialization formatting standard library path constraints guaranteeing distinct execution spaces. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/Discovery/AspNetCorePeerDiscovery.cs` | Updated discovery to poll multiple deduplicated targets concurrently with per-target failure isolation and to register authenticated inbound callers bidirectionally in `IPeerRegistry`. |
-| `$/Ama.Enterprise.P2p.AspNetCore/Services/Discovery/AspNetCorePeerHandshaker.cs` | Updated ASP.NET Core handshaker integrating registry and failure detector. Evaluates inbound HTTP handshake requests, dynamically establishing explicit bidirectional peer mappings instantly without relying on delayed discovery loops. |
+| `$/Ama.Enterprise.P2p.AspNetCore/Services/Discovery/AspNetCorePeerHandshaker.cs` | Migrated to `HandshakeAddress` supporting full HTTP/HTTPS URLs and bare `host:port` targets, disposed `HttpClient`, used zero-copy `MemoryStream.TryGetBuffer` span deserialization with `RequestAborted`, and authenticated inbound peers before returning `200 OK`. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/HttpInboundDispatcher.cs` | Used `MemoryStream.TryGetBuffer` to pass a `ReadOnlySpan<byte>` to `IMeshWireEncoder.Decode` without allocating a duplicate byte array. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/IHttpInboundDispatcher.cs` | Contract decoupling generic abstract HTTP routing frameworks. Consolidated from removed Http.Core package. |
 | `$/Ama.Enterprise.P2p.IntegrationTests/Algorithms/CertificateNetworkIntegrationTests.cs` | Integration tests verifying network connectivity and drop routines mapping dynamically evaluated certificate authentication boundaries resolving decentralized topological rules. Appended E2E end-to-end multi-node tests verifying deduplication mechanics and dynamic adaptability when nodes join and drop using strict certificate authentication. |
@@ -312,28 +312,28 @@
 | `$/Ama.Enterprise.P2p.IntegrationTests/Algorithms/SessionRoutingIntegrationTests.cs` | Integration tests verifying end-to-end multi-mesh Zero-Trust routing policies tracking token validations, outbound drops, and inbound structural rejections implicitly. |
 | `$/Ama.Enterprise.P2p.IntegrationTests/Algorithms/TcpNetworkIntegrationTests.cs` | No description provided. |
 | `$/Ama.Enterprise.P2p.IntegrationTests/Algorithms/UdpNetworkIntegrationTests.cs` | No description provided. |
-| `$/Ama.Enterprise.P2p.IntegrationTests/Algorithms/UdpPeerDiscoveryIntegrationTests.cs` | No description provided. |
+| `$/Ama.Enterprise.P2p.IntegrationTests/Algorithms/UdpPeerDiscoveryIntegrationTests.cs` | Added integration test verifying `StaticPeerDiscovery` paired with `UdpPeerHandshaker` and bidirectional registration. |
 | `$/Ama.Enterprise.P2p.IntegrationTests/Algorithms/WireEncryptionIntegrationTests.cs` | Integration tests validating End-to-End (E2E) AES-GCM data-in-transit wire encryption logic mapping dynamically without topology drops across shared network configurations. |
 | `$/Ama.Enterprise.P2p.IntegrationTests/Ama.Enterprise.P2p.IntegrationTests.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
 | `$/Ama.Enterprise.P2p.IntegrationTests/Architecture/VersioningArchitectureTests.cs` | Architectural tests that parse the CI/CD deployment files ensuring specific deployed versions possess test coverage. |
-| `$/Ama.Enterprise.P2p.IntegrationTests/Discovery/DnsPeerDiscoveryIntegrationTests.cs` | Added integration test verifying multiple URL and port combinations resolve and handshake across all expected endpoints. |
+| `$/Ama.Enterprise.P2p.IntegrationTests/Discovery/DnsPeerDiscoveryIntegrationTests.cs` | Migrated DNS discovery integration tests to `IPeerHandshakeCoordinator` and `HandshakeAddress`, and added an end-to-end `DnsPeerDiscovery` + `UdpPeerHandshaker` test. |
 | `$/Ama.Enterprise.P2p.Mqtt.IntegrationTests/Ama.Enterprise.P2p.Mqtt.IntegrationTests.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
-| `$/Ama.Enterprise.P2p.Mqtt.IntegrationTests/Services/MqttPeerDiscoveryIntegrationTests.cs` | Integration tests verifying MQTT peer discovery mapping decoupled multi-mesh architectures. Migrated to use `TcpTransport` and `TcpPeerEndpoint` dropping obsolete HTTP transport bindings. |
+| `$/Ama.Enterprise.P2p.Mqtt.IntegrationTests/Services/MqttPeerDiscoveryIntegrationTests.cs` | Removed legacy `HandshakePort` configuration, asserted zero IP/port `mqtt://` handshake addresses, and added tests for explicit `LocalTargetId`, `StaticPeerDiscovery` + `MqttPeerHandshaker`, and cross-protocol `MqttPeerDiscovery` + `UdpPeerHandshaker`. |
 | `$/Ama.Enterprise.P2p.Mqtt.IntegrationTests/Services/MqttTransportIntegrationTests.cs` | Integration tests verifying end-to-end MQTT transport functionality evaluating isolated inbound subscriptions. |
 | `$/Ama.Enterprise.P2p.Mqtt/Ama.Enterprise.P2p.Mqtt.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
-| `$/Ama.Enterprise.P2p.Mqtt/Extensions/MqttDiscoveryServiceCollectionExtensions.cs` | Updated DI registrations to inject `IPeerRegistry` and `IFailureDetector` dependencies natively into the `MqttPeerHandshaker` bounds. |
+| `$/Ama.Enterprise.P2p.Mqtt/Extensions/MqttDiscoveryServiceCollectionExtensions.cs` | Updated `AddMqttPeerDiscovery` to inject keyed `IPeerHandshakeCoordinator` and pooled mesh IDs via `CrdtStringPool.Shared`. |
 | `$/Ama.Enterprise.P2p.Mqtt/Extensions/ServiceCollectionExtensions.cs` | Extracted MQTT JSON AOT polymorphic registrations into a reusable idempotent block tracking distinct bounds, ensuring generic network initializations. |
 | `$/Ama.Enterprise.P2p.Mqtt/Models/MqttDiscoveryJsonContext.cs` | JSON serialization context for Phase 1 and Phase 2 generic discovery primitives in MQTT. |
-| `$/Ama.Enterprise.P2p.Mqtt/Models/MqttDiscoveryMessage.cs` | Modified payload projecting local Phase 2 routing pseudo-ports ensuring decoupled message isolation. |
+| `$/Ama.Enterprise.P2p.Mqtt/Models/MqttDiscoveryMessage.cs` | Replaced `IpAddress` and `HandshakePort` with opaque `HandshakeAddress` string. |
 | `$/Ama.Enterprise.P2p.Mqtt/Models/MqttDiscoveryOptions.cs` | Configuration options for tuning active MQTT peer discovery broadcast intervals and topic suffixes. Now decoupled from the generic MQTT transports, providing isolated broker connection settings for discovery architectures. |
 | `$/Ama.Enterprise.P2p.Mqtt/Models/MqttHandshakeMessage.cs` | Data structure representing the Phase 2 MQTT network handshake payload exchange. |
-| `$/Ama.Enterprise.P2p.Mqtt/Models/MqttHandshakeOptions.cs` | Appended local `HandshakePort` parameter isolating connection profiles avoiding nested IP overlapping bounds. |
+| `$/Ama.Enterprise.P2p.Mqtt/Models/MqttHandshakeOptions.cs` | Replaced `HandshakePort` pseudo-port with optional `LocalTargetId` for `mqtt://{targetId}` routing. |
 | `$/Ama.Enterprise.P2p.Mqtt/Models/MqttJsonContext.cs` | Source-generated AOT JSON serialization context for the MQTT endpoint model structure. |
 | `$/Ama.Enterprise.P2p.Mqtt/Models/MqttPeerEndpoint.cs` | Inherited PeerEndpoint model representing an isolated MQTT destination node defined by its internal client identity identifier. |
 | `$/Ama.Enterprise.P2p.Mqtt/Models/MqttRoutingEndPoint.cs` | Custom end point representing an MQTT routing target identifying a client. |
 | `$/Ama.Enterprise.P2p.Mqtt/Models/MqttTransportOptions.cs` | Configuration record setting broker connection host endpoints credentials and specific topic routing bounds. |
-| `$/Ama.Enterprise.P2p.Mqtt/Services/Discovery/MqttPeerDiscovery.cs` | Enhanced discovery by orchestrating encapsulated payloads and metrics. |
-| `$/Ama.Enterprise.P2p.Mqtt/Services/Discovery/MqttPeerHandshaker.cs` | Updated MQTT handshaker integrating registry and failure detector. Evaluates inbound MQTT handshake topics, actively enforcing immediate bidirectional tracking without relying on delayed discovery loops. |
+| `$/Ama.Enterprise.P2p.Mqtt/Services/Discovery/MqttPeerDiscovery.cs` | Migrated to advertise `HandshakeAddress`, removed local IP probing, and delegated active and reverse Phase 2 handshakes to `IPeerHandshakeCoordinator`. |
+| `$/Ama.Enterprise.P2p.Mqtt/Services/Discovery/MqttPeerHandshaker.cs` | Migrated to `mqtt://{targetId}` `HandshakeAddress` locators, removed local IP probing, and authenticated inbound peers before replying. |
 | `$/Ama.Enterprise.P2p.Mqtt/Services/IMqttClientManager.cs` | Interface establishing lifecycle controls for individual MQTT client subscriptions and active payloads publications. |
 | `$/Ama.Enterprise.P2p.Mqtt/Services/MqttClientManager.cs` | Updated to isolate topic subscriptions and client connection IDs by injecting the `meshId`, preventing cross-mesh broker collisions. |
 | `$/Ama.Enterprise.P2p.Mqtt/Services/MqttTransport.cs` | Integrated unified format mapping encrypting outgoing structural streams. |
@@ -361,11 +361,14 @@
 | `$/Ama.Enterprise.P2p.Telemetry/Services/TelemetryPayloadHandler.cs` | Implemented binary header slicing, evaluating payloads for magic bytes and dropping unknown streams, bypassing heavy `MessagePackSerializationException` CPU spikes. |
 | `$/Ama.Enterprise.P2p.Telemetry/Services/TelemetryPushAlgorithm.cs` | No description provided. |
 | `$/Ama.Enterprise.P2p.UnitTests/Ama.Enterprise.P2p.UnitTests.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
+| `$/Ama.Enterprise.P2p.UnitTests/Models/Core/HandshakeAddressTests.cs` | Unit tests covering `HandshakeAddress` parsing, normalization, IPv6 handling, scheme/host/port/path extraction, and wildcard fallback substitution. |
 | `$/Ama.Enterprise.P2p.UnitTests/Services/Core/InMemoryPeerRegistryTests.cs` | No description provided. |
 | `$/Ama.Enterprise.P2p.UnitTests/Services/Core/MessageDispatcherTests.cs` | No description provided. |
+| `$/Ama.Enterprise.P2p.UnitTests/Services/Core/PeerHandshakeCoordinatorTests.cs` | Unit tests covering `PeerHandshakeCoordinator` handshake orchestration, self/empty ID rejection, authentication checks, heartbeat recording, and optional peer registration. |
 | `$/Ama.Enterprise.P2p.UnitTests/Services/Core/RandomPeerSelectorTests.cs` | No description provided. |
 | `$/Ama.Enterprise.P2p.UnitTests/Services/Core/TimeBasedFailureDetectorTests.cs` | No description provided. |
-| `$/Ama.Enterprise.P2p.UnitTests/Services/Discovery/DnsPeerDiscoveryTests.cs` | Unit tests verifying `DnsDiscoveryTarget` parsing/validation, `DnsDiscoveryOptions` multi-target helpers and equality, endpoint deduplication, mixed SRV/direct discovery, and partial DNS failure resilience. |
+| `$/Ama.Enterprise.P2p.UnitTests/Services/Discovery/DnsPeerDiscoveryTests.cs` | Migrated `DnsPeerDiscovery` unit tests to `PeerHandshakeCoordinator` and `HandshakeAddress`, and added IPv6 literal target coverage. |
+| `$/Ama.Enterprise.P2p.UnitTests/Services/Discovery/StaticPeerDiscoveryTests.cs` | Unit tests covering `StaticPeerDiscoveryOptions`, concurrent target polling, self-address skipping, failure/timeout isolation, and DI registration. |
 | `$/Ama.Enterprise.P2p.WebRTC.AspNetCore.IntegrationTests/Ama.Enterprise.P2p.WebRTC.AspNetCore.IntegrationTests.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
 | `$/Ama.Enterprise.P2p.WebRTC.AspNetCore.IntegrationTests/Services/WebRtcSignalingIntegrationTests.cs` | Extended integration coverage to assess strict ASP.NET Core WSS (Secure WebSockets) Standalone and Integrated HTTPS WebRTC out-of-band signaling negotiation tracking local X.509 definitions and avoiding handshake drops. |
 | `$/Ama.Enterprise.P2p.WebRTC.AspNetCore/Ama.Enterprise.P2p.WebRTC.AspNetCore.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
@@ -413,17 +416,18 @@
 | `$/Ama.Enterprise.P2p/Ama.Enterprise.P2p.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
 | `$/Ama.Enterprise.P2p/Constants.cs` | Global constants for the P2P module, including protocol versions and payload size limits. |
 | `$/Ama.Enterprise.P2p/Extensions/CertificateAuthenticatorServiceCollectionExtensions.cs` | Pooled `meshId` and registration keys via `CrdtStringPool.Shared`. |
-| `$/Ama.Enterprise.P2p/Extensions/DnsDiscoveryServiceCollectionExtensions.cs` | Forwarded optional `IDnsSrvResolver` and `IMeterFactory` dependencies when registering `DnsPeerDiscovery`. |
+| `$/Ama.Enterprise.P2p/Extensions/DnsDiscoveryServiceCollectionExtensions.cs` | Updated `AddDnsPeerDiscovery` to inject keyed `IPeerHandshakeCoordinator`. |
 | `$/Ama.Enterprise.P2p/Extensions/GossipNetworkServiceCollectionExtensions.cs` | Pooled `meshId` via `CrdtStringPool.Shared`. |
 | `$/Ama.Enterprise.P2p/Extensions/IP2pMeshBuilder.cs` | Interface for building and configuring specific Keyed DI mesh profiles. |
 | `$/Ama.Enterprise.P2p/Extensions/P2pMeshBuilder.cs` | Pooled `MeshId` on `P2pMeshBuilder` initialization via `CrdtStringPool.Shared`. |
 | `$/Ama.Enterprise.P2p/Extensions/P2pMeshRegistrationTracker.cs` | Pooled `meshId` and composite registration keys via `CrdtStringPool.Shared`. |
 | `$/Ama.Enterprise.P2p/Extensions/PushPullGossipNetworkServiceCollectionExtensions.cs` | Pooled `meshId` via `CrdtStringPool.Shared`. |
 | `$/Ama.Enterprise.P2p/Extensions/QuicTransportServiceCollectionExtensions.cs` | Pooled `meshId`, registration keys, and endpoint host strings via `CrdtStringPool.Shared`. |
-| `$/Ama.Enterprise.P2p/Extensions/ServiceCollectionExtensions.cs` | Pooled `meshId` and keyed service identifiers via `CrdtStringPool.Shared`. |
+| `$/Ama.Enterprise.P2p/Extensions/ServiceCollectionExtensions.cs` | Registered keyed `IPeerHandshakeCoordinator` per mesh in `AddP2pMesh`. |
 | `$/Ama.Enterprise.P2p/Extensions/SessionAuthenticationServiceCollectionExtensions.cs` | Pooled `meshId` and keyed service identifiers via `CrdtStringPool.Shared`. |
+| `$/Ama.Enterprise.P2p/Extensions/StaticDiscoveryServiceCollectionExtensions.cs` | Extension methods registering protocol-agnostic `StaticPeerDiscovery` and `StaticPeerDiscoveryOptions` per mesh. |
 | `$/Ama.Enterprise.P2p/Extensions/TcpTransportServiceCollectionExtensions.cs` | Pooled `meshId`, registration keys, and endpoint host strings via `CrdtStringPool.Shared`. |
-| `$/Ama.Enterprise.P2p/Extensions/UdpDiscoveryServiceCollectionExtensions.cs` | Pooled `meshId` and registration keys via `CrdtStringPool.Shared`. |
+| `$/Ama.Enterprise.P2p/Extensions/UdpDiscoveryServiceCollectionExtensions.cs` | Updated `AddUdpPeerDiscovery` to inject keyed `IPeerHandshakeCoordinator`. |
 | `$/Ama.Enterprise.P2p/Extensions/UdpTransportServiceCollectionExtensions.cs` | Pooled `meshId`, registration keys, and endpoint host strings via `CrdtStringPool.Shared`. |
 | `$/Ama.Enterprise.P2p/Extensions/WireEncoderServiceCollectionExtensions.cs` | Pooled `meshId` and registration keys via `CrdtStringPool.Shared`. |
 | `$/Ama.Enterprise.P2p/Extensions/ZeroTrustRoutingServiceCollectionExtensions.cs` | Pooled `meshId` and keyed service identifiers via `CrdtStringPool.Shared`. |
@@ -433,6 +437,7 @@
 | `$/Ama.Enterprise.P2p/Models/Algorithms/PushPullGossipOptions.cs` | Added `MessageCacheRetention`, `MaxCachedMessages`, and `MaxOutboundQueueSize` to bound push-pull gossip memory usage. |
 | `$/Ama.Enterprise.P2p/Models/Core/CertificateAuthenticatorOptions.cs` | Added `RevocationMode` property allowing configuration of X509 certificate revocation checks (e.g., NoCheck for air-gapped environments). |
 | `$/Ama.Enterprise.P2p/Models/Core/FailureDetectorOptions.cs` | Configuration options for tuning generic protocol-agnostic failure detection components. |
+| `$/Ama.Enterprise.P2p/Models/Core/HandshakeAddress.cs` | Readonly record struct representing a normalized control-plane handshake address with URI, bare `host:port`, IPv6, and wildcard fallback host support. |
 | `$/Ama.Enterprise.P2p/Models/Core/IExtensibleDistributedPayload.cs` | Added `[JsonIgnore]` attribute to the `BinaryExtensionData` property explicitly avoiding System.Text.Json serializing empty or unmapped internal binary structures, correctly encapsulating STJ from MessagePack behaviors. |
 | `$/Ama.Enterprise.P2p/Models/Core/IMeshMessage.cs` | Added required standardized `SenderId` bounding origin payloads decoupled traversing generic algorithms. |
 | `$/Ama.Enterprise.P2p/Models/Core/P2pMeshMetadata.cs` | Metadata record registering a specific mesh identifier into the global dependency container for orchestration. |
@@ -449,9 +454,10 @@
 | `$/Ama.Enterprise.P2p/Models/Discovery/DnsDiscoveryOptions.cs` | Added `Targets` collection, fluent `AddTarget`/`AddTargets` helpers for multiple URL/port combinations, and structural equality/copy handling while retaining backwards compatibility with `Hostname` and `TargetPort`. |
 | `$/Ama.Enterprise.P2p/Models/Discovery/DnsDiscoveryTarget.cs` | Readonly record struct representing a normalized DNS hostname/URL, port, and SRV flag target for peer discovery. |
 | `$/Ama.Enterprise.P2p/Models/Discovery/SrvRecordTarget.cs` | Data structure representing a resolved target hostname and port from a DNS SRV query. |
-| `$/Ama.Enterprise.P2p/Models/Discovery/UdpDiscoveryMessage.cs` | Introduced `HandshakePort` property mapping dynamically assigned Phase 2 protocol sockets. |
+| `$/Ama.Enterprise.P2p/Models/Discovery/StaticPeerDiscoveryOptions.cs` | Configuration options for protocol-agnostic static peer discovery with `HandshakeAddress` targets and structural equality. |
+| `$/Ama.Enterprise.P2p/Models/Discovery/UdpDiscoveryMessage.cs` | Replaced `HandshakePort` with opaque `HandshakeAddress` string. |
 | `$/Ama.Enterprise.P2p/Models/Discovery/UdpDiscoveryOptions.cs` | Removed the AdvertisedHandshakePort, standardizing decoupled generic mesh boundaries. |
-| `$/Ama.Enterprise.P2p/Models/Discovery/UdpHandshakeOptions.cs` | Removed obsolete `TargetPort` decoupling configurations enabling generic mapped payload allocations discovering inbound target bounds. |
+| `$/Ama.Enterprise.P2p/Models/Discovery/UdpHandshakeOptions.cs` | Added optional `AdvertisedHost` property for advertising an explicit UDP handshake host. |
 | `$/Ama.Enterprise.P2p/Models/P2pJsonSerializerContext.cs` | Appended explicit `PeerHandshakePayload` mappings directly evaluating JSON boundaries. |
 | `$/Ama.Enterprise.P2p/Models/Transports/QuicPeerEndpoint.cs` | Represents an isolated QUIC network address enabling the resolution of specific distributed multiplexed targets explicitly. |
 | `$/Ama.Enterprise.P2p/Models/Transports/QuicTransportOptions.cs` | Removed `IsEnabled` delegating generic transport enablement standard constraints to DI registrations, bypassing decoupled configurations. |
@@ -459,7 +465,7 @@
 | `$/Ama.Enterprise.P2p/Models/Transports/TcpTransportOptions.cs` | Removed `IsEnabled` delegating transport enablement to isolated explicitly routed multi-mesh dependency injection allocations. |
 | `$/Ama.Enterprise.P2p/Models/Transports/UdpPeerEndpoint.cs` | Represents a UDP network address endpoint. |
 | `$/Ama.Enterprise.P2p/Models/Transports/UdpTransportOptions.cs` | Removed `IsEnabled` isolating specific activation tracking, decoupling standard mapped pipelines. |
-| `$/Ama.Enterprise.P2p/README.md` | Primary introduction documentation explaining the core architecture, capabilities, getting started guide, and configuration options reflecting .NET Keyed DI bindings. |
+| `$/Ama.Enterprise.P2p/README.md` | Documented decoupled `HandshakeAddress` two-phase discovery and added a `StaticPeerDiscovery` + `AspNetCorePeerHandshaker` configuration example. |
 | `$/Ama.Enterprise.P2p/Services/Algorithms/GossipAlgorithm.cs` | Drained `MessageQueue` when no peers are connected, capped `SeenMessages` and `MessageQueue` sizes with FIFO eviction, and grouped outbound forwarding tasks per peer. |
 | `$/Ama.Enterprise.P2p/Services/Algorithms/PushPullGossipAlgorithm.cs` | Drained `MessageQueue` when no peers are connected, capped `MessageCache` and `MessageQueue` sizes with FIFO eviction, and grouped outbound forwarding tasks per peer. |
 | `$/Ama.Enterprise.P2p/Services/Core/ApplicationPayloadDispatcher.cs` | Composite orchestrator dispatching to abstract domain observers. |
@@ -476,7 +482,8 @@
 | `$/Ama.Enterprise.P2p/Services/Core/IP2pRpcCorrelator.cs` | Contract for correlating asynchronous outbound P2P requests with inbound network responses enforcing strict stateless async mappings. |
 | `$/Ama.Enterprise.P2p/Services/Core/IPeerAuthenticator.cs` | Expanded evaluating explicit outgoing local data arrays actively traversing generic topologies. |
 | `$/Ama.Enterprise.P2p/Services/Core/IPeerDiscovery.cs` | Defines mechanisms for discovering other peers. Refactored to decouple active discovery probes and internal passive listeners from local background loops. |
-| `$/Ama.Enterprise.P2p/Services/Core/IPeerHandshaker.cs` | Handshake interface bounds updated replacing generic identities mapping utilizing explicit encapsulated payload DTO resolving generic explicit. |
+| `$/Ama.Enterprise.P2p/Services/Core/IPeerHandshakeCoordinator.cs` | Interface consolidating Phase 2 handshake execution, identity validation, authentication, heartbeat recording, and optional peer registration. |
+| `$/Ama.Enterprise.P2p/Services/Core/IPeerHandshaker.cs` | Replaced `LocalHandshakePort` and `IPEndPoint` with `HandshakeAddress` control-plane locators and added XmlDoc examples. |
 | `$/Ama.Enterprise.P2p/Services/Core/IPeerRegistry.cs` | No description provided. |
 | `$/Ama.Enterprise.P2p/Services/Core/IPeerSelector.cs` | Interface for algorithms that select a generic subset of peers for communication. |
 | `$/Ama.Enterprise.P2p/Services/Core/IPeerSessionRegistry.cs` | Contract mapping active Peer identifiers to their authenticated Session Context tracking live untrusted multi-mesh topologies. |
@@ -491,16 +498,18 @@
 | `$/Ama.Enterprise.P2p/Services/Core/MeshWireEncoder.cs` | Eliminated intermediate `byte[]` allocations for encryption keys, nonces, unencrypted payload slices, and decrypted buffers by using `ReadOnlySpan<byte>`, `stackalloc`, and `ArrayPool<byte>.Shared`. |
 | `$/Ama.Enterprise.P2p/Services/Core/P2pRpcCorrelator.cs` | Updated payload deserialization invoking correct `DeserializeFromBytes<T>` boundaries executing dynamically extracted generic spans. |
 | `$/Ama.Enterprise.P2p/Services/Core/PassThroughPeerAuthenticator.cs` | Implemented required generic local array boundaries resolving mapping. |
+| `$/Ama.Enterprise.P2p/Services/Core/PeerHandshakeCoordinator.cs` | Default implementation of `IPeerHandshakeCoordinator` centralizing Phase 2 handshake and authentication orchestration. |
 | `$/Ama.Enterprise.P2p/Services/Core/PolicyEnforcingPayloadDispatcher.cs` | Decorator implementation over the application dispatcher executing strict inbound policy boundaries preventing unauthorized data evaluation. |
 | `$/Ama.Enterprise.P2p/Services/Core/PolicyEnforcingTransportRouter.cs` | Decorator implementation over the outbound transport router preventing malicious or unauthorized broadcasts to generic client sessions explicitly. |
 | `$/Ama.Enterprise.P2p/Services/Core/RandomPeerSelector.cs` | Implementation of IPeerSelector utilizing random distribution selection. |
 | `$/Ama.Enterprise.P2p/Services/Core/SessionPeerAuthenticator.cs` | Peer authenticator establishing and tracking zero-trust session-based boundaries via tokens instead of traditional mutual TLS certificates. |
 | `$/Ama.Enterprise.P2p/Services/Core/TimeBasedFailureDetector.cs` | Implementation of IFailureDetector using abstract heartbeats decoupled from specific protocol options. |
 | `$/Ama.Enterprise.P2p/Services/Core/TransportRouter.cs` | Composite transport router that delegates sending messages to the correct specific transport implementation. |
-| `$/Ama.Enterprise.P2p/Services/Discovery/DnsPeerDiscovery.cs` | Updated DNS peer discovery to resolve multiple configured URL/port and SRV targets concurrently, deduplicate resolved `IPEndPoint` targets, and isolate per-target DNS resolution failures. |
+| `$/Ama.Enterprise.P2p/Services/Discovery/DnsPeerDiscovery.cs` | Migrated to emit `HandshakeAddress` targets (preserving single-IP hostnames for TLS SNI while expanding multi-IP headless DNS records), deduplicate candidates, and delegate Phase 2 handshaking to `IPeerHandshakeCoordinator`. |
 | `$/Ama.Enterprise.P2p/Services/Discovery/IDnsSrvResolver.cs` | Interface defining the contract for resolving DNS SRV records, allowing abstraction over third-party DNS packages. |
-| `$/Ama.Enterprise.P2p/Services/Discovery/UdpPeerDiscovery.cs` | Separated the multicast receive window timeout from individual Phase 2 handshake timeouts so expiring the multicast listen window does not cancel in-flight peer handshakes. |
-| `$/Ama.Enterprise.P2p/Services/Discovery/UdpPeerHandshaker.cs` | Enabled `ExclusiveAddressUse` instead of `ReuseAddress` on the unicast UDP handshaker listener to prevent multiple processes from binding to the same unicast handshake port. |
+| `$/Ama.Enterprise.P2p/Services/Discovery/StaticPeerDiscovery.cs` | Protocol-agnostic `IPeerDiscovery` polling deduplicated `HandshakeAddress` targets concurrently with per-target timeout and failure isolation. |
+| `$/Ama.Enterprise.P2p/Services/Discovery/UdpPeerDiscovery.cs` | Migrated to advertise `HandshakeAddress`, apply `WithFallbackHost` on observed source IPs, and delegate Phase 2 handshaking to `IPeerHandshakeCoordinator`. |
+| `$/Ama.Enterprise.P2p/Services/Discovery/UdpPeerHandshaker.cs` | Migrated to `HandshakeAddress` (`LocalHandshakeAddress` and `HandshakeAsync`), added DNS resolution for host-based UDP targets, and authenticated inbound peers before responding. |
 | `$/Ama.Enterprise.P2p/Services/P2pHostedService.cs` | Implemented adaptive exponential backoff in the background discovery loop evaluating local peer counts against defined high/low watermarks, saving network resources while preventing isolated islands. |
 | `$/Ama.Enterprise.P2p/Services/Transports/QuicTransport.cs` | Used `ArrayPool<byte>.Shared` for the 4-byte length prefix buffer instead of allocating a new `byte[4]` per message. |
 | `$/Ama.Enterprise.P2p/Services/Transports/QuicTransportListener.cs` | Passed the rented buffer slice directly as `ReadOnlySpan<byte>` to `IMeshWireEncoder.Decode` and pooled the 4-byte length buffer. |
@@ -552,7 +561,7 @@
 | `$/Images/SetFF_P0V3_Run_Pipelining_Msgpack_Encrypt_Http_01.png` | No description provided. |
 | `$/Images/SetFF_P0V3_Run_Pipelining_Msgpack_Encrypt_Http_02.png` | No description provided. |
 | `$/LICENSE` | Dual-license agreement detailing the revenue-capped Community and Enterprise honor-based terms, updated to enforce strictly constrained GPLv3 or standard license bounds for forks and derivative works. |
-| `$/README.md` | Primary introduction documentation explaining the core architecture, capabilities, getting started guide, and repository structure for the decentralized P2P toolkit. Language simplified for easier reading. |
+| `$/README.md` | Updated peer discovery overview to describe `HandshakeAddress` control-plane onboarding across UDP Multicast, DNS, MQTT, and static seed targets. |
 | `$/apps-todo.txt` | No description provided. |
 | `$/global.json` | No description provided. |
 | `$/journal-serialization-plan.md` | No description provided. |

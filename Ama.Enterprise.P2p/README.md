@@ -1,13 +1,13 @@
 # Ama.Enterprise.P2p
 
-`Ama.Enterprise.P2p` is a decentralized, extensible, and high-performance peer-to-peer networking foundation for .NET 10 applications. Built from the ground up for Native AOT compatibility, it provides the core building blocks for constructing isolated, multi-mesh network topologies within a single application process utilizing modern .NET Keyed Dependency Injection.
+`Ama.Enterprise.P2p` is a decentralized, extensible, and high-performance peer-to-peer networking foundation for .NET 10+ applications. Built from the ground up for Native AOT compatibility, it provides the core building blocks for constructing isolated, multi-mesh network topologies within a single application process utilizing modern .NET Keyed Dependency Injection.
 
 ## Features
 
 - **Multi-Mesh Architecture**: Run multiple independent P2P networks concurrently within the same application process using decoupled Keyed DI boundaries.
 - **Native AOT Ready**: Designed without dynamic reflection or emit, ensuring full compatibility with Native AOT compilation workflows.
 - **Pluggable Transports**: Built-in support for TCP streams, UDP datagrams, and natively multiplexed QUIC TLS 1.3 streams.
-- **Two-Phase Discovery**: Multi-protocol peer discovery supporting UDP Multicast and DNS A/SRV record polling.
+- **Two-Phase Discovery**: Protocol-agnostic peer onboarding decoupled by opaque `HandshakeAddress` control-plane locators, supporting UDP Multicast, DNS A/SRV record polling, MQTT broker discovery, and static seed targets.
 - **Advanced Routing Protocols**: Orchestrates standard Epidemic Gossip and Push-Pull Anti-Entropy Gossip routing topologies.
 - **Automatic Failure Detection**: Configurable time-based heartbeats evaluating node lifecycles and network partition tolerance.
 - **Zero-Trust Architecture**: Complete support for token-based session authentication, X.509 certificate peer validation, and strict inbound/outbound routing policies.
@@ -64,9 +64,9 @@ services.AddP2pMesh("InternalCluster")
 
 ### 3. Setup Discovery and Handshaking
 
-Nodes orchestrate a two-phase discovery. 
-* **Phase 1 (Discovery)** defines how peers are located (e.g., UDP Multicast or DNS A/SRV records). 
-* **Phase 2 (Handshake)** dictates how initial protocol handshakes establish verified peer connections.
+Nodes orchestrate a decoupled two-phase discovery coordinated by `IPeerHandshakeCoordinator` using opaque `HandshakeAddress` control-plane locators (such as `udp://10.0.0.5:50001`, `https://node-a.example.com:8443/prefix`, or `mqtt://peer-1`):
+* **Phase 1 (Discovery)** defines how candidate peers are located (UDP Multicast, DNS A/SRV records, MQTT broker broadcasts, or static seed addresses).
+* **Phase 2 (Handshake)** exchanges authenticated `PeerHandshakePayload`s over the chosen control-plane protocol (UDP unicast, ASP.NET Core HTTP/HTTPS, or MQTT topics) without coupling Phase 1 discovery to the data-plane transport.
 
 **UDP Multicast Example:**
 ```csharp
@@ -90,7 +90,7 @@ services.AddP2pMesh("InternalCluster")
 **DNS Discovery Example:**
 ```csharp
 services.AddP2pMesh("InternalCluster")
-    // Phase 1: DNS Resolution (Polled via A or SRV Records)
+    // Phase 1: DNS Resolution (Polled via A or SRV Records, or multiple targets)
     .AddDnsPeerDiscovery(options =>
     {
         options.Hostname = "p2p-headless.default.svc.cluster.local";
@@ -103,6 +103,29 @@ services.AddP2pMesh("InternalCluster")
     {
         options.ListenPort = 50001;
     });
+```
+
+**Static Seed Discovery Example (Protocol-Agnostic):**
+Pair `AddStaticPeerDiscovery` with any registered `IPeerHandshaker` (for example, `AddAspNetCorePeerHandshake` with `MapP2pMeshHandshakes()`, `AddUdpPeerHandshake`, or `AddMqttPeerHandshake`):
+```csharp
+services.AddP2pMesh("InternalCluster")
+    // Phase 1: Poll static HandshakeAddress seed targets concurrently
+    .AddStaticPeerDiscovery(options =>
+    {
+        options.AddTarget("https://node-a.example.com");
+        options.AddTarget("https://node-b.example.com:8443/custom-handshake");
+        options.DiscoveryInterval = TimeSpan.FromSeconds(15);
+        options.DiscoveryTimeout = TimeSpan.FromSeconds(5);
+    })
+    // Phase 2: Handshake over ASP.NET Core HTTPS (or UDP / MQTT)
+    .AddAspNetCorePeerHandshake(options =>
+    {
+        options.HostingMode = AspNetCoreHostingMode.Integrated;
+        options.AdvertisedAddress = "https://node-a.example.com";
+    });
+
+// In ASP.NET Core Integrated mode, map the single handshake endpoint:
+// app.MapP2pMeshHandshakes();
 ```
 
 ### 4. Select the Gossip Algorithm
@@ -218,16 +241,16 @@ using Ama.Enterprise.P2p.Models.Core;
 
 public sealed class MyService
 {
-    private readonly IDirectMessageSender _directMessageSender;
+    private readonly IDirectMessageSender directMessageSender;
 
     public MyService(IDirectMessageSender directMessageSender)
     {
-        _directMessageSender = directMessageSender ?? throw new ArgumentNullException(nameof(directMessageSender));
+        this.directMessageSender = directMessageSender ?? throw new ArgumentNullException(nameof(directMessageSender));
     }
 
     public async Task SendSyncDataAsync(PeerId targetNodeId, ReadOnlyMemory<byte> payload, CancellationToken ct)
     {
-        await _directMessageSender.SendDirectAsync("InternalCluster", targetNodeId, payload, ct).ConfigureAwait(false);
+        await directMessageSender.SendDirectAsync("InternalCluster", targetNodeId, payload, ct).ConfigureAwait(false);
     }
 }
 ```

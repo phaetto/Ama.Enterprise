@@ -1,132 +1,169 @@
 namespace Ama.Enterprise.P2p.AspNetCore.IntegrationTests.Models;
 
 using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Ama.CRDT.Extensions;
+using Ama.Enterprise.P2p.AspNetCore.Extensions;
 using Ama.Enterprise.P2p.AspNetCore.Models;
+using Ama.Enterprise.P2p.AspNetCore.Services.Discovery;
+using Ama.Enterprise.P2p.Extensions;
+using Ama.Enterprise.P2p.Models.Core;
+using Ama.Enterprise.P2p.Services.Core;
+using Ama.Enterprise.P2p.Services.Discovery;
+using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 using Xunit;
 
+/// <summary>
+/// Unit tests verifying <see cref="AspNetCoreHandshakeOptions"/> and <see cref="AspNetCorePeerHandshaker"/>
+/// <see cref="HandshakeAddress"/> advertisement, normalization, and scheme filtering behavior.
+/// </summary>
 public sealed class AspNetCoreDiscoveryTargetTests
 {
-    [Fact]
-    public void Parse_HttpsUrlWithoutPort_UsesPort443AndHttps()
-    {
-        var target = AspNetCoreDiscoveryTarget.Parse("https://a.azure.io");
+    private const string TestMeshId = "mesh-1";
 
-        target.Host.ShouldBe("a.azure.io");
-        target.Port.ShouldBe(443);
-        target.UseHttps.ShouldBeTrue();
-        target.PathPrefix.ShouldBeNull();
-        target.BuildUri("mesh-1").ToString().ShouldBe("https://a.azure.io/ama-enterprise/p2p-discovery/mesh-1");
+    [Fact]
+    public void LocalHandshakeAddress_DefaultOptions_AdvertisesWildcardHttpAddress()
+    {
+        using var provider = CreateProvider(_ => { });
+        var handshaker = provider.GetRequiredKeyedService<IPeerHandshaker>(TestMeshId);
+
+        handshaker.LocalHandshakeAddress.Value.ShouldBe("http://0.0.0.0:8081/ama-enterprise/p2p-handshake/mesh-1");
+        handshaker.LocalHandshakeAddress.HasWildcardHost().ShouldBeTrue();
     }
 
     [Fact]
-    public void Parse_HttpsUrlWithCustomPortAndPath_PreservesAllComponents()
+    public void LocalHandshakeAddress_WithAdvertisedHostAndHttps_FormatsSchemeHostPortAndPath()
     {
-        var target = AspNetCoreDiscoveryTarget.Parse("https://b.azure.io:8443/custom-discovery/");
+        using var provider = CreateProvider(options =>
+        {
+            options.AdvertisedHost = "Node-A.Azure.Io";
+            options.AdvertisedHandshakePort = 8443;
+            options.UseHttps = true;
+            options.PathPrefix = "/custom-hs/";
+        });
 
-        target.Host.ShouldBe("b.azure.io");
-        target.Port.ShouldBe(8443);
-        target.UseHttps.ShouldBeTrue();
-        target.PathPrefix.ShouldBe("/custom-discovery");
-        target.BuildUri("mesh-1", "/ignored-default").ToString().ShouldBe("https://b.azure.io:8443/custom-discovery/mesh-1");
+        var handshaker = provider.GetRequiredKeyedService<IPeerHandshaker>(TestMeshId);
+
+        handshaker.LocalHandshakeAddress.Value.ShouldBe("https://node-a.azure.io:8443/custom-hs/mesh-1");
+        handshaker.LocalHandshakeAddress.HasWildcardHost().ShouldBeFalse();
     }
 
     [Fact]
-    public void Parse_HttpUrlWithoutPort_UsesPort80AndHttp_EvenWhenDefaultsAreHttps()
+    public void LocalHandshakeAddress_WithStandaloneHttps_UsesHttpsScheme()
     {
-        var target = AspNetCoreDiscoveryTarget.Parse("http://internal.local", defaultPort: 443, defaultUseHttps: true);
+        using var provider = CreateProvider(options =>
+        {
+            options.HostingMode = AspNetCoreHostingMode.Standalone;
+            options.UseHttpsStandalone = true;
+            options.AdvertisedHandshakePort = 9443;
+        });
 
-        target.Host.ShouldBe("internal.local");
-        target.Port.ShouldBe(80);
-        target.UseHttps.ShouldBeFalse();
-        target.PathPrefix.ShouldBeNull();
-    }
+        var handshaker = provider.GetRequiredKeyedService<IPeerHandshaker>(TestMeshId);
 
-    [Fact]
-    public void Parse_BareHostname_UsesFallbackPortAndHttpsFlag()
-    {
-        var target = AspNetCoreDiscoveryTarget.Parse("a.azure.io", defaultPort: 443, defaultUseHttps: true);
-
-        target.Host.ShouldBe("a.azure.io");
-        target.Port.ShouldBe(443);
-        target.UseHttps.ShouldBeTrue();
-        target.PathPrefix.ShouldBeNull();
-    }
-
-    [Fact]
-    public void Parse_HostPortWithPath_ParsesHostPortAndPathPrefix()
-    {
-        var target = AspNetCoreDiscoveryTarget.Parse("node1.local:5050/p2p/disc", defaultUseHttps: false);
-
-        target.Host.ShouldBe("node1.local");
-        target.Port.ShouldBe(5050);
-        target.UseHttps.ShouldBeFalse();
-        target.PathPrefix.ShouldBe("/p2p/disc");
-    }
-
-    [Fact]
-    public void Parse_Ipv6Addresses_ParsesLiteralAndBracketedHostPorts()
-    {
-        var bareIpv6 = AspNetCoreDiscoveryTarget.Parse("::1", defaultPort: 8081, defaultUseHttps: false);
-        bareIpv6.Host.ShouldBe("::1");
-        bareIpv6.Port.ShouldBe(8081);
-        bareIpv6.UseHttps.ShouldBeFalse();
-        bareIpv6.BuildUri("mesh-1").ToString().ShouldBe("http://[::1]:8081/ama-enterprise/p2p-discovery/mesh-1");
-
-        var bracketed = AspNetCoreDiscoveryTarget.Parse("[::1]:8443/custom", defaultUseHttps: true);
-        bracketed.Host.ShouldBe("::1");
-        bracketed.Port.ShouldBe(8443);
-        bracketed.UseHttps.ShouldBeTrue();
-        bracketed.PathPrefix.ShouldBe("/custom");
+        handshaker.LocalHandshakeAddress.Value.ShouldBe("https://0.0.0.0:9443/ama-enterprise/p2p-handshake/mesh-1");
     }
 
     [Theory]
-    [InlineData("")]
-    [InlineData("   ")]
-    [InlineData("ftp://a.azure.io")]
-    [InlineData("a.azure.io:abc")]
-    [InlineData("[::1")]
-    public void Parse_InvalidInputs_ThrowsArgumentException(string input)
+    [InlineData("https://a.azure.io", "https://a.azure.io/ama-enterprise/p2p-handshake/mesh-1")]
+    [InlineData("https://b.azure.io:8443/custom-handshake/", "https://b.azure.io:8443/custom-handshake/mesh-1")]
+    [InlineData("https://b.azure.io:8443/custom-handshake/mesh-1", "https://b.azure.io:8443/custom-handshake/mesh-1")]
+    [InlineData("http://[::1]:5050/p2p/hs", "http://[::1]:5050/p2p/hs/mesh-1")]
+    public void LocalHandshakeAddress_WithAdvertisedAddress_PreservesComponentsAndAppendsMeshIdOnce(string advertisedAddress, string expected)
     {
-        Should.Throw<ArgumentException>(() => AspNetCoreDiscoveryTarget.Parse(input));
+        using var provider = CreateProvider(options =>
+        {
+            options.AdvertisedAddress = advertisedAddress;
+        });
+
+        var handshaker = provider.GetRequiredKeyedService<IPeerHandshaker>(TestMeshId);
+
+        handshaker.LocalHandshakeAddress.Value.ShouldBe(expected);
+    }
+
+    [Fact]
+    public void LocalHandshakeAddress_WithOutOfRangePortAndNoAdvertisedAddress_ReturnsEmpty()
+    {
+        using var provider = CreateProvider(options =>
+        {
+            options.AdvertisedHandshakePort = 0;
+        });
+
+        var handshaker = provider.GetRequiredKeyedService<IPeerHandshaker>(TestMeshId);
+
+        handshaker.LocalHandshakeAddress.IsEmpty.ShouldBeTrue();
     }
 
     [Theory]
-    [InlineData("a.azure.io:0")]
-    [InlineData("a.azure.io:65536")]
-    public void Parse_OutOfRangePort_ThrowsArgumentOutOfRangeException(string input)
+    [InlineData("mqtt://peer-1")]
+    [InlineData("udp://127.0.0.1:9001")]
+    [InlineData("tcp://127.0.0.1:8080")]
+    public async Task HandshakeAsync_WithNonHttpScheme_ReturnsNullCleanly(string nonHttpTarget)
     {
-        Should.Throw<ArgumentOutOfRangeException>(() => AspNetCoreDiscoveryTarget.Parse(input));
+        using var provider = CreateProvider(_ => { });
+        var handshaker = provider.GetRequiredKeyedService<IPeerHandshaker>(TestMeshId);
+        var payload = new PeerHandshakePayload
+        {
+            Node = new PeerNode(new PeerId(Guid.NewGuid()), new AspNetCorePeerEndpoint("127.0.0.1", 8081)),
+            HandshakeData = Array.Empty<byte>()
+        };
+
+        var result = await handshaker.HandshakeAsync(payload, HandshakeAddress.Parse(nonHttpTarget), CancellationToken.None);
+
+        result.ShouldBeNull();
     }
 
     [Fact]
-    public void Equality_IsCaseInsensitiveOnHost_AndMatchesHashCode()
+    public async Task HandshakeAsync_WithEmptyAddress_ThrowsArgumentException()
     {
-        var a = AspNetCoreDiscoveryTarget.Parse("https://A.AZURE.IO:443/");
-        var b = new AspNetCoreDiscoveryTarget("a.azure.io", 443, useHttps: true);
+        using var provider = CreateProvider(_ => { });
+        var handshaker = provider.GetRequiredKeyedService<IPeerHandshaker>(TestMeshId);
+        var payload = new PeerHandshakePayload
+        {
+            Node = new PeerNode(new PeerId(Guid.NewGuid()), new AspNetCorePeerEndpoint("127.0.0.1", 8081)),
+            HandshakeData = Array.Empty<byte>()
+        };
 
-        a.ShouldBe(b);
-        a.GetHashCode().ShouldBe(b.GetHashCode());
+        await Should.ThrowAsync<ArgumentException>(() =>
+            handshaker.HandshakeAsync(payload, default, CancellationToken.None));
     }
 
     [Fact]
-    public void Options_FluentAddTargetsAndEquality_BehaveCorrectly()
+    public void AddAspNetCorePeerHandshake_WithStaticPeerDiscovery_ResolvesExpectedServices()
     {
-        var options1 = new AspNetCoreDiscoveryOptions()
-            .AddTarget("https://a.azure.io")
-            .AddTarget("b.azure.io", 443, useHttps: true)
-            .AddTargets(["https://c.azure.io/custom", "http://127.0.0.1:5000"]);
+        using var provider = CreateProvider(
+            options => options.AdvertisedAddress = "https://node-a.example.com",
+            configureStaticTargets: ["https://node-b.example.com", "https://node-c.example.com:8443/custom"]);
 
-        var options2 = options1 with { };
+        var handshaker = provider.GetRequiredKeyedService<IPeerHandshaker>(TestMeshId);
+        var coordinator = provider.GetRequiredKeyedService<IPeerHandshakeCoordinator>(TestMeshId);
+        var discovery = provider.GetRequiredKeyedService<IPeerDiscovery>(TestMeshId);
 
-        options1.Targets.Count.ShouldBe(4);
-        options1.ShouldBe(options2);
-        options1.GetHashCode().ShouldBe(options2.GetHashCode());
+        handshaker.ShouldBeOfType<AspNetCorePeerHandshaker>();
+        coordinator.ShouldBeOfType<PeerHandshakeCoordinator>();
+        discovery.ShouldBeOfType<StaticPeerDiscovery>();
+        coordinator.LocalHandshakeAddress.Value.ShouldBe("https://node-a.example.com/ama-enterprise/p2p-handshake/mesh-1");
+    }
 
-        // Copy constructor should deep-copy the target list.
-        options2.AddTarget("https://d.azure.io");
-        options1.Targets.Count.ShouldBe(4);
-        options2.Targets.Count.ShouldBe(5);
-        options1.ShouldNotBe(options2);
+    private static ServiceProvider CreateProvider(
+        Action<AspNetCoreHandshakeOptions> configureHandshake,
+        string[]? configureStaticTargets = null)
+    {
+        var services = new ServiceCollection();
+        services.AddCrdt();
+        services.AddLogging();
+        services.AddKeyedSingleton<PeerEndpoint>(TestMeshId, new AspNetCorePeerEndpoint("127.0.0.1", 8081));
+
+        var builder = services.AddP2pMesh(TestMeshId, o => o.LocalPeerId = Guid.NewGuid())
+            .AddGossipNetwork()
+            .AddAspNetCorePeerHandshake(configureHandshake);
+
+        if (configureStaticTargets is not null)
+        {
+            builder.AddStaticPeerDiscovery(o => o.AddTargets(configureStaticTargets));
+        }
+
+        return services.BuildServiceProvider();
     }
 }

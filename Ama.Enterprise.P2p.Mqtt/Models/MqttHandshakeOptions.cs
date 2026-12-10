@@ -48,9 +48,10 @@ public sealed class MqttHandshakeOptions : IEquatable<MqttHandshakeOptions>
     public string HandshakeTopicSuffix { get; set; } = "handshake";
 
     /// <summary>
-    /// Gets or sets an explicit pseudo-port identifier natively isolating topic handshakes when sharing a single IP locally.
+    /// Gets or sets an optional explicit target identifier used in <c>mqtt://{targetId}</c> handshake addresses and topic subscriptions.
+    /// When <see langword="null"/> or whitespace, the local node's <see cref="P2p.Models.Core.P2pNodeOptions.LocalPeerId"/> is used.
     /// </summary>
-    public int HandshakePort { get; set; }
+    public string? LocalTargetId { get; set; }
 
     /// <summary>
     /// Gets or sets the delay before attempting to reconnect the handshaker client after a disconnection.
@@ -71,7 +72,7 @@ public sealed class MqttHandshakeOptions : IEquatable<MqttHandshakeOptions>
                UseTls == other.UseTls &&
                HandshakeTimeout.Equals(other.HandshakeTimeout) &&
                string.Equals(HandshakeTopicSuffix, other.HandshakeTopicSuffix, StringComparison.Ordinal) &&
-               HandshakePort == other.HandshakePort &&
+               string.Equals(LocalTargetId, other.LocalTargetId, StringComparison.Ordinal) &&
                ReconnectDelay.Equals(other.ReconnectDelay);
     }
 
@@ -90,7 +91,7 @@ public sealed class MqttHandshakeOptions : IEquatable<MqttHandshakeOptions>
         hash.Add(UseTls);
         hash.Add(HandshakeTimeout);
         hash.Add(HandshakeTopicSuffix, StringComparer.Ordinal);
-        hash.Add(HandshakePort);
+        hash.Add(LocalTargetId, StringComparer.Ordinal);
         hash.Add(ReconnectDelay);
         return hash.ToHashCode();
     }

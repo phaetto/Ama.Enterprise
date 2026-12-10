@@ -14,48 +14,63 @@ using Ama.Enterprise.P2p.Mqtt.Models;
 using Ama.Enterprise.P2p.Services.Core;
 using Ama.Enterprise.Project.Tests.Common.Attributes;
 using Ama.Enterprise.Project.Tests.Common.Extensions;
+using Ama.Enterprise.Project.Tests.Common.Networking;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Shouldly;
 using Xunit;
 
-public sealed class MqttPeerDiscoveryIntegrationTests
+public sealed class MqttPeerDiscoveryIntegrationTests : IClassFixture<NetworkResourceManager>
 {
     private readonly ITestOutputHelper testOutputHelper;
+    private readonly NetworkResourceManager resourceManager;
 
-    public MqttPeerDiscoveryIntegrationTests(ITestOutputHelper testOutputHelper)
+    public MqttPeerDiscoveryIntegrationTests(ITestOutputHelper testOutputHelper, NetworkResourceManager resourceManager)
     {
         this.testOutputHelper = testOutputHelper ?? throw new ArgumentNullException(nameof(testOutputHelper));
+        this.resourceManager = resourceManager ?? throw new ArgumentNullException(nameof(resourceManager));
     }
 
     [IntegrationFact]
-    public async Task MqttPeerDiscovery_TwoNodes_DiscoverEachOther_Succeeds()
+    public async Task MqttPeerDiscovery_TwoNodes_DiscoverEachOther_WithoutIpOrPortConfiguration_Succeeds()
     {
         // Arrange
         var meshId = $"mqtt-disc-{Guid.NewGuid():N}";
         var topicPrefix = $"integration-test/disc/{Guid.NewGuid():N}";
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        
+
         var peerAId = new PeerId(Guid.NewGuid());
         var peerBId = new PeerId(Guid.NewGuid());
 
         using var topologySemaphore = new SemaphoreSlim(0);
         Action onTopologyChanged = () => topologySemaphore.Release();
 
-        testOutputHelper.WriteLine("Initializing Nodes for Discovery...");
-        await using var nodeA = CreateDiscoveryTestNode(meshId, peerAId, topicPrefix, onTopologyChanged, handshakePort: 9001);
-        await using var nodeB = CreateDiscoveryTestNode(meshId, peerBId, topicPrefix, onTopologyChanged, handshakePort: 9002);
+        testOutputHelper.WriteLine("Initializing Nodes for MQTT Discovery using opaque mqtt:// HandshakeAddress...");
+        await using var nodeA = CreateDiscoveryTestNode(meshId, peerAId, topicPrefix, onTopologyChanged);
+        await using var nodeB = CreateDiscoveryTestNode(meshId, peerBId, topicPrefix, onTopologyChanged);
+
+        // Verify zero IP/port usage in advertised control-plane addresses
+        var handshakerA = nodeA.Provider.GetRequiredKeyedService<IPeerHandshaker>(meshId);
+        var handshakerB = nodeB.Provider.GetRequiredKeyedService<IPeerHandshaker>(meshId);
+
+        handshakerA.LocalHandshakeAddress.Scheme.ShouldBe("mqtt");
+        handshakerA.LocalHandshakeAddress.TryGetHostAndPort(out _, out _).ShouldBeFalse();
+        handshakerA.LocalHandshakeAddress.TryGetSchemeTarget("mqtt", out var targetA).ShouldBeTrue();
+        targetA.ShouldBe(peerAId.Value.ToString("N"));
+
+        handshakerB.LocalHandshakeAddress.Scheme.ShouldBe("mqtt");
+        handshakerB.LocalHandshakeAddress.TryGetHostAndPort(out _, out _).ShouldBeFalse();
 
         // Act
         testOutputHelper.WriteLine("Starting MQTT Peer Discovery background services...");
         await nodeA.StartDiscoveryAsync(cts.Token);
         await nodeB.StartDiscoveryAsync(cts.Token);
 
-        // Assert - Use a polling loop augmented with observer notifications to wait for public broker subscriptions and broadcasts to propagate
+        // Assert
         testOutputHelper.WriteLine("Waiting for discovery broadcasts to synchronize across the broker...");
-        
-        bool discovered = false;
+
+        var discovered = false;
         var timeoutTime = DateTime.UtcNow.AddSeconds(60);
 
         while (DateTime.UtcNow < timeoutTime && !cts.Token.IsCancellationRequested)
@@ -72,7 +87,7 @@ public sealed class MqttPeerDiscoveryIntegrationTests
                 bDiscoveredA.Endpoint.ShouldBeOfType<MqttPeerEndpoint>();
 
                 discovered = true;
-                
+
                 testOutputHelper.WriteLine($"Node A discovered {peersA.Count()} peers.");
                 testOutputHelper.WriteLine($"Node B discovered {peersB.Count()} peers.");
                 break;
@@ -87,15 +102,169 @@ public sealed class MqttPeerDiscoveryIntegrationTests
         await nodeA.StopDiscoveryAsync(cts.Token);
         await nodeB.StopDiscoveryAsync(cts.Token);
     }
-    
+
+    [IntegrationFact]
+    public async Task MqttPeerDiscovery_WithExplicitLocalTargetId_DiscoversPeers_Succeeds()
+    {
+        // Arrange
+        var meshId = $"mqtt-targetid-{Guid.NewGuid():N}";
+        var topicPrefix = $"integration-test/targetid/{Guid.NewGuid():N}";
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+
+        var peerAId = new PeerId(Guid.NewGuid());
+        var peerBId = new PeerId(Guid.NewGuid());
+
+        using var topologySemaphore = new SemaphoreSlim(0);
+        Action onTopologyChanged = () => topologySemaphore.Release();
+
+        await using var nodeA = CreateDiscoveryTestNode(meshId, peerAId, topicPrefix, onTopologyChanged, localTargetId: "edge-node-alpha");
+        await using var nodeB = CreateDiscoveryTestNode(meshId, peerBId, topicPrefix, onTopologyChanged, localTargetId: "edge-node-beta");
+
+        var handshakerA = nodeA.Provider.GetRequiredKeyedService<IPeerHandshaker>(meshId);
+        var handshakerB = nodeB.Provider.GetRequiredKeyedService<IPeerHandshaker>(meshId);
+
+        handshakerA.LocalHandshakeAddress.ShouldBe(HandshakeAddress.Parse("mqtt://edge-node-alpha"));
+        handshakerB.LocalHandshakeAddress.ShouldBe(HandshakeAddress.Parse("mqtt://edge-node-beta"));
+
+        // Act
+        await nodeA.StartDiscoveryAsync(cts.Token);
+        await nodeB.StartDiscoveryAsync(cts.Token);
+
+        // Assert
+        var discovered = false;
+        var timeoutTime = DateTime.UtcNow.AddSeconds(60);
+
+        while (DateTime.UtcNow < timeoutTime && !cts.Token.IsCancellationRequested)
+        {
+            var peersA = await nodeA.Registry.GetAllPeersAsync(meshId, cts.Token);
+            var peersB = await nodeB.Registry.GetAllPeersAsync(meshId, cts.Token);
+
+            if (peersA.Any(p => p.Id.Equals(peerBId)) && peersB.Any(p => p.Id.Equals(peerAId)))
+            {
+                discovered = true;
+                break;
+            }
+
+            await topologySemaphore.WaitAsync(TimeSpan.FromMilliseconds(500), cts.Token);
+        }
+
+        discovered.ShouldBeTrue("Nodes with custom LocalTargetId failed to discover each other via MQTT.");
+
+        await nodeA.StopDiscoveryAsync(cts.Token);
+        await nodeB.StopDiscoveryAsync(cts.Token);
+    }
+
+    [IntegrationFact]
+    public async Task StaticPeerDiscovery_WithMqttPeerHandshaker_DiscoversPeerWithoutBrokerBroadcast_Succeeds()
+    {
+        // Arrange
+        var meshId = $"mqtt-static-{Guid.NewGuid():N}";
+        var topicPrefix = $"integration-test/static/{Guid.NewGuid():N}";
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+
+        var peerAId = new PeerId(Guid.NewGuid());
+        var peerBId = new PeerId(Guid.NewGuid());
+        var targetIdB = $"seed-{Guid.NewGuid():N}";
+
+        using var topologySemaphore = new SemaphoreSlim(0);
+        Action onTopologyChanged = () => topologySemaphore.Release();
+
+        await using var nodeA = CreateStaticMqttHandshakerNode(meshId, peerAId, topicPrefix, onTopologyChanged, staticTargets: [$"mqtt://{targetIdB}"]);
+        await using var nodeB = CreateStaticMqttHandshakerNode(meshId, peerBId, topicPrefix, onTopologyChanged, localTargetId: targetIdB);
+
+        // Act
+        await nodeB.StartAsync(cts.Token);
+        await nodeA.StartAsync(cts.Token);
+
+        // Assert
+        var discovered = false;
+        var timeoutTime = DateTime.UtcNow.AddSeconds(45);
+
+        while (DateTime.UtcNow < timeoutTime && !cts.Token.IsCancellationRequested)
+        {
+            var peersA = await nodeA.Registry.GetAllPeersAsync(meshId, cts.Token);
+            var peersB = await nodeB.Registry.GetAllPeersAsync(meshId, cts.Token);
+
+            if (peersA.Any(p => p.Id.Equals(peerBId)) && peersB.Any(p => p.Id.Equals(peerAId)))
+            {
+                discovered = true;
+                break;
+            }
+
+            await topologySemaphore.WaitAsync(TimeSpan.FromMilliseconds(500), cts.Token);
+        }
+
+        discovered.ShouldBeTrue("StaticPeerDiscovery targeting mqtt://{targetId} failed to handshake with MqttPeerHandshaker.");
+
+        await nodeA.StopAsync(cts.Token);
+        await nodeB.StopAsync(cts.Token);
+    }
+
+    [IntegrationFact]
+    public async Task MqttPeerDiscovery_WithUdpPeerHandshaker_CrossProtocolDiscovery_Succeeds()
+    {
+        // Arrange
+        var meshId = $"mqtt-udp-cross-{Guid.NewGuid():N}";
+        var topicPrefix = $"integration-test/mqtt-udp/{Guid.NewGuid():N}";
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+
+        var peerAId = new PeerId(Guid.NewGuid());
+        var peerBId = new PeerId(Guid.NewGuid());
+
+        var tcpPortA = resourceManager.GetNextPort();
+        var tcpPortB = resourceManager.GetNextPort();
+        var udpHandshakePortA = resourceManager.GetNextPort();
+        var udpHandshakePortB = resourceManager.GetNextPort();
+
+        using var topologySemaphore = new SemaphoreSlim(0);
+        Action onTopologyChanged = () => topologySemaphore.Release();
+
+        testOutputHelper.WriteLine("Initializing Nodes with Phase 1 MqttPeerDiscovery + Phase 2 UdpPeerHandshaker...");
+        await using var nodeA = CreateMqttDiscoveryWithUdpHandshakerNode(meshId, peerAId, topicPrefix, tcpPortA, udpHandshakePortA, onTopologyChanged);
+        await using var nodeB = CreateMqttDiscoveryWithUdpHandshakerNode(meshId, peerBId, topicPrefix, tcpPortB, udpHandshakePortB, onTopologyChanged);
+
+        // Act
+        await nodeA.StartAsync(cts.Token);
+        await nodeB.StartAsync(cts.Token);
+
+        // Assert
+        var discovered = false;
+        var timeoutTime = DateTime.UtcNow.AddSeconds(45);
+
+        while (DateTime.UtcNow < timeoutTime && !cts.Token.IsCancellationRequested)
+        {
+            var peersA = await nodeA.Registry.GetAllPeersAsync(meshId, cts.Token);
+            var peersB = await nodeB.Registry.GetAllPeersAsync(meshId, cts.Token);
+
+            var aDiscoveredB = peersA.FirstOrDefault(p => p.Id.Equals(peerBId));
+            var bDiscoveredA = peersB.FirstOrDefault(p => p.Id.Equals(peerAId));
+
+            if (aDiscoveredB.Endpoint is not null && bDiscoveredA.Endpoint is not null)
+            {
+                aDiscoveredB.Endpoint.ShouldBeOfType<TcpPeerEndpoint>().Port.ShouldBe(tcpPortB);
+                bDiscoveredA.Endpoint.ShouldBeOfType<TcpPeerEndpoint>().Port.ShouldBe(tcpPortA);
+
+                discovered = true;
+                break;
+            }
+
+            await topologySemaphore.WaitAsync(TimeSpan.FromMilliseconds(500), cts.Token);
+        }
+
+        discovered.ShouldBeTrue("Cross-protocol MqttPeerDiscovery + UdpPeerHandshaker failed to discover peers.");
+
+        await nodeA.StopAsync(cts.Token);
+        await nodeB.StopAsync(cts.Token);
+    }
+
     [IntegrationFact]
     public async Task MqttPeerDiscovery_FiveNodes_ShouldDiscoverEachOther_Succeeds()
     {
         // Arrange
         var meshId = $"mqtt-five-disc-{Guid.NewGuid():N}";
         var topicPrefix = $"integration-test/five-disc/{Guid.NewGuid():N}";
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120)); // Generous timeout for multiple nodes hitting public broker
-        
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+
         var peers = Enumerable.Range(0, 5).Select(_ => new PeerId(Guid.NewGuid())).ToList();
         var nodes = new List<MqttDiscoveryTestNode>();
 
@@ -103,10 +272,9 @@ public sealed class MqttPeerDiscoveryIntegrationTests
         Action onTopologyChanged = () => topologySemaphore.Release();
 
         testOutputHelper.WriteLine("Initializing 5 Nodes for MQTT Discovery...");
-        int basePort = 9020;
         foreach (var peerId in peers)
         {
-            nodes.Add(CreateDiscoveryTestNode(meshId, peerId, topicPrefix, onTopologyChanged, handshakePort: ++basePort));
+            nodes.Add(CreateDiscoveryTestNode(meshId, peerId, topicPrefix, onTopologyChanged));
         }
 
         try
@@ -118,8 +286,8 @@ public sealed class MqttPeerDiscoveryIntegrationTests
 
             // Assert
             testOutputHelper.WriteLine("Waiting for discovery broadcasts to synchronize across the broker for all 5 nodes...");
-            
-            bool allSynchronized = false;
+
+            var allSynchronized = false;
             var timeoutTime = DateTime.UtcNow.AddSeconds(90);
 
             while (DateTime.UtcNow < timeoutTime && !cts.Token.IsCancellationRequested)
@@ -130,7 +298,7 @@ public sealed class MqttPeerDiscoveryIntegrationTests
                 {
                     var registryPeers = await node.Registry.GetAllPeersAsync(meshId, cts.Token);
                     var missing = peers.Where(p => p != node.Id && !registryPeers.Any(rp => rp.Id.Equals(p) && rp.Endpoint != null)).ToList();
-                    
+
                     if (missing.Any())
                     {
                         allSynchronized = false;
@@ -147,7 +315,7 @@ public sealed class MqttPeerDiscoveryIntegrationTests
                 await topologySemaphore.WaitAsync(TimeSpan.FromMilliseconds(1000), cts.Token);
             }
 
-            allSynchronized.ShouldBeTrue("The 5-node cluster failed to fully discover each other within the expected timeout limit. This verifies cluster stabilization and bounds validation with multiple concurrent topic publications.");
+            allSynchronized.ShouldBeTrue("The 5-node cluster failed to fully discover each other within the expected timeout limit.");
         }
         finally
         {
@@ -169,16 +337,16 @@ public sealed class MqttPeerDiscoveryIntegrationTests
 
         var peerAId = new PeerId(Guid.NewGuid());
         var peerBId = new PeerId(Guid.NewGuid());
-        
-        var portA = 8401;
-        var portB = 8402;
+
+        var portA = resourceManager.GetNextPort();
+        var portB = resourceManager.GetNextPort();
 
         using var topologySemaphore = new SemaphoreSlim(0);
         Action onTopologyChanged = () => topologySemaphore.Release();
 
         testOutputHelper.WriteLine("Initializing TCP Nodes for MQTT Discovery...");
-        await using var nodeA = CreateDiscoveryTestNode(meshId, peerAId, topicPrefix, onTopologyChanged, useTcpTransport: true, tcpPort: portA, handshakePort: 9031);
-        await using var nodeB = CreateDiscoveryTestNode(meshId, peerBId, topicPrefix, onTopologyChanged, useTcpTransport: true, tcpPort: portB, handshakePort: 9032);
+        await using var nodeA = CreateDiscoveryTestNode(meshId, peerAId, topicPrefix, onTopologyChanged, useTcpTransport: true, tcpPort: portA);
+        await using var nodeB = CreateDiscoveryTestNode(meshId, peerBId, topicPrefix, onTopologyChanged, useTcpTransport: true, tcpPort: portB);
 
         // Act
         testOutputHelper.WriteLine("Starting MQTT Peer Discovery background services for TCP endpoints...");
@@ -187,8 +355,8 @@ public sealed class MqttPeerDiscoveryIntegrationTests
 
         // Assert
         testOutputHelper.WriteLine("Waiting for discovery broadcasts to synchronize across the broker...");
-        
-        bool discovered = false;
+
+        var discovered = false;
         var timeoutTime = DateTime.UtcNow.AddSeconds(45);
 
         while (DateTime.UtcNow < timeoutTime && !cts.Token.IsCancellationRequested)
@@ -229,24 +397,24 @@ public sealed class MqttPeerDiscoveryIntegrationTests
         // Arrange
         var mesh1Id = $"mqtt-multi-1-{Guid.NewGuid():N}";
         var mesh2Id = $"mqtt-multi-2-{Guid.NewGuid():N}";
-        
+
         var topicPrefix1 = $"integration-test/multi-1/{Guid.NewGuid():N}";
         var topicPrefix2 = $"integration-test/multi-2/{Guid.NewGuid():N}";
-        
+
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(90));
-        
+
         var peerAId = new PeerId(Guid.NewGuid());
         var peerBId = new PeerId(Guid.NewGuid());
-        
-        var portA = 8601;
-        var portB = 8602;
+
+        var portA = resourceManager.GetNextPort();
+        var portB = resourceManager.GetNextPort();
 
         using var topologySemaphore = new SemaphoreSlim(0);
         Action onTopologyChanged = () => topologySemaphore.Release();
 
         testOutputHelper.WriteLine("Initializing Multi-Mesh Nodes for MQTT Discovery...");
-        await using var nodeA = CreateMultiMeshNode(peerAId, mesh1Id, mesh2Id, onTopologyChanged, portA, topicPrefix1, topicPrefix2, 9041, 9042);
-        await using var nodeB = CreateMultiMeshNode(peerBId, mesh1Id, mesh2Id, onTopologyChanged, portB, topicPrefix1, topicPrefix2, 9051, 9052);
+        await using var nodeA = CreateMultiMeshNode(peerAId, mesh1Id, mesh2Id, onTopologyChanged, portA, topicPrefix1, topicPrefix2);
+        await using var nodeB = CreateMultiMeshNode(peerBId, mesh1Id, mesh2Id, onTopologyChanged, portB, topicPrefix1, topicPrefix2);
 
         // Act
         testOutputHelper.WriteLine("Starting background services...");
@@ -255,9 +423,9 @@ public sealed class MqttPeerDiscoveryIntegrationTests
 
         // Assert
         testOutputHelper.WriteLine("Waiting for discovery broadcasts to synchronize across both meshes...");
-        
-        bool mesh1Discovered = false;
-        bool mesh2Discovered = false;
+
+        var mesh1Discovered = false;
+        var mesh2Discovered = false;
         var timeoutTime = DateTime.UtcNow.AddSeconds(60);
 
         while (DateTime.UtcNow < timeoutTime && !cts.Token.IsCancellationRequested)
@@ -266,7 +434,7 @@ public sealed class MqttPeerDiscoveryIntegrationTests
             {
                 var peers1A = await nodeA.Registry.GetAllPeersAsync(mesh1Id, cts.Token);
                 var peers1B = await nodeB.Registry.GetAllPeersAsync(mesh1Id, cts.Token);
-                
+
                 var aDiscoveredB1 = peers1A.FirstOrDefault(p => p.Id.Equals(peerBId));
                 var bDiscoveredA1 = peers1B.FirstOrDefault(p => p.Id.Equals(peerAId));
 
@@ -274,13 +442,13 @@ public sealed class MqttPeerDiscoveryIntegrationTests
                 {
                     aDiscoveredB1.Endpoint.ShouldBeOfType<TcpPeerEndpoint>();
                     bDiscoveredA1.Endpoint.ShouldBeOfType<TcpPeerEndpoint>();
-                    
+
                     var aTcpEndpoint = (TcpPeerEndpoint)aDiscoveredB1.Endpoint;
                     var bTcpEndpoint = (TcpPeerEndpoint)bDiscoveredA1.Endpoint;
-                    
+
                     aTcpEndpoint.Port.ShouldBe(portB);
                     bTcpEndpoint.Port.ShouldBe(portA);
-                    
+
                     mesh1Discovered = true;
                     testOutputHelper.WriteLine("Mesh 1 (TCP) synchronized.");
                 }
@@ -290,7 +458,7 @@ public sealed class MqttPeerDiscoveryIntegrationTests
             {
                 var peers2A = await nodeA.Registry.GetAllPeersAsync(mesh2Id, cts.Token);
                 var peers2B = await nodeB.Registry.GetAllPeersAsync(mesh2Id, cts.Token);
-                
+
                 var aDiscoveredB2 = peers2A.FirstOrDefault(p => p.Id.Equals(peerBId));
                 var bDiscoveredA2 = peers2B.FirstOrDefault(p => p.Id.Equals(peerAId));
 
@@ -298,7 +466,7 @@ public sealed class MqttPeerDiscoveryIntegrationTests
                 {
                     aDiscoveredB2.Endpoint.ShouldBeOfType<MqttPeerEndpoint>();
                     bDiscoveredA2.Endpoint.ShouldBeOfType<MqttPeerEndpoint>();
-                    
+
                     mesh2Discovered = true;
                     testOutputHelper.WriteLine("Mesh 2 (MQTT) synchronized.");
                 }
@@ -320,22 +488,29 @@ public sealed class MqttPeerDiscoveryIntegrationTests
         await nodeB.StopAsync(cts.Token);
     }
 
-    private MqttDiscoveryTestNode CreateDiscoveryTestNode(string meshId, PeerId peerId, string topicPrefix, Action onTopologyChanged, bool useTcpTransport = false, int tcpPort = 0, int handshakePort = 0)
+    private MqttDiscoveryTestNode CreateDiscoveryTestNode(
+        string meshId,
+        PeerId peerId,
+        string topicPrefix,
+        Action onTopologyChanged,
+        bool useTcpTransport = false,
+        int tcpPort = 0,
+        string? localTargetId = null)
     {
         var services = new ServiceCollection();
 
         services.AddCrdt();
 
-        services.AddLogging(builder => 
+        services.AddLogging(builder =>
         {
             builder.AddXunit(testOutputHelper);
             builder.SetMinimumLevel(LogLevel.Trace);
         });
-        
+
         services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
         services.AddSingleton<IPeerTopologyObserver>(new TestTopologyObserver(onTopologyChanged));
 
-        services.Configure<FailureDetectorOptions>(meshId, options => 
+        services.Configure<FailureDetectorOptions>(meshId, options =>
         {
             options.HeartbeatInterval = TimeSpan.FromSeconds(120);
         });
@@ -374,10 +549,7 @@ public sealed class MqttPeerDiscoveryIntegrationTests
             options.Port = 1883;
             options.TopicPrefix = topicPrefix;
             options.HandshakeTimeout = TimeSpan.FromSeconds(10);
-            if (handshakePort > 0)
-            {
-                options.HandshakePort = handshakePort;
-            }
+            options.LocalTargetId = localTargetId;
         });
 
         meshBuilder.AddMqttPeerDiscovery(options =>
@@ -402,6 +574,138 @@ public sealed class MqttPeerDiscoveryIntegrationTests
         );
     }
 
+    private MultiMeshMqttTestNode CreateStaticMqttHandshakerNode(
+        string meshId,
+        PeerId peerId,
+        string topicPrefix,
+        Action onTopologyChanged,
+        IEnumerable<string>? staticTargets = null,
+        string? localTargetId = null)
+    {
+        var services = new ServiceCollection();
+
+        services.AddCrdt();
+
+        services.AddLogging(builder =>
+        {
+            builder.AddXunit(testOutputHelper);
+            builder.SetMinimumLevel(LogLevel.Trace);
+        });
+
+        services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
+        services.AddSingleton<IPeerTopologyObserver>(new TestTopologyObserver(onTopologyChanged));
+
+        services.Configure<FailureDetectorOptions>(meshId, options =>
+        {
+            options.HeartbeatInterval = TimeSpan.FromSeconds(120);
+        });
+
+        var meshBuilder = services.AddP2pMesh(meshId, options =>
+        {
+            options.LocalPeerId = peerId.Value;
+        })
+        .AddGossipNetwork()
+        .AddMqttTransport(options =>
+        {
+            options.Host = "broker.freemqtt.com";
+            options.Username = "freemqtt";
+            options.Password = "public";
+            options.Port = 1883;
+            options.TopicPrefix = topicPrefix;
+        })
+        .AddMqttPeerHandshake(options =>
+        {
+            options.Host = "broker.freemqtt.com";
+            options.Username = "freemqtt";
+            options.Password = "public";
+            options.Port = 1883;
+            options.TopicPrefix = topicPrefix;
+            options.HandshakeTimeout = TimeSpan.FromSeconds(10);
+            options.LocalTargetId = localTargetId;
+        });
+
+        if (staticTargets is not null && staticTargets.Any())
+        {
+            meshBuilder.AddStaticPeerDiscovery(options =>
+            {
+                options.AddTargets(staticTargets);
+                options.DiscoveryInterval = TimeSpan.FromSeconds(3);
+                options.DiscoveryTimeout = TimeSpan.FromSeconds(10);
+            });
+        }
+
+        var provider = services.BuildServiceProvider();
+
+        return new MultiMeshMqttTestNode(
+            provider,
+            peerId,
+            provider.GetRequiredService<IPeerRegistry>()
+        );
+    }
+
+    private MultiMeshMqttTestNode CreateMqttDiscoveryWithUdpHandshakerNode(
+        string meshId,
+        PeerId peerId,
+        string topicPrefix,
+        int tcpPort,
+        int udpHandshakePort,
+        Action onTopologyChanged)
+    {
+        var services = new ServiceCollection();
+
+        services.AddCrdt();
+
+        services.AddLogging(builder =>
+        {
+            builder.AddXunit(testOutputHelper);
+            builder.SetMinimumLevel(LogLevel.Trace);
+        });
+
+        services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
+        services.AddSingleton<IPeerTopologyObserver>(new TestTopologyObserver(onTopologyChanged));
+
+        services.Configure<FailureDetectorOptions>(meshId, options =>
+        {
+            options.HeartbeatInterval = TimeSpan.FromSeconds(120);
+        });
+
+        services.AddP2pMesh(meshId, options =>
+        {
+            options.LocalPeerId = peerId.Value;
+        })
+        .AddGossipNetwork()
+        .AddTcpTransport(options =>
+        {
+            options.ListenHost = "127.0.0.1";
+            options.ListenPort = tcpPort;
+        })
+        .AddUdpPeerHandshake(options =>
+        {
+            options.ListenPort = udpHandshakePort;
+            options.AdvertisedHost = "127.0.0.1";
+            options.HandshakeTimeout = TimeSpan.FromSeconds(10);
+        })
+        .AddMqttPeerDiscovery(options =>
+        {
+            options.Host = "broker.freemqtt.com";
+            options.Username = "freemqtt";
+            options.Password = "public";
+            options.Port = 1883;
+            options.TopicPrefix = topicPrefix;
+            options.DiscoveryInterval = TimeSpan.FromSeconds(5);
+            options.DiscoveryTimeout = TimeSpan.FromSeconds(10);
+            options.DiscoveryTopicSuffix = "discovery";
+        });
+
+        var provider = services.BuildServiceProvider();
+
+        return new MultiMeshMqttTestNode(
+            provider,
+            peerId,
+            provider.GetRequiredService<IPeerRegistry>()
+        );
+    }
+
     private MultiMeshMqttTestNode CreateMultiMeshNode(
         PeerId peerId,
         string mesh1Id,
@@ -409,29 +713,27 @@ public sealed class MqttPeerDiscoveryIntegrationTests
         Action onTopologyChanged,
         int mesh1TcpPort,
         string topicPrefix1,
-        string topicPrefix2,
-        int handshakePort1,
-        int handshakePort2)
+        string topicPrefix2)
     {
         var services = new ServiceCollection();
 
         services.AddCrdt();
 
-        services.AddLogging(builder => 
+        services.AddLogging(builder =>
         {
             builder.AddXunit(testOutputHelper);
             builder.SetMinimumLevel(LogLevel.Trace);
         });
-        
+
         services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
         services.AddSingleton<IPeerTopologyObserver>(new TestTopologyObserver(onTopologyChanged));
 
-        services.Configure<FailureDetectorOptions>(mesh1Id, options => 
+        services.Configure<FailureDetectorOptions>(mesh1Id, options =>
         {
             options.HeartbeatInterval = TimeSpan.FromSeconds(120);
         });
 
-        services.Configure<FailureDetectorOptions>(mesh2Id, options => 
+        services.Configure<FailureDetectorOptions>(mesh2Id, options =>
         {
             options.HeartbeatInterval = TimeSpan.FromSeconds(120);
         });
@@ -454,10 +756,6 @@ public sealed class MqttPeerDiscoveryIntegrationTests
             options.Port = 1883;
             options.TopicPrefix = topicPrefix1;
             options.HandshakeTimeout = TimeSpan.FromSeconds(10);
-            if (handshakePort1 > 0)
-            {
-                options.HandshakePort = handshakePort1;
-            }
         })
         .AddMqttPeerDiscovery(options =>
         {
@@ -491,10 +789,6 @@ public sealed class MqttPeerDiscoveryIntegrationTests
             options.Port = 1883;
             options.TopicPrefix = topicPrefix2;
             options.HandshakeTimeout = TimeSpan.FromSeconds(10);
-            if (handshakePort2 > 0)
-            {
-                options.HandshakePort = handshakePort2;
-            }
         })
         .AddMqttPeerDiscovery(options =>
         {

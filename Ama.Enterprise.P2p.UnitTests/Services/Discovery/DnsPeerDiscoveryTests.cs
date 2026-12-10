@@ -1,9 +1,7 @@
 namespace Ama.Enterprise.P2p.UnitTests.Services.Discovery;
 
 using System;
-using System.Collections.Generic;
 using System.Linq;
-using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using Ama.Enterprise.P2p.Models.Core;
@@ -108,27 +106,27 @@ public sealed class DnsPeerDiscoveryTests
             .AddTarget("10.0.0.2", 8201)
             .AddTarget("http://10.0.0.2:8200"); // duplicate of https://10.0.0.2:8200
 
-        var (discoveryService, mockHandshaker) = CreateDiscoveryService(dnsOptions);
-        using var disposable = discoveryService;
+        var harness = CreateDiscoveryService(dnsOptions);
+        using var disposable = harness.DiscoveryService;
 
-        var discoveredPeers = (await discoveryService.DiscoverPeersAsync(CancellationToken.None)).ToList();
+        var discoveredPeers = (await harness.DiscoveryService.DiscoverPeersAsync(CancellationToken.None)).ToList();
 
         discoveredPeers.Count.ShouldBe(4);
 
-        var expectedEndpoints = new[]
+        var expectedAddresses = new[]
         {
-            new IPEndPoint(IPAddress.Parse("10.0.0.1"), 8100),
-            new IPEndPoint(IPAddress.Parse("10.0.0.2"), 8200),
-            new IPEndPoint(IPAddress.Parse("10.0.0.2"), 8201),
-            new IPEndPoint(IPAddress.Parse("10.0.0.3"), 8300)
+            HandshakeAddress.Parse("10.0.0.1:8100"),
+            HandshakeAddress.Parse("10.0.0.2:8200"),
+            HandshakeAddress.Parse("10.0.0.2:8201"),
+            HandshakeAddress.Parse("10.0.0.3:8300")
         };
 
-        foreach (var expected in expectedEndpoints)
+        foreach (var expected in expectedAddresses)
         {
-            mockHandshaker.Verify(
+            harness.Handshaker.Verify(
                 h => h.HandshakeAsync(
                     It.IsAny<PeerHandshakePayload>(),
-                    It.Is<IPEndPoint>(ep => ep.Equals(expected)),
+                    expected,
                     It.IsAny<CancellationToken>()),
                 Times.Once);
         }
@@ -153,21 +151,44 @@ public sealed class DnsPeerDiscoveryTests
                 new SrvRecordTarget("10.0.0.12", 9201)
             });
 
-        var (discoveryService, mockHandshaker) = CreateDiscoveryService(dnsOptions, mockSrvResolver.Object);
-        using var disposable = discoveryService;
+        var harness = CreateDiscoveryService(dnsOptions, mockSrvResolver.Object);
+        using var disposable = harness.DiscoveryService;
 
-        var discoveredPeers = (await discoveryService.DiscoverPeersAsync(CancellationToken.None)).ToList();
+        var discoveredPeers = (await harness.DiscoveryService.DiscoverPeersAsync(CancellationToken.None)).ToList();
 
         discoveredPeers.Count.ShouldBe(3);
 
-        mockHandshaker.Verify(
-            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), It.Is<IPEndPoint>(ep => ep.Equals(new IPEndPoint(IPAddress.Parse("10.0.0.10"), 9100))), It.IsAny<CancellationToken>()),
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), HandshakeAddress.Parse("10.0.0.10:9100"), It.IsAny<CancellationToken>()),
             Times.Once);
-        mockHandshaker.Verify(
-            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), It.Is<IPEndPoint>(ep => ep.Equals(new IPEndPoint(IPAddress.Parse("10.0.0.11"), 9200))), It.IsAny<CancellationToken>()),
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), HandshakeAddress.Parse("10.0.0.11:9200"), It.IsAny<CancellationToken>()),
             Times.Once);
-        mockHandshaker.Verify(
-            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), It.Is<IPEndPoint>(ep => ep.Equals(new IPEndPoint(IPAddress.Parse("10.0.0.12"), 9201))), It.IsAny<CancellationToken>()),
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), HandshakeAddress.Parse("10.0.0.12:9201"), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task DiscoverPeersAsync_WithIpv6LiteralTarget_ShouldEmitBracketedHandshakeAddress()
+    {
+        var dnsOptions = new DnsDiscoveryOptions
+        {
+            HandshakeTimeout = TimeSpan.FromSeconds(2)
+        }
+            .AddTarget("[::1]:8400");
+
+        var harness = CreateDiscoveryService(dnsOptions);
+        using var disposable = harness.DiscoveryService;
+
+        var discoveredPeers = (await harness.DiscoveryService.DiscoverPeersAsync(CancellationToken.None)).ToList();
+
+        discoveredPeers.Count.ShouldBe(1);
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(
+                It.IsAny<PeerHandshakePayload>(),
+                HandshakeAddress.Parse("[::1]:8400"),
+                It.IsAny<CancellationToken>()),
             Times.Once);
     }
 
@@ -181,18 +202,21 @@ public sealed class DnsPeerDiscoveryTests
             .AddTarget("nonexistent.invalid.local:8081")
             .AddTarget("10.0.0.20:8082");
 
-        var (discoveryService, mockHandshaker) = CreateDiscoveryService(dnsOptions);
-        using var disposable = discoveryService;
+        var harness = CreateDiscoveryService(dnsOptions);
+        using var disposable = harness.DiscoveryService;
 
-        var discoveredPeers = (await discoveryService.DiscoverPeersAsync(CancellationToken.None)).ToList();
+        var discoveredPeers = (await harness.DiscoveryService.DiscoverPeersAsync(CancellationToken.None)).ToList();
 
         discoveredPeers.Count.ShouldBe(1);
-        mockHandshaker.Verify(
-            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), It.Is<IPEndPoint>(ep => ep.Equals(new IPEndPoint(IPAddress.Parse("10.0.0.20"), 8082))), It.IsAny<CancellationToken>()),
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(
+                It.IsAny<PeerHandshakePayload>(),
+                HandshakeAddress.Parse("10.0.0.20:8082"),
+                It.IsAny<CancellationToken>()),
             Times.Once);
     }
 
-    private static (DnsPeerDiscovery DiscoveryService, Mock<IPeerHandshaker> Handshaker) CreateDiscoveryService(
+    private static DnsDiscoveryTestHarness CreateDiscoveryService(
         DnsDiscoveryOptions dnsOptions,
         IDnsSrvResolver? srvResolver = null)
     {
@@ -215,15 +239,20 @@ public sealed class DnsPeerDiscoveryTests
         var mockPeerRegistry = new Mock<IPeerRegistry>();
 
         mockAuthenticator
+            .Setup(a => a.GetLocalHandshakeDataAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(ReadOnlyMemory<byte>.Empty);
+
+        mockAuthenticator
             .Setup(a => a.AuthenticateAsync(It.IsAny<PeerNode>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
 
         mockHandshaker
-            .Setup(h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), It.IsAny<IPEndPoint>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((PeerHandshakePayload local, IPEndPoint endpoint, CancellationToken ct) =>
+            .Setup(h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), It.IsAny<HandshakeAddress>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((PeerHandshakePayload _, HandshakeAddress targetAddress, CancellationToken _) =>
             {
+                targetAddress.TryGetHostAndPort(out var host, out var port).ShouldBeTrue();
                 var remoteId = new PeerId(Guid.NewGuid());
-                var remoteEndpoint = new TcpPeerEndpoint(endpoint.Address.ToString(), endpoint.Port);
+                var remoteEndpoint = new TcpPeerEndpoint(host, port);
                 return new PeerHandshakePayload
                 {
                     Node = new PeerNode(remoteId, remoteEndpoint),
@@ -231,18 +260,27 @@ public sealed class DnsPeerDiscoveryTests
                 };
             });
 
-        var discoveryService = new DnsPeerDiscovery(
+        var coordinator = new PeerHandshakeCoordinator(
             TestMeshId,
-            mockDnsOptionsMonitor.Object,
             mockNodeOptionsMonitor.Object,
             localEndpoint,
             mockHandshaker.Object,
-            NullLogger<DnsPeerDiscovery>.Instance,
-            mockPeerRegistry.Object,
             mockAuthenticator.Object,
             mockFailureDetector.Object,
+            mockPeerRegistry.Object,
+            NullLogger<PeerHandshakeCoordinator>.Instance);
+
+        var discoveryService = new DnsPeerDiscovery(
+            TestMeshId,
+            mockDnsOptionsMonitor.Object,
+            coordinator,
+            NullLogger<DnsPeerDiscovery>.Instance,
             srvResolver);
 
-        return (discoveryService, mockHandshaker);
+        return new DnsDiscoveryTestHarness(discoveryService, mockHandshaker);
     }
+
+    private readonly record struct DnsDiscoveryTestHarness(
+        DnsPeerDiscovery DiscoveryService,
+        Mock<IPeerHandshaker> Handshaker);
 }

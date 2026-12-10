@@ -5,10 +5,9 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net;
-using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using Ama.CRDT.Services.Pooling;
 using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Mqtt.Models;
@@ -18,20 +17,17 @@ using Microsoft.Extensions.Options;
 using MQTTnet;
 
 /// <summary>
-/// Implementation of IPeerDiscovery using a shared MQTT topic for centralized broker-based discovery dynamically explicitly mapped correctly mapped explicitly effectively functionally natively elegantly natively mapping effectively completely elegantly efficiently structurally.
+/// <see cref="IPeerDiscovery"/> implementation that uses a shared MQTT broker topic for Phase 1 peer discovery
+/// and delegates Phase 2 handshaking and authentication to <see cref="IPeerHandshakeCoordinator"/>.
 /// </summary>
 public sealed class MqttPeerDiscovery : IPeerDiscovery, IDisposable
 {
     private readonly string meshId;
     private readonly IOptionsMonitor<MqttDiscoveryOptions> discoveryOptionsMonitor;
     private readonly IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor;
-    private readonly PeerEndpoint localEndpoint;
-    private readonly IPeerHandshaker handshaker;
+    private readonly IPeerHandshakeCoordinator handshakeCoordinator;
     private readonly ILogger<MqttPeerDiscovery> logger;
-    private readonly IPeerRegistry peerRegistry;
     private readonly ICrdtSerializer serializer;
-    private readonly IPeerAuthenticator authenticator;
-    private readonly IFailureDetector failureDetector;
 
     private readonly IMqttClient mqttClient;
     private CancellationTokenSource? backgroundTaskCancellationSource;
@@ -40,32 +36,35 @@ public sealed class MqttPeerDiscovery : IPeerDiscovery, IDisposable
     /// <summary>
     /// Initializes a new instance of the <see cref="MqttPeerDiscovery"/> class.
     /// </summary>
+    /// <param name="meshId">The identifier of the mesh this discovery service belongs to.</param>
+    /// <param name="discoveryOptionsMonitor">The monitor providing MQTT discovery options.</param>
+    /// <param name="nodeOptionsMonitor">The monitor providing local node identity options.</param>
+    /// <param name="handshakeCoordinator">The coordinator used to execute Phase 2 handshakes.</param>
+    /// <param name="logger">The logger instance.</param>
+    /// <param name="serializer">The serializer used for MQTT discovery messages.</param>
     public MqttPeerDiscovery(
         string meshId,
         IOptionsMonitor<MqttDiscoveryOptions> discoveryOptionsMonitor,
         IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor,
-        PeerEndpoint localEndpoint,
-        IPeerHandshaker handshaker,
+        IPeerHandshakeCoordinator handshakeCoordinator,
         ILogger<MqttPeerDiscovery> logger,
-        IPeerRegistry peerRegistry,
-        ICrdtSerializer serializer,
-        IPeerAuthenticator authenticator,
-        IFailureDetector failureDetector)
+        ICrdtSerializer serializer)
     {
-        this.meshId = meshId ?? throw new ArgumentNullException(nameof(meshId));
+        if (string.IsNullOrWhiteSpace(meshId))
+        {
+            throw new ArgumentException("Mesh ID cannot be null or whitespace.", nameof(meshId));
+        }
+
+        this.meshId = CrdtStringPool.Shared.GetOrAdd(meshId);
         this.discoveryOptionsMonitor = discoveryOptionsMonitor ?? throw new ArgumentNullException(nameof(discoveryOptionsMonitor));
         this.nodeOptionsMonitor = nodeOptionsMonitor ?? throw new ArgumentNullException(nameof(nodeOptionsMonitor));
-        this.localEndpoint = localEndpoint ?? throw new ArgumentNullException(nameof(localEndpoint));
-        this.handshaker = handshaker ?? throw new ArgumentNullException(nameof(handshaker));
+        this.handshakeCoordinator = handshakeCoordinator ?? throw new ArgumentNullException(nameof(handshakeCoordinator));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        this.peerRegistry = peerRegistry ?? throw new ArgumentNullException(nameof(peerRegistry));
         this.serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
-        this.authenticator = authenticator ?? throw new ArgumentNullException(nameof(authenticator));
-        this.failureDetector = failureDetector ?? throw new ArgumentNullException(nameof(failureDetector));
 
         var factory = new MqttClientFactory();
         this.mqttClient = factory.CreateMqttClient();
-        
+
         this.mqttClient.ApplicationMessageReceivedAsync += HandleIncomingMessageAsync;
         this.mqttClient.DisconnectedAsync += HandleDisconnectedAsync;
     }
@@ -83,10 +82,13 @@ public sealed class MqttPeerDiscovery : IPeerDiscovery, IDisposable
         try
         {
             await ConnectAndSubscribeAsync(cancellationToken).ConfigureAwait(false);
-            
+
             var nodeOptions = nodeOptionsMonitor.Get(meshId);
-            
-            logger.LogInformation("[{MeshId}] Connected to MQTT broker for Phase 1 discovery as {ClientId}.", meshId, $"ama-ent-{nodeOptions.LocalPeerId:N}-{meshId}-discovery");
+
+            logger.LogInformation(
+                "[{MeshId}] Connected to MQTT broker for Phase 1 discovery as {ClientId}.",
+                meshId,
+                $"ama-ent-{nodeOptions.LocalPeerId:N}-{meshId}-discovery");
         }
         catch (Exception ex)
         {
@@ -123,6 +125,7 @@ public sealed class MqttPeerDiscovery : IPeerDiscovery, IDisposable
 
         var options = discoveryOptionsMonitor.Get(meshId);
         var nodeOptions = nodeOptionsMonitor.Get(meshId);
+        var localClientId = nodeOptions.LocalPeerId.ToString("N");
         var discoveredPeers = new ConcurrentBag<PeerNode>();
 
         var factory = new MqttClientFactory();
@@ -130,26 +133,35 @@ public sealed class MqttPeerDiscovery : IPeerDiscovery, IDisposable
 
         var builder = new MqttClientOptionsBuilder()
             .WithTcpServer(options.Host, options.Port)
-            .WithClientId($"ama-ent-{nodeOptions.LocalPeerId:N}-{meshId}-disc-{Guid.NewGuid():N}");
+            .WithClientId($"ama-ent-{localClientId}-{meshId}-disc-{Guid.NewGuid():N}");
 
-        if (!string.IsNullOrWhiteSpace(options.Username)) builder.WithCredentials(options.Username, options.Password);
-        if (options.UseTls) builder.WithTlsOptions(o => o.UseTls());
+        if (!string.IsNullOrWhiteSpace(options.Username))
+        {
+            builder.WithCredentials(options.Username, options.Password);
+        }
+
+        if (options.UseTls)
+        {
+            builder.WithTlsOptions(o => o.UseTls());
+        }
 
         try
         {
             await tempClient.ConnectAsync(builder.Build(), cancellationToken).ConfigureAwait(false);
 
             var replyTopic = BuildDiscoveryReplyTopic(options.TopicPrefix, meshId, options.DiscoveryTopicSuffix, Guid.NewGuid().ToString("N"));
-            var subscribeOptions = factory.CreateSubscribeOptionsBuilder().WithTopicFilter(f => f.WithTopic(replyTopic)).Build();
-            
+            var subscribeOptions = factory.CreateSubscribeOptionsBuilder()
+                .WithTopicFilter(f => f.WithTopic(replyTopic))
+                .Build();
+
             await tempClient.SubscribeAsync(subscribeOptions, cancellationToken).ConfigureAwait(false);
 
+            var localHandshakeAddress = handshakeCoordinator.LocalHandshakeAddress;
             var discoveryPayload = new MqttDiscoveryMessage
             {
                 MeshId = meshId,
-                ClientId = nodeOptions.LocalPeerId.ToString("N"),
-                IpAddress = GetLocalIpAddress(),
-                HandshakePort = handshaker.LocalHandshakePort,
+                ClientId = localClientId,
+                HandshakeAddress = localHandshakeAddress.Value,
                 ReplyToTopic = replyTopic
             };
 
@@ -162,78 +174,76 @@ public sealed class MqttPeerDiscovery : IPeerDiscovery, IDisposable
                 .WithQualityOfServiceLevel(MQTTnet.Protocol.MqttQualityOfServiceLevel.AtMostOnce)
                 .Build();
 
-            await tempClient.PublishAsync(message, cancellationToken).ConfigureAwait(false);
+            using var receiveTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            receiveTimeoutCts.CancelAfter(options.DiscoveryTimeout);
 
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(options.DiscoveryTimeout);
-
-            var localNode = new PeerNode(new PeerId(nodeOptions.LocalPeerId), localEndpoint);
-            var handshakeTasks = new List<Task>();
+            var seenAddresses = new ConcurrentDictionary<HandshakeAddress, byte>();
+            var handshakeTasks = new ConcurrentBag<Task>();
 
             tempClient.ApplicationMessageReceivedAsync += e =>
             {
                 try
                 {
-                    var pong = serializer.DeserializeFromBytes<MqttDiscoveryMessage>(e.ApplicationMessage.Payload.ToArray());
-                    
-                    if (pong.MeshId == meshId && pong.ClientId != nodeOptions.LocalPeerId.ToString("N"))
+                    var responseSpan = e.ApplicationMessage.Payload.IsSingleSegment
+                        ? e.ApplicationMessage.Payload.FirstSpan
+                        : e.ApplicationMessage.Payload.ToArray().AsSpan();
+                    var pong = serializer.DeserializeFromBytes<MqttDiscoveryMessage>(responseSpan);
+
+                    if (!string.Equals(pong.MeshId, meshId, StringComparison.Ordinal) ||
+                        string.Equals(pong.ClientId, localClientId, StringComparison.Ordinal))
                     {
-                        if (IPAddress.TryParse(pong.IpAddress, out var remoteIp))
-                        {
-                            var remotePort = pong.HandshakePort;
-                            
-                            handshakeTasks.Add(Task.Run(async () =>
-                            {
-                                var endpoint = new IPEndPoint(remoteIp, remotePort);
-                                var localHandshakeData = await authenticator.GetLocalHandshakeDataAsync(timeoutCts.Token).ConfigureAwait(false);
-                                var localPayload = new PeerHandshakePayload
-                                {
-                                    Node = localNode,
-                                    HandshakeData = localHandshakeData.ToArray()
-                                };
+                        return Task.CompletedTask;
+                    }
 
-                                var remotePayload = await handshaker.HandshakeAsync(localPayload, endpoint, timeoutCts.Token).ConfigureAwait(false);
+                    if (!HandshakeAddress.TryParse(pong.HandshakeAddress, out var remoteAddress))
+                    {
+                        return Task.CompletedTask;
+                    }
 
-                                if (!remotePayload.HasValue || remotePayload.Value.Node.Id.Value == nodeOptions.LocalPeerId || remotePayload.Value.Node.Id.Value == Guid.Empty)
-                                {
-                                    return;
-                                }
+                    if (!localHandshakeAddress.IsEmpty && remoteAddress.Equals(localHandshakeAddress))
+                    {
+                        return Task.CompletedTask;
+                    }
 
-                                var isAuthenticated = await authenticator.AuthenticateAsync(remotePayload.Value.Node, remotePayload.Value.HandshakeData, timeoutCts.Token).ConfigureAwait(false);
-
-                                if (isAuthenticated)
-                                {
-                                    await failureDetector.RecordHeartbeatAsync(remotePayload.Value.Node.Id, timeoutCts.Token).ConfigureAwait(false);
-                                    discoveredPeers.Add(remotePayload.Value.Node);
-                                }
-                            }, timeoutCts.Token));
-                        }
+                    if (seenAddresses.TryAdd(remoteAddress, 0))
+                    {
+                        handshakeTasks.Add(PerformHandshakeAsync(remoteAddress, options.DiscoveryTimeout, discoveredPeers, cancellationToken));
                     }
                 }
                 catch (Exception ex)
                 {
                     logger.LogTrace(ex, "[{MeshId}] Error processing MQTT discovery response.", meshId);
                 }
-                
+
                 return Task.CompletedTask;
             };
 
+            await tempClient.PublishAsync(message, cancellationToken).ConfigureAwait(false);
+
             try
             {
-                await Task.Delay(options.DiscoveryTimeout, timeoutCts.Token).ConfigureAwait(false);
+                await Task.Delay(options.DiscoveryTimeout, receiveTimeoutCts.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException)
+            {
+            }
 
-            if (handshakeTasks.Count > 0)
+            if (!handshakeTasks.IsEmpty)
             {
                 try
                 {
                     await Task.WhenAll(handshakeTasks).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) { }
+                catch (OperationCanceledException)
+                {
+                }
             }
 
-            await tempClient.DisconnectAsync(new MqttClientDisconnectOptionsBuilder().WithReason(MqttClientDisconnectOptionsReason.NormalDisconnection).Build(), CancellationToken.None).ConfigureAwait(false);
+            await tempClient.DisconnectAsync(
+                new MqttClientDisconnectOptionsBuilder()
+                    .WithReason(MqttClientDisconnectOptionsReason.NormalDisconnection)
+                    .Build(),
+                CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -246,7 +256,11 @@ public sealed class MqttPeerDiscovery : IPeerDiscovery, IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        if (isDisposed) return;
+        if (isDisposed)
+        {
+            return;
+        }
+
         backgroundTaskCancellationSource?.Cancel();
         backgroundTaskCancellationSource?.Dispose();
         mqttClient.ApplicationMessageReceivedAsync -= HandleIncomingMessageAsync;
@@ -290,77 +304,78 @@ public sealed class MqttPeerDiscovery : IPeerDiscovery, IDisposable
     private async Task HandleIncomingMessageAsync(MqttApplicationMessageReceivedEventArgs args)
     {
         var payload = args.ApplicationMessage.Payload;
-        if (payload.Length == 0) return;
+        if (payload.Length == 0)
+        {
+            return;
+        }
 
         var nodeOptions = nodeOptionsMonitor.Get(meshId);
+        var localClientId = nodeOptions.LocalPeerId.ToString("N");
 
         try
         {
-            var message = serializer.DeserializeFromBytes<MqttDiscoveryMessage>(payload.ToArray());
+            var payloadSpan = payload.IsSingleSegment
+                ? payload.FirstSpan
+                : payload.ToArray().AsSpan();
+            var message = serializer.DeserializeFromBytes<MqttDiscoveryMessage>(payloadSpan);
 
-            if (message.MeshId == meshId && message.ClientId != nodeOptions.LocalPeerId.ToString("N") && !string.IsNullOrWhiteSpace(message.ReplyToTopic))
+            if (!string.Equals(message.MeshId, meshId, StringComparison.Ordinal) ||
+                string.Equals(message.ClientId, localClientId, StringComparison.Ordinal) ||
+                string.IsNullOrWhiteSpace(message.ReplyToTopic))
             {
-                var pong = new MqttDiscoveryMessage
-                {
-                    MeshId = meshId,
-                    ClientId = nodeOptions.LocalPeerId.ToString("N"),
-                    IpAddress = GetLocalIpAddress(),
-                    HandshakePort = handshaker.LocalHandshakePort,
-                    ReplyToTopic = string.Empty
-                };
-
-                var responseBytes = serializer.SerializeToBytes(pong);
-
-                var responseMessage = new MqttApplicationMessageBuilder()
-                    .WithTopic(message.ReplyToTopic)
-                    .WithPayload(responseBytes)
-                    .WithQualityOfServiceLevel(MQTTnet.Protocol.MqttQualityOfServiceLevel.AtMostOnce)
-                    .Build();
-
-                await mqttClient.PublishAsync(responseMessage, CancellationToken.None).ConfigureAwait(false);
-
-                var token = backgroundTaskCancellationSource?.Token ?? CancellationToken.None;
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        if (IPAddress.TryParse(message.IpAddress, out var remoteIp))
-                        {
-                            var options = discoveryOptionsMonitor.Get(meshId);
-                            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                            timeoutCts.CancelAfter(options.DiscoveryTimeout);
-
-                            var endpoint = new IPEndPoint(remoteIp, message.HandshakePort);
-                            var localNode = new PeerNode(new PeerId(nodeOptions.LocalPeerId), localEndpoint);
-
-                            var localHandshakeData = await authenticator.GetLocalHandshakeDataAsync(timeoutCts.Token).ConfigureAwait(false);
-                            var localPayload = new PeerHandshakePayload
-                            {
-                                Node = localNode,
-                                HandshakeData = localHandshakeData.ToArray()
-                            };
-
-                            var remotePayload = await handshaker.HandshakeAsync(localPayload, endpoint, timeoutCts.Token).ConfigureAwait(false);
-
-                            if (remotePayload.HasValue && remotePayload.Value.Node.Id.Value != nodeOptions.LocalPeerId && remotePayload.Value.Node.Id.Value != Guid.Empty)
-                            {
-                                var isAuthenticated = await authenticator.AuthenticateAsync(remotePayload.Value.Node, remotePayload.Value.HandshakeData, timeoutCts.Token).ConfigureAwait(false);
-
-                                if (isAuthenticated)
-                                {
-                                    await failureDetector.RecordHeartbeatAsync(remotePayload.Value.Node.Id, timeoutCts.Token).ConfigureAwait(false);
-                                    await peerRegistry.AddOrUpdatePeerAsync(meshId, remotePayload.Value.Node, PeerStatus.Active, timeoutCts.Token).ConfigureAwait(false);
-                                }
-                            }
-                        }
-                    }
-                    catch (OperationCanceledException) { }
-                    catch (Exception ex)
-                    {
-                        logger.LogTrace(ex, "[{MeshId}] Failed to process active reverse handshake via MQTT.", meshId);
-                    }
-                }, token);
+                return;
             }
+
+            var localHandshakeAddress = handshakeCoordinator.LocalHandshakeAddress;
+            var pong = new MqttDiscoveryMessage
+            {
+                MeshId = meshId,
+                ClientId = localClientId,
+                HandshakeAddress = localHandshakeAddress.Value,
+                ReplyToTopic = string.Empty
+            };
+
+            var responseBytes = serializer.SerializeToBytes(pong);
+
+            var responseMessage = new MqttApplicationMessageBuilder()
+                .WithTopic(message.ReplyToTopic)
+                .WithPayload(responseBytes)
+                .WithQualityOfServiceLevel(MQTTnet.Protocol.MqttQualityOfServiceLevel.AtMostOnce)
+                .Build();
+
+            await mqttClient.PublishAsync(responseMessage, CancellationToken.None).ConfigureAwait(false);
+
+            if (!HandshakeAddress.TryParse(message.HandshakeAddress, out var remoteAddress))
+            {
+                return;
+            }
+
+            if (!localHandshakeAddress.IsEmpty && remoteAddress.Equals(localHandshakeAddress))
+            {
+                return;
+            }
+
+            var token = backgroundTaskCancellationSource?.Token ?? CancellationToken.None;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var options = discoveryOptionsMonitor.Get(meshId);
+                    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    timeoutCts.CancelAfter(options.DiscoveryTimeout);
+
+                    await handshakeCoordinator
+                        .HandshakeAsync(remoteAddress, registerPeer: true, timeoutCts.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    logger.LogTrace(ex, "[{MeshId}] Failed to process active reverse handshake via MQTT for {TargetAddress}.", meshId, remoteAddress);
+                }
+            }, token);
         }
         catch (Exception ex)
         {
@@ -368,9 +383,41 @@ public sealed class MqttPeerDiscovery : IPeerDiscovery, IDisposable
         }
     }
 
+    private async Task PerformHandshakeAsync(
+        HandshakeAddress targetAddress,
+        TimeSpan timeout,
+        ConcurrentBag<PeerNode> discoveredPeers,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var handshakeTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            handshakeTimeoutCts.CancelAfter(timeout);
+
+            var discoveredPeer = await handshakeCoordinator
+                .HandshakeAsync(targetAddress, registerPeer: false, handshakeTimeoutCts.Token)
+                .ConfigureAwait(false);
+
+            if (discoveredPeer.HasValue)
+            {
+                discoveredPeers.Add(discoveredPeer.Value);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            logger.LogTrace(ex, "[{MeshId}] MQTT discovery handshake failed for {TargetAddress}.", meshId, targetAddress);
+        }
+    }
+
     private async Task HandleDisconnectedAsync(MqttClientDisconnectedEventArgs args)
     {
-        if (backgroundTaskCancellationSource?.IsCancellationRequested == true) return;
+        if (backgroundTaskCancellationSource?.IsCancellationRequested == true)
+        {
+            return;
+        }
 
         logger.LogWarning("[{MeshId}] MQTT discovery connection lost. Reason: {Reason}", meshId, args.Reason);
 
@@ -400,32 +447,5 @@ public sealed class MqttPeerDiscovery : IPeerDiscovery, IDisposable
     private static string BuildDiscoveryReplyTopic(string prefix, string meshId, string suffix, string replyId)
     {
         return $"{BuildDiscoveryTopic(prefix, meshId, suffix)}/replies/{replyId}";
-    }
-
-    private static string GetLocalIpAddress()
-    {
-        try
-        {
-            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, 0);
-            socket.Connect("8.8.8.8", 65530);
-            var endPoint = socket.LocalEndPoint as IPEndPoint;
-            return endPoint?.Address.ToString() ?? "127.0.0.1";
-        }
-        catch
-        {
-            try
-            {
-                var host = Dns.GetHostEntry(Dns.GetHostName());
-                foreach (var ip in host.AddressList)
-                {
-                    if (ip.AddressFamily == AddressFamily.InterNetwork)
-                    {
-                        return ip.ToString();
-                    }
-                }
-            }
-            catch { }
-            return "127.0.0.1";
-        }
     }
 }

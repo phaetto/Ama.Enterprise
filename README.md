@@ -14,7 +14,7 @@ A .NET 10 enterprise-grade toolkit for building decentralized, masterless Peer-t
   - MQTT: Connect multiple distinct network meshes using standard IoT brokers.
 - Enterprise Security & Zero-Trust: Encrypt data in transit using AES-GCM. Authenticate node connections via strict X.509 Certificates (with offline support) or dynamic Zero-Trust session token routing policies.
 - High-Performance Architecture: Uses object pools, lock-free channels, dynamic journal limits, and network jitter controls to handle high traffic and prevent broadcast storms.
-- Pluggable Peer Discovery: Find other nodes using UDP Multicast, DNS A/SRV records, or active HTTP polling depending on your infrastructure.
+- Pluggable Peer Discovery: Find other nodes using UDP Multicast, DNS A/SRV records, MQTT broker discovery, or protocol-agnostic static seed targets (`HandshakeAddress`) paired with UDP, HTTP/HTTPS, or MQTT handshakers.
 - Distributed CRDT Orchestrator: Manage the lifecycles of distributed data documents. The system creates, syncs, and removes documents across the mesh automatically, and handles snapshots and log truncation.
 - Sharding: Built-in consistent hash sharding to distribute data and scale CRDT documents on nodes across the network.
 - Storage Backends: Save data using memory, Azure Table Storage, or custom databases (like the included AOT SQLite implementation).
@@ -48,7 +48,7 @@ The ecosystem is built on three main layers:
 ![P2P Architecture](./Images/Enterprise%20CRDTs%20-%20P2P.png)
 
 The Peer-to-Peer layer (`Ama.Enterprise.P2p.*`) is masterless and adapts to different environments.
-- Discovery: Nodes join the network automatically. They can find each other via UDP Multicast (local networks), DNS (cloud/Kubernetes), or HTTP polling.
+- Discovery: Nodes join the network automatically using a two-phase onboarding flow decoupled by `HandshakeAddress`. Locate peers via UDP Multicast (local networks), DNS A/SRV (cloud/Kubernetes), MQTT brokers, or static seed addresses, and authenticate handshakes over UDP, ASP.NET Core HTTP/HTTPS, or MQTT.
 - Security & Authentication: Nodes must pass Zero-Trust boundaries before connecting. This uses either X.509 Certificates or Session tokens. Data is encrypted on the wire with AES-GCM.
 - Transports: The routing system does not depend on one specific protocol. Messages can travel over TCP, UDP, QUIC, Kestrel, or WebRTC depending on your configuration.
 - Algorithms: Data spreads quickly across the network using Gossip protocols. Anti-Entropy background loops run to fix missing data and heal separated network parts.

@@ -7,6 +7,7 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using Ama.CRDT.Services.Pooling;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Models.Discovery;
 using Ama.Enterprise.P2p.Services.Core;
@@ -15,18 +16,14 @@ using Microsoft.Extensions.Options;
 
 /// <summary>
 /// Implementation of <see cref="IPeerDiscovery"/> that resolves one or more DNS hostnames, URLs, or SRV records
-/// and performs active handshakes against the resolved peer endpoints.
+/// and performs active handshakes against the resolved control-plane handshake addresses.
 /// </summary>
 public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
 {
     private readonly string meshId;
     private readonly IOptionsMonitor<DnsDiscoveryOptions> discoveryOptionsMonitor;
-    private readonly IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor;
-    private readonly PeerEndpoint localEndpoint;
-    private readonly IPeerHandshaker handshaker;
+    private readonly IPeerHandshakeCoordinator handshakeCoordinator;
     private readonly ILogger<DnsPeerDiscovery> logger;
-    private readonly IPeerAuthenticator authenticator;
-    private readonly IFailureDetector failureDetector;
     private readonly IDnsSrvResolver? srvResolver;
 
     private bool isDisposed;
@@ -40,36 +37,27 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
     /// </summary>
     /// <param name="meshId">The identifier of the mesh this discovery service belongs to.</param>
     /// <param name="discoveryOptionsMonitor">The monitor providing DNS discovery options.</param>
-    /// <param name="nodeOptionsMonitor">The monitor providing local node options.</param>
-    /// <param name="localEndpoint">The local endpoint advertised during handshakes.</param>
-    /// <param name="handshaker">The peer handshaker used to verify discovered peers.</param>
+    /// <param name="handshakeCoordinator">The coordinator used to execute Phase 2 handshakes.</param>
     /// <param name="logger">The logger instance.</param>
-    /// <param name="peerRegistry">The peer registry instance.</param>
-    /// <param name="authenticator">The peer authenticator used during handshakes.</param>
-    /// <param name="failureDetector">The failure detector used to record heartbeats.</param>
     /// <param name="srvResolver">Optional DNS SRV resolver required when any target uses SRV records.</param>
     /// <param name="meterFactory">Optional meter factory for creating telemetry counters.</param>
     public DnsPeerDiscovery(
         string meshId,
         IOptionsMonitor<DnsDiscoveryOptions> discoveryOptionsMonitor,
-        IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor,
-        PeerEndpoint localEndpoint,
-        IPeerHandshaker handshaker,
+        IPeerHandshakeCoordinator handshakeCoordinator,
         ILogger<DnsPeerDiscovery> logger,
-        IPeerRegistry peerRegistry,
-        IPeerAuthenticator authenticator,
-        IFailureDetector failureDetector,
         IDnsSrvResolver? srvResolver = null,
         IMeterFactory? meterFactory = null)
     {
-        this.meshId = meshId ?? throw new ArgumentNullException(nameof(meshId));
+        if (string.IsNullOrWhiteSpace(meshId))
+        {
+            throw new ArgumentException("Mesh ID cannot be null or whitespace.", nameof(meshId));
+        }
+
+        this.meshId = CrdtStringPool.Shared.GetOrAdd(meshId);
         this.discoveryOptionsMonitor = discoveryOptionsMonitor ?? throw new ArgumentNullException(nameof(discoveryOptionsMonitor));
-        this.nodeOptionsMonitor = nodeOptionsMonitor ?? throw new ArgumentNullException(nameof(nodeOptionsMonitor));
-        this.localEndpoint = localEndpoint ?? throw new ArgumentNullException(nameof(localEndpoint));
-        this.handshaker = handshaker ?? throw new ArgumentNullException(nameof(handshaker));
+        this.handshakeCoordinator = handshakeCoordinator ?? throw new ArgumentNullException(nameof(handshakeCoordinator));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        this.authenticator = authenticator ?? throw new ArgumentNullException(nameof(authenticator));
-        this.failureDetector = failureDetector ?? throw new ArgumentNullException(nameof(failureDetector));
         this.srvResolver = srvResolver;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.DnsPeerDiscovery") ?? new Meter("Ama.Enterprise.P2p.DnsPeerDiscovery");
@@ -121,7 +109,6 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
         discoveriesAttemptedCounter.Add(1, tags);
 
         var options = discoveryOptionsMonitor.Get(meshId);
-        var nodeOptions = nodeOptionsMonitor.Get(meshId);
         var discoveredPeers = new HashSet<PeerNode>();
         var effectiveTargets = GetEffectiveTargets(options);
 
@@ -131,34 +118,24 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
             return discoveredPeers;
         }
 
-        var localNode = new PeerNode(new PeerId(nodeOptions.LocalPeerId), localEndpoint);
-
-        var resolutionTasks = new List<Task<IReadOnlyList<IPEndPoint>>>(effectiveTargets.Count);
+        var resolutionTasks = new List<Task<IReadOnlyList<ResolvedDnsCandidate>>>(effectiveTargets.Count);
         foreach (var target in effectiveTargets)
         {
-            resolutionTasks.Add(ResolveTargetEndpointsAsync(target, cancellationToken));
+            resolutionTasks.Add(ResolveTargetCandidatesAsync(target, cancellationToken));
         }
 
-        var resolvedEndpointBatches = await Task.WhenAll(resolutionTasks).ConfigureAwait(false);
+        var resolvedBatches = await Task.WhenAll(resolutionTasks).ConfigureAwait(false);
+        var uniqueAddresses = DeduplicateCandidates(resolvedBatches);
 
-        var uniqueEndpoints = new HashSet<IPEndPoint>();
-        foreach (var batch in resolvedEndpointBatches)
-        {
-            foreach (var endpoint in batch)
-            {
-                uniqueEndpoints.Add(endpoint);
-            }
-        }
-
-        if (uniqueEndpoints.Count == 0)
+        if (uniqueAddresses.Count == 0)
         {
             return discoveredPeers;
         }
 
-        var handshakeTasks = new List<Task>(uniqueEndpoints.Count);
-        foreach (var endpoint in uniqueEndpoints)
+        var handshakeTasks = new List<Task>(uniqueAddresses.Count);
+        foreach (var address in uniqueAddresses)
         {
-            handshakeTasks.Add(PerformHandshakeAsync(endpoint, options, nodeOptions, localNode, discoveredPeers, cancellationToken));
+            handshakeTasks.Add(PerformHandshakeAsync(address, options.HandshakeTimeout, discoveredPeers, cancellationToken));
         }
 
         await Task.WhenAll(handshakeTasks).ConfigureAwait(false);
@@ -203,11 +180,47 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
         return effectiveTargets;
     }
 
-    private async Task<IReadOnlyList<IPEndPoint>> ResolveTargetEndpointsAsync(
+    private static IReadOnlyList<HandshakeAddress> DeduplicateCandidates(IReadOnlyList<ResolvedDnsCandidate>[] batches)
+    {
+        var byEndPoint = new Dictionary<IPEndPoint, ResolvedDnsCandidate>();
+
+        foreach (var batch in batches)
+        {
+            foreach (var candidate in batch)
+            {
+                if (byEndPoint.TryGetValue(candidate.ResolvedEndPoint, out var existing))
+                {
+                    if (!existing.PreservesHostname && candidate.PreservesHostname)
+                    {
+                        byEndPoint[candidate.ResolvedEndPoint] = candidate;
+                    }
+                }
+                else
+                {
+                    byEndPoint[candidate.ResolvedEndPoint] = candidate;
+                }
+            }
+        }
+
+        var uniqueAddresses = new List<HandshakeAddress>(byEndPoint.Count);
+        var seenAddresses = new HashSet<HandshakeAddress>();
+
+        foreach (var candidate in byEndPoint.Values)
+        {
+            if (seenAddresses.Add(candidate.Address))
+            {
+                uniqueAddresses.Add(candidate.Address);
+            }
+        }
+
+        return uniqueAddresses;
+    }
+
+    private async Task<IReadOnlyList<ResolvedDnsCandidate>> ResolveTargetCandidatesAsync(
         DnsDiscoveryTarget target,
         CancellationToken cancellationToken)
     {
-        var endpoints = new List<IPEndPoint>();
+        var candidates = new List<ResolvedDnsCandidate>();
 
         if (target.UseSrvRecords)
         {
@@ -217,7 +230,7 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
                     "[{MeshId}] DNS Discovery is configured to use SRV records for {Hostname}, but no IDnsSrvResolver is registered in the DI container.",
                     meshId,
                     target.Hostname);
-                return endpoints;
+                return candidates;
             }
 
             IEnumerable<SrvRecordTarget> srvTargets;
@@ -232,7 +245,7 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
             catch (Exception ex)
             {
                 logger.LogWarning(ex, "[{MeshId}] Failed to resolve DNS SRV records for {Hostname}.", meshId, target.Hostname);
-                return endpoints;
+                return candidates;
             }
 
             if (srvTargets is not null)
@@ -245,14 +258,11 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
                     }
 
                     var resolvedAddresses = await ResolveHostAddressesAsync(srvTarget.Hostname, isSrvTarget: true, cancellationToken).ConfigureAwait(false);
-                    foreach (var ip in resolvedAddresses)
-                    {
-                        endpoints.Add(new IPEndPoint(ip, srvTarget.Port));
-                    }
+                    AppendCandidates(candidates, srvTarget.Hostname, srvTarget.Port, resolvedAddresses);
                 }
             }
 
-            return endpoints;
+            return candidates;
         }
 
         if (target.Port < 1 || target.Port > 65535)
@@ -262,16 +272,48 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
                 meshId,
                 target.Hostname,
                 target.Port);
-            return endpoints;
+            return candidates;
         }
 
         var addresses = await ResolveHostAddressesAsync(target.Hostname, isSrvTarget: false, cancellationToken).ConfigureAwait(false);
-        foreach (var ip in addresses)
+        AppendCandidates(candidates, target.Hostname, target.Port, addresses);
+
+        return candidates;
+    }
+
+    private static void AppendCandidates(
+        List<ResolvedDnsCandidate> candidates,
+        string hostname,
+        int port,
+        IPAddress[] resolvedAddresses)
+    {
+        if (resolvedAddresses.Length == 0)
         {
-            endpoints.Add(new IPEndPoint(ip, target.Port));
+            return;
         }
 
-        return endpoints;
+        var isIpLiteral = IPAddress.TryParse(hostname, out _);
+        var isLocalhost = hostname.Equals("localhost", StringComparison.OrdinalIgnoreCase);
+
+        if (resolvedAddresses.Length == 1 && !isIpLiteral && !isLocalhost)
+        {
+            var normalizedIp = NormalizeIpAddress(resolvedAddresses[0]);
+            var address = HandshakeAddress.FromHostPort(hostname, port);
+            candidates.Add(new ResolvedDnsCandidate(address, new IPEndPoint(normalizedIp, port), PreservesHostname: true));
+            return;
+        }
+
+        foreach (var ip in resolvedAddresses)
+        {
+            var normalizedIp = NormalizeIpAddress(ip);
+            var endPoint = new IPEndPoint(normalizedIp, port);
+            candidates.Add(new ResolvedDnsCandidate(HandshakeAddress.FromEndPoint(endPoint), endPoint, PreservesHostname: false));
+        }
+    }
+
+    private static IPAddress NormalizeIpAddress(IPAddress address)
+    {
+        return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
     }
 
     private async Task<IPAddress[]> ResolveHostAddressesAsync(
@@ -308,54 +350,39 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
     }
 
     private async Task PerformHandshakeAsync(
-        IPEndPoint endpoint,
-        DnsDiscoveryOptions options,
-        P2pNodeOptions nodeOptions,
-        PeerNode localNode,
+        HandshakeAddress targetAddress,
+        TimeSpan handshakeTimeout,
         HashSet<PeerNode> discoveredPeers,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(endpoint);
-        ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(nodeOptions);
-        ArgumentNullException.ThrowIfNull(discoveredPeers);
-
         try
         {
             using var timeoutCancellationSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCancellationSource.CancelAfter(options.HandshakeTimeout);
+            timeoutCancellationSource.CancelAfter(handshakeTimeout);
 
-            var localHandshakeData = await authenticator.GetLocalHandshakeDataAsync(timeoutCancellationSource.Token).ConfigureAwait(false);
-            var localPayload = new PeerHandshakePayload
+            var discoveredPeer = await handshakeCoordinator
+                .HandshakeAsync(targetAddress, registerPeer: false, timeoutCancellationSource.Token)
+                .ConfigureAwait(false);
+
+            if (discoveredPeer.HasValue)
             {
-                Node = localNode,
-                HandshakeData = localHandshakeData.ToArray()
-            };
-
-            var remotePayload = await handshaker.HandshakeAsync(localPayload, endpoint, timeoutCancellationSource.Token).ConfigureAwait(false);
-
-            if (remotePayload.HasValue && remotePayload.Value.Node.Id.Value != nodeOptions.LocalPeerId && remotePayload.Value.Node.Id.Value != Guid.Empty)
-            {
-                var isAuthenticated = await authenticator.AuthenticateAsync(remotePayload.Value.Node, remotePayload.Value.HandshakeData, timeoutCancellationSource.Token).ConfigureAwait(false);
-
-                if (isAuthenticated)
+                lock (discoveredPeers)
                 {
-                    await failureDetector.RecordHeartbeatAsync(remotePayload.Value.Node.Id, timeoutCancellationSource.Token).ConfigureAwait(false);
-                    lock (discoveredPeers)
-                    {
-                        discoveredPeers.Add(remotePayload.Value.Node);
-                    }
-                }
-                else
-                {
-                    logger.LogDebug("[{MeshId}] DNS handshaked peer {PeerId} failed authentication.", meshId, remotePayload.Value.Node.Id.Value);
+                    discoveredPeers.Add(discoveredPeer.Value);
                 }
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException)
+        {
+        }
         catch (Exception ex)
         {
-            logger.LogTrace(ex, "[{MeshId}] Active handshake failed for endpoint {Endpoint}.", meshId, endpoint);
+            logger.LogTrace(ex, "[{MeshId}] Active handshake failed for target {TargetAddress}.", meshId, targetAddress);
         }
     }
+
+    private readonly record struct ResolvedDnsCandidate(
+        HandshakeAddress Address,
+        IPEndPoint ResolvedEndPoint,
+        bool PreservesHostname) : IEquatable<ResolvedDnsCandidate>;
 }

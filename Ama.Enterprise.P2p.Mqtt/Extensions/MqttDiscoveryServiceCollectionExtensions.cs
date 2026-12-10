@@ -2,6 +2,7 @@ namespace Ama.Enterprise.P2p.Mqtt.Extensions;
 
 using System;
 using Ama.CRDT.Extensions;
+using Ama.CRDT.Services.Pooling;
 using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.P2p.Extensions;
 using Ama.Enterprise.P2p.Models.Core;
@@ -45,29 +46,26 @@ public static class MqttDiscoveryServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(configureOptions);
 
+        var meshId = CrdtStringPool.Shared.GetOrAdd(builder.MeshId);
         var tracker = P2pMeshRegistrationTracker.GetOrCreate(builder.Services);
-        if (!tracker.TryRegister(builder.MeshId + "_MqttDiscovery", configureOptions))
+        if (!tracker.TryRegister(CrdtStringPool.Shared.GetOrAdd(meshId + "_MqttDiscovery"), configureOptions))
         {
             return builder;
         }
 
-        builder.Services.Configure(builder.MeshId, configureOptions);
+        builder.Services.Configure(meshId, configureOptions);
 
         ServiceCollectionExtensions.TryAddMqttSerialization(builder.Services);
         TryAddMqttDiscoverySerialization(builder.Services);
 
-        builder.Services.AddKeyedSingleton<IPeerDiscovery>(builder.MeshId, (sp, key) =>
+        builder.Services.AddKeyedSingleton<IPeerDiscovery>(meshId, (sp, key) =>
             new MqttPeerDiscovery(
-                (string)key!,
+                CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<MqttDiscoveryOptions>>(),
                 sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
-                sp.GetRequiredKeyedService<PeerEndpoint>(key),
-                sp.GetRequiredKeyedService<IPeerHandshaker>(key),
+                sp.GetRequiredKeyedService<IPeerHandshakeCoordinator>(key),
                 sp.GetRequiredService<ILogger<MqttPeerDiscovery>>(),
-                sp.GetRequiredService<IPeerRegistry>(),
-                sp.GetRequiredService<ICrdtSerializer>(),
-                sp.GetRequiredKeyedService<IPeerAuthenticator>(key),
-                sp.GetRequiredKeyedService<IFailureDetector>(key)));
+                sp.GetRequiredService<ICrdtSerializer>()));
 
         return builder;
     }
@@ -86,20 +84,21 @@ public static class MqttDiscoveryServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(configureOptions);
 
+        var meshId = CrdtStringPool.Shared.GetOrAdd(builder.MeshId);
         var tracker = P2pMeshRegistrationTracker.GetOrCreate(builder.Services);
-        if (!tracker.TryRegister(builder.MeshId + "_MqttHandshaker", configureOptions))
+        if (!tracker.TryRegister(CrdtStringPool.Shared.GetOrAdd(meshId + "_MqttHandshaker"), configureOptions))
         {
             return builder;
         }
 
-        builder.Services.Configure(builder.MeshId, configureOptions);
+        builder.Services.Configure(meshId, configureOptions);
 
         ServiceCollectionExtensions.TryAddMqttSerialization(builder.Services);
         TryAddMqttDiscoverySerialization(builder.Services);
 
-        builder.Services.AddKeyedSingleton<IPeerHandshaker>(builder.MeshId, (sp, key) =>
+        builder.Services.AddKeyedSingleton<IPeerHandshaker>(meshId, (sp, key) =>
             new MqttPeerHandshaker(
-                (string)key!,
+                CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<MqttHandshakeOptions>>(),
                 sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
                 sp.GetRequiredKeyedService<PeerEndpoint>(key),

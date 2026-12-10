@@ -156,6 +156,65 @@ public sealed class UdpPeerDiscoveryIntegrationTests(ITestOutputHelper testOutpu
         await Task.WhenAll(stopTasks);
     }
 
+    [IntegrationFact]
+    public async Task StaticPeerDiscovery_WithUdpPeerHandshaker_ShouldDiscoverPeersAndRegisterBidirectionally()
+    {
+        using var cancellationSource = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var meshId = $"static-udp-{Guid.NewGuid():N}";
+        var nodeIdA = Guid.NewGuid();
+        var nodeIdB = Guid.NewGuid();
+        var nodeIdC = Guid.NewGuid();
+
+        var tcpPortA = resourceManager.GetNextPort();
+        var tcpPortB = resourceManager.GetNextPort();
+        var tcpPortC = resourceManager.GetNextPort();
+
+        var handshakePortA = resourceManager.GetNextPort();
+        var handshakePortB = resourceManager.GetNextPort();
+        var handshakePortC = resourceManager.GetNextPort();
+
+        var staticTargets = new[]
+        {
+            $"udp://127.0.0.1:{handshakePortA}",
+            $"udp://127.0.0.1:{handshakePortB}",
+            $"127.0.0.1:{handshakePortC}"
+        };
+
+        var nodeA = CreateStaticUdpNode(meshId, nodeIdA, tcpPortA, handshakePortA, staticTargets);
+        var nodeB = CreateStaticUdpNode(meshId, nodeIdB, tcpPortB, handshakePortB, Array.Empty<string>());
+        var nodeC = CreateStaticUdpNode(meshId, nodeIdC, tcpPortC, handshakePortC, Array.Empty<string>());
+
+        await StartAllHostedServicesAsync(nodeB.HostedServices, cancellationSource.Token);
+        await StartAllHostedServicesAsync(nodeC.HostedServices, cancellationSource.Token);
+        await StartAllHostedServicesAsync(nodeA.HostedServices, cancellationSource.Token);
+
+        try
+        {
+            var handshakerA = nodeA.Provider.GetRequiredKeyedService<IPeerHandshaker>(meshId);
+            handshakerA.LocalHandshakeAddress.ShouldBe(HandshakeAddress.Parse($"udp://127.0.0.1:{handshakePortA}"));
+
+            var discoveryA = nodeA.Provider.GetRequiredKeyedService<IPeerDiscovery>(meshId);
+            var discoveredPeers = (await discoveryA.DiscoverPeersAsync(cancellationSource.Token)).ToList();
+
+            discoveredPeers.Count.ShouldBe(2);
+            discoveredPeers.ShouldContain(p => p.Id.Value == nodeIdB && p.Endpoint is TcpPeerEndpoint && ((TcpPeerEndpoint)p.Endpoint).Port == tcpPortB);
+            discoveredPeers.ShouldContain(p => p.Id.Value == nodeIdC && p.Endpoint is TcpPeerEndpoint && ((TcpPeerEndpoint)p.Endpoint).Port == tcpPortC);
+            discoveredPeers.ShouldNotContain(p => p.Id.Value == nodeIdA);
+
+            var registryB = nodeB.Provider.GetRequiredService<IPeerRegistry>();
+            var registryC = nodeC.Provider.GetRequiredService<IPeerRegistry>();
+            (await registryB.GetAllPeersAsync(meshId, cancellationSource.Token)).ShouldContain(p => p.Id.Value == nodeIdA);
+            (await registryC.GetAllPeersAsync(meshId, cancellationSource.Token)).ShouldContain(p => p.Id.Value == nodeIdA);
+        }
+        finally
+        {
+            await StopAllHostedServicesAsync(nodeA.HostedServices, cancellationSource.Token);
+            await StopAllHostedServicesAsync(nodeB.HostedServices, cancellationSource.Token);
+            await StopAllHostedServicesAsync(nodeC.HostedServices, cancellationSource.Token);
+        }
+    }
+
     public void Dispose()
     {
         foreach (var provider in serviceProviders)
@@ -277,6 +336,58 @@ public sealed class UdpPeerDiscoveryIntegrationTests(ITestOutputHelper testOutpu
 
         services.AddKeyedSingleton<IFailureDetector>(mesh2Id, (sp, key) => new TimeBasedFailureDetector((string)key!, sp.GetRequiredService<IOptionsMonitor<FailureDetectorOptions>>(), sp.GetRequiredService<ILogger<TimeBasedFailureDetector>>()));
         services.AddKeyedSingleton<IPeerAuthenticator>(mesh2Id, (sp, key) => new PassThroughPeerAuthenticator((string)key!, sp.GetRequiredService<ILogger<PassThroughPeerAuthenticator>>()));
+
+        var provider = services.BuildServiceProvider();
+        serviceProviders.Add(provider);
+
+        var hostedServices = provider.GetServices<IHostedService>().ToList();
+
+        return new MultiMeshTestNode(provider, hostedServices);
+    }
+
+    private MultiMeshTestNode CreateStaticUdpNode(
+        string meshId,
+        Guid peerId,
+        int listenPort,
+        int handshakeListenPort,
+        IEnumerable<string> targets)
+    {
+        var services = new ServiceCollection();
+
+        services.AddCrdt();
+
+        services.AddLogging(builder =>
+        {
+            builder.AddXunit(testOutputHelper);
+            builder.SetMinimumLevel(LogLevel.Trace);
+        });
+
+        var meshBuilder = services.AddP2pMesh(meshId, nodeOptions =>
+            {
+                nodeOptions.LocalPeerId = peerId;
+            })
+            .AddGossipNetwork()
+            .AddTcpTransport(opts =>
+            {
+                opts.ListenPort = listenPort;
+                opts.ListenHost = "127.0.0.1";
+            })
+            .AddUdpPeerHandshake(options =>
+            {
+                options.ListenPort = handshakeListenPort;
+                options.AdvertisedHost = "127.0.0.1";
+                options.HandshakeTimeout = TimeSpan.FromSeconds(5);
+            });
+
+        if (targets.Any())
+        {
+            meshBuilder.AddStaticPeerDiscovery(options =>
+            {
+                options.AddTargets(targets);
+                options.DiscoveryInterval = TimeSpan.FromSeconds(30);
+                options.DiscoveryTimeout = TimeSpan.FromSeconds(5);
+            });
+        }
 
         var provider = services.BuildServiceProvider();
         serviceProviders.Add(provider);

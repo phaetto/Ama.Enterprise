@@ -13,6 +13,20 @@ public sealed record AspNetCoreHandshakeOptions
     public AspNetCoreHostingMode HostingMode { get; set; } = AspNetCoreHostingMode.Standalone;
 
     /// <summary>
+    /// Gets or sets an optional full public URL advertised by this node for incoming handshakes
+    /// (for example, <c>"https://node-a.example.com"</c> or <c>"https://node-a.example.com:8443/custom-handshake"</c>).
+    /// When set, this takes precedence over <see cref="AdvertisedHost"/> and <see cref="AdvertisedHandshakePort"/>.
+    /// </summary>
+    public string? AdvertisedAddress { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional hostname or IP address advertised to remote peers for incoming handshakes.
+    /// When <see langword="null"/> or whitespace (and <see cref="AdvertisedAddress"/> is not set),
+    /// <c>0.0.0.0</c> is advertised so LAN/multicast peers can substitute the observed packet source IP.
+    /// </summary>
+    public string? AdvertisedHost { get; set; }
+
+    /// <summary>
     /// Gets or sets the port advertised to remote peers for incoming peer handshakes.
     /// </summary>
     public int AdvertisedHandshakePort { get; set; } = 8081;

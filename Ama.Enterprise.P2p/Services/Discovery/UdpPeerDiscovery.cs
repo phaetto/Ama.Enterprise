@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using Ama.CRDT.Services.Pooling;
 using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Models.Discovery;
@@ -16,20 +17,16 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Implementation of IPeerDiscovery acting as Phase 1, using UDP multicast natively explicitly decoupled from orchestration polling dynamically safely efficiently explicitly mapped natively globally.
+/// <see cref="IPeerDiscovery"/> implementation that uses UDP multicast for Phase 1 peer discovery
+/// and delegates Phase 2 handshaking and authentication to <see cref="IPeerHandshakeCoordinator"/>.
 /// </summary>
 public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
 {
     private readonly string meshId;
     private readonly IOptionsMonitor<UdpDiscoveryOptions> discoveryOptionsMonitor;
-    private readonly IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor;
-    private readonly PeerEndpoint localEndpoint;
-    private readonly IPeerHandshaker handshaker;
+    private readonly IPeerHandshakeCoordinator handshakeCoordinator;
     private readonly ILogger<UdpPeerDiscovery> logger;
-    private readonly IPeerRegistry peerRegistry;
     private readonly ICrdtSerializer serializer;
-    private readonly IPeerAuthenticator authenticator;
-    private readonly IFailureDetector failureDetector;
 
     private UdpClient? listener;
     private CancellationTokenSource? backgroundTaskCancellationSource;
@@ -41,29 +38,33 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
     private readonly Counter<long> multicastsReceivedCounter;
     private readonly Counter<long> peersFoundCounter;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="UdpPeerDiscovery"/> class.
+    /// </summary>
+    /// <param name="meshId">The identifier of the mesh this discovery service belongs to.</param>
+    /// <param name="discoveryOptionsMonitor">The monitor providing UDP discovery options.</param>
+    /// <param name="handshakeCoordinator">The coordinator used to execute Phase 2 handshakes.</param>
+    /// <param name="logger">The logger instance.</param>
+    /// <param name="serializer">The serializer used for multicast discovery messages.</param>
+    /// <param name="meterFactory">Optional meter factory for OpenTelemetry metrics.</param>
     public UdpPeerDiscovery(
         string meshId,
         IOptionsMonitor<UdpDiscoveryOptions> discoveryOptionsMonitor,
-        IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor,
-        PeerEndpoint localEndpoint,
-        IPeerHandshaker handshaker,
+        IPeerHandshakeCoordinator handshakeCoordinator,
         ILogger<UdpPeerDiscovery> logger,
-        IPeerRegistry peerRegistry,
         ICrdtSerializer serializer,
-        IPeerAuthenticator authenticator,
-        IFailureDetector failureDetector,
         IMeterFactory? meterFactory = null)
     {
-        this.meshId = meshId ?? throw new ArgumentNullException(nameof(meshId));
+        if (string.IsNullOrWhiteSpace(meshId))
+        {
+            throw new ArgumentException("Mesh ID cannot be null or whitespace.", nameof(meshId));
+        }
+
+        this.meshId = CrdtStringPool.Shared.GetOrAdd(meshId);
         this.discoveryOptionsMonitor = discoveryOptionsMonitor ?? throw new ArgumentNullException(nameof(discoveryOptionsMonitor));
-        this.nodeOptionsMonitor = nodeOptionsMonitor ?? throw new ArgumentNullException(nameof(nodeOptionsMonitor));
-        this.localEndpoint = localEndpoint ?? throw new ArgumentNullException(nameof(localEndpoint));
-        this.handshaker = handshaker ?? throw new ArgumentNullException(nameof(handshaker));
+        this.handshakeCoordinator = handshakeCoordinator ?? throw new ArgumentNullException(nameof(handshakeCoordinator));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        this.peerRegistry = peerRegistry ?? throw new ArgumentNullException(nameof(peerRegistry));
         this.serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
-        this.authenticator = authenticator ?? throw new ArgumentNullException(nameof(authenticator));
-        this.failureDetector = failureDetector ?? throw new ArgumentNullException(nameof(failureDetector));
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.UdpPeerDiscovery") ?? new Meter("Ama.Enterprise.P2p.UdpPeerDiscovery");
         this.multicastsSentCounter = this.meter.CreateCounter<long>("p2p.discovery.udp.multicasts_sent", "multicasts", "Total UDP multicasts sent");
@@ -95,7 +96,7 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
         listenTask = ListenLoopAsync(backgroundTaskCancellationSource.Token);
 
         logger.LogInformation(
-            "[{MeshId}] UDP Peer Discovery started passive listening natively on multicast group {Address}:{Port}",
+            "[{MeshId}] UDP Peer Discovery started passive listening on multicast group {Address}:{Port}.",
             meshId,
             options.MulticastAddress,
             options.MulticastPort);
@@ -119,7 +120,9 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
             {
                 await listenTask.ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException)
+            {
+            }
         }
 
         listener?.Close();
@@ -132,7 +135,6 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
 
         var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
         var options = discoveryOptionsMonitor.Get(meshId);
-        var nodeOptions = nodeOptionsMonitor.Get(meshId);
         var discoveredPeers = new ConcurrentBag<PeerNode>();
 
         var targetAddress = IPAddress.Parse(options.MulticastAddress);
@@ -142,10 +144,11 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
         client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
         client.Client.Bind(new IPEndPoint(addressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
 
+        var localHandshakeAddress = handshakeCoordinator.LocalHandshakeAddress;
         var discoveryPayload = new UdpDiscoveryMessage
         {
             MeshId = meshId,
-            HandshakePort = handshaker.LocalHandshakePort
+            HandshakeAddress = localHandshakeAddress.Value
         };
 
         var requestBytes = serializer.SerializeToBytes(discoveryPayload);
@@ -157,7 +160,7 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
         using var receiveTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         receiveTimeoutCts.CancelAfter(options.DiscoveryTimeout);
 
-        var localNode = new PeerNode(new PeerId(nodeOptions.LocalPeerId), localEndpoint);
+        var seenAddresses = new HashSet<HandshakeAddress>();
         var handshakeTasks = new List<Task>();
 
         try
@@ -170,45 +173,25 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
                 {
                     var pong = serializer.DeserializeFromBytes<UdpDiscoveryMessage>(result.Buffer);
 
-                    if (pong.MeshId == meshId)
+                    if (!string.Equals(pong.MeshId, meshId, StringComparison.Ordinal))
                     {
-                        var remoteIp = result.RemoteEndPoint.Address;
-                        var remotePort = pong.HandshakePort;
+                        continue;
+                    }
 
-                        if (remotePort == handshaker.LocalHandshakePort &&
-                            (IPAddress.IsLoopback(remoteIp) || remoteIp.Equals(IPAddress.Any) || remoteIp.Equals(IPAddress.IPv6Any)))
-                        {
-                            continue;
-                        }
+                    if (!HandshakeAddress.TryParse(pong.HandshakeAddress, out var advertisedAddress))
+                    {
+                        continue;
+                    }
 
-                        handshakeTasks.Add(Task.Run(async () =>
-                        {
-                            using var handshakeTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                            handshakeTimeoutCts.CancelAfter(options.DiscoveryTimeout);
+                    var resolvedAddress = advertisedAddress.WithFallbackHost(result.RemoteEndPoint.Address);
+                    if (IsSelfAddress(advertisedAddress, resolvedAddress, localHandshakeAddress, result.RemoteEndPoint.Address))
+                    {
+                        continue;
+                    }
 
-                            var endpoint = new IPEndPoint(remoteIp, remotePort);
-                            var localHandshakeData = await authenticator.GetLocalHandshakeDataAsync(handshakeTimeoutCts.Token).ConfigureAwait(false);
-                            var localPayload = new PeerHandshakePayload
-                            {
-                                Node = localNode,
-                                HandshakeData = localHandshakeData.ToArray()
-                            };
-
-                            var remotePayload = await handshaker.HandshakeAsync(localPayload, endpoint, handshakeTimeoutCts.Token).ConfigureAwait(false);
-
-                            if (!remotePayload.HasValue || remotePayload.Value.Node.Id.Value == nodeOptions.LocalPeerId || remotePayload.Value.Node.Id.Value == Guid.Empty)
-                            {
-                                return;
-                            }
-
-                            var isAuthenticated = await authenticator.AuthenticateAsync(remotePayload.Value.Node, remotePayload.Value.HandshakeData, handshakeTimeoutCts.Token).ConfigureAwait(false);
-
-                            if (isAuthenticated)
-                            {
-                                await failureDetector.RecordHeartbeatAsync(remotePayload.Value.Node.Id, handshakeTimeoutCts.Token).ConfigureAwait(false);
-                                discoveredPeers.Add(remotePayload.Value.Node);
-                            }
-                        }, cancellationToken));
+                    if (seenAddresses.Add(resolvedAddress))
+                    {
+                        handshakeTasks.Add(PerformHandshakeAsync(resolvedAddress, options.DiscoveryTimeout, discoveredPeers, cancellationToken));
                     }
                 }
                 catch (Exception ex)
@@ -217,7 +200,9 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
                 }
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException)
+        {
+        }
 
         if (handshakeTasks.Count > 0)
         {
@@ -225,7 +210,9 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
             {
                 await Task.WhenAll(handshakeTasks).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException)
+            {
+            }
         }
 
         peersFoundCounter.Add(discoveredPeers.Count, tags);
@@ -249,8 +236,11 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
 
     private async Task ListenLoopAsync(CancellationToken token)
     {
-        if (listener is null) return;
-        var nodeOptions = nodeOptionsMonitor.Get(meshId);
+        if (listener is null)
+        {
+            return;
+        }
+
         var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
 
         try
@@ -263,58 +253,54 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
                 {
                     var ping = serializer.DeserializeFromBytes<UdpDiscoveryMessage>(result.Buffer);
 
-                    if (ping.MeshId == meshId)
+                    if (!string.Equals(ping.MeshId, meshId, StringComparison.Ordinal))
                     {
-                        multicastsReceivedCounter.Add(1, tags);
-
-                        var pong = new UdpDiscoveryMessage
-                        {
-                            MeshId = meshId,
-                            HandshakePort = handshaker.LocalHandshakePort
-                        };
-
-                        var responseBytes = serializer.SerializeToBytes(pong);
-                        await listener.SendAsync(responseBytes, responseBytes.Length, result.RemoteEndPoint).ConfigureAwait(false);
-
-                        _ = Task.Run(async () =>
-                        {
-                            try
-                            {
-                                var options = discoveryOptionsMonitor.Get(meshId);
-                                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                                timeoutCts.CancelAfter(options.DiscoveryTimeout);
-
-                                var remoteIp = result.RemoteEndPoint.Address;
-                                var endpoint = new IPEndPoint(remoteIp, ping.HandshakePort);
-                                var localNode = new PeerNode(new PeerId(nodeOptions.LocalPeerId), localEndpoint);
-
-                                var localHandshakeData = await authenticator.GetLocalHandshakeDataAsync(timeoutCts.Token).ConfigureAwait(false);
-                                var localPayload = new PeerHandshakePayload
-                                {
-                                    Node = localNode,
-                                    HandshakeData = localHandshakeData.ToArray()
-                                };
-
-                                var remotePayload = await handshaker.HandshakeAsync(localPayload, endpoint, timeoutCts.Token).ConfigureAwait(false);
-
-                                if (remotePayload.HasValue && remotePayload.Value.Node.Id.Value != nodeOptions.LocalPeerId && remotePayload.Value.Node.Id.Value != Guid.Empty)
-                                {
-                                    var isAuthenticated = await authenticator.AuthenticateAsync(remotePayload.Value.Node, remotePayload.Value.HandshakeData, timeoutCts.Token).ConfigureAwait(false);
-
-                                    if (isAuthenticated)
-                                    {
-                                        await failureDetector.RecordHeartbeatAsync(remotePayload.Value.Node.Id, timeoutCts.Token).ConfigureAwait(false);
-                                        await peerRegistry.AddOrUpdatePeerAsync(meshId, remotePayload.Value.Node, PeerStatus.Active, timeoutCts.Token).ConfigureAwait(false);
-                                    }
-                                }
-                            }
-                            catch (OperationCanceledException) { }
-                            catch (Exception ex)
-                            {
-                                logger.LogTrace(ex, "[{MeshId}] Failed to process active reverse handshake.", meshId);
-                            }
-                        }, token);
+                        continue;
                     }
+
+                    multicastsReceivedCounter.Add(1, tags);
+
+                    var localHandshakeAddress = handshakeCoordinator.LocalHandshakeAddress;
+                    var pong = new UdpDiscoveryMessage
+                    {
+                        MeshId = meshId,
+                        HandshakeAddress = localHandshakeAddress.Value
+                    };
+
+                    var responseBytes = serializer.SerializeToBytes(pong);
+                    await listener.SendAsync(responseBytes, responseBytes.Length, result.RemoteEndPoint).ConfigureAwait(false);
+
+                    if (!HandshakeAddress.TryParse(ping.HandshakeAddress, out var advertisedPingAddress))
+                    {
+                        continue;
+                    }
+
+                    var resolvedPingAddress = advertisedPingAddress.WithFallbackHost(result.RemoteEndPoint.Address);
+                    if (IsSelfAddress(advertisedPingAddress, resolvedPingAddress, localHandshakeAddress, result.RemoteEndPoint.Address))
+                    {
+                        continue;
+                    }
+
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            var options = discoveryOptionsMonitor.Get(meshId);
+                            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                            timeoutCts.CancelAfter(options.DiscoveryTimeout);
+
+                            await handshakeCoordinator
+                                .HandshakeAsync(resolvedPingAddress, registerPeer: true, timeoutCts.Token)
+                                .ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogTrace(ex, "[{MeshId}] Failed to process active reverse handshake for {TargetAddress}.", meshId, resolvedPingAddress);
+                        }
+                    }, token);
                 }
                 catch (Exception ex)
                 {
@@ -322,10 +308,71 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
                 }
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException)
+        {
+        }
         catch (SocketException ex)
         {
             logger.LogDebug(ex, "[{MeshId}] UDP multicast listener socket exception.", meshId);
         }
+    }
+
+    private async Task PerformHandshakeAsync(
+        HandshakeAddress targetAddress,
+        TimeSpan timeout,
+        ConcurrentBag<PeerNode> discoveredPeers,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var handshakeTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            handshakeTimeoutCts.CancelAfter(timeout);
+
+            var discoveredPeer = await handshakeCoordinator
+                .HandshakeAsync(targetAddress, registerPeer: false, handshakeTimeoutCts.Token)
+                .ConfigureAwait(false);
+
+            if (discoveredPeer.HasValue)
+            {
+                discoveredPeers.Add(discoveredPeer.Value);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            logger.LogTrace(ex, "[{MeshId}] UDP discovery handshake failed for {TargetAddress}.", meshId, targetAddress);
+        }
+    }
+
+    private static bool IsSelfAddress(
+        HandshakeAddress advertisedAddress,
+        HandshakeAddress resolvedAddress,
+        HandshakeAddress localAddress,
+        IPAddress observedRemoteIp)
+    {
+        if (localAddress.IsEmpty)
+        {
+            return false;
+        }
+
+        if (resolvedAddress.Equals(localAddress))
+        {
+            return true;
+        }
+
+        if (advertisedAddress.Equals(localAddress))
+        {
+            var normalizedIp = observedRemoteIp.IsIPv4MappedToIPv6
+                ? observedRemoteIp.MapToIPv4()
+                : observedRemoteIp;
+
+            return IPAddress.IsLoopback(normalizedIp) ||
+                   normalizedIp.Equals(IPAddress.Any) ||
+                   normalizedIp.Equals(IPAddress.IPv6Any);
+        }
+
+        return false;
     }
 }

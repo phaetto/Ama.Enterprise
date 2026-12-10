@@ -104,6 +104,17 @@ public static class ServiceCollectionExtensions
                 sp.GetRequiredService<IOptionsMonitor<FailureDetectorOptions>>(),
                 sp.GetRequiredService<ILogger<TimeBasedFailureDetector>>()));
         
+        services.TryAddKeyedSingleton<IPeerHandshakeCoordinator>(meshId, (sp, key) =>
+            new PeerHandshakeCoordinator(
+                CrdtStringPool.Shared.GetOrAdd((string)key!),
+                sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
+                sp.GetRequiredKeyedService<PeerEndpoint>(key),
+                sp.GetRequiredKeyedService<IPeerHandshaker>(key),
+                sp.GetRequiredKeyedService<IPeerAuthenticator>(key),
+                sp.GetRequiredKeyedService<IFailureDetector>(key),
+                sp.GetRequiredService<IPeerRegistry>(),
+                sp.GetRequiredService<ILogger<PeerHandshakeCoordinator>>()));
+
         services.AddKeyedSingleton<ITransportRouter>(meshId, (sp, key) =>
             new TransportRouter(sp.GetKeyedServices<ITransport>(key)));
 

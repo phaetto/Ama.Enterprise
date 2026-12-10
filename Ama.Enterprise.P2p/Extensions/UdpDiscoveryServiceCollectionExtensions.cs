@@ -45,14 +45,9 @@ public static class UdpDiscoveryServiceCollectionExtensions
             new UdpPeerDiscovery(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<UdpDiscoveryOptions>>(),
-                sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
-                sp.GetRequiredKeyedService<PeerEndpoint>(key),
-                sp.GetRequiredKeyedService<IPeerHandshaker>(key),
+                sp.GetRequiredKeyedService<IPeerHandshakeCoordinator>(key),
                 sp.GetRequiredService<ILogger<UdpPeerDiscovery>>(),
-                sp.GetRequiredService<IPeerRegistry>(),
                 sp.GetRequiredService<ICrdtSerializer>(),
-                sp.GetRequiredKeyedService<IPeerAuthenticator>(key),
-                sp.GetRequiredKeyedService<IFailureDetector>(key),
                 sp.GetService<IMeterFactory>()));
 
         return builder;

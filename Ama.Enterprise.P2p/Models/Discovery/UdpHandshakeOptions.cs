@@ -15,13 +15,19 @@ public sealed record UdpHandshakeOptions
     public int ListenPort { get; set; } = 8081;
 
     /// <summary>
+    /// Gets or sets an optional hostname or IP address advertised in <see cref="Services.Discovery.UdpPeerHandshaker.LocalHandshakeAddress"/>.
+    /// When <see langword="null"/> or whitespace, <c>0.0.0.0</c> is advertised so LAN/multicast peers can substitute the observed packet source IP.
+    /// </summary>
+    public string? AdvertisedHost { get; set; }
+
+    /// <summary>
     /// Gets or sets the timeout for individual node handshake attempts.
     /// </summary>
     public TimeSpan HandshakeTimeout
     {
         get => handshakeTimeout;
-        set => handshakeTimeout = value > TimeSpan.Zero 
-            ? value 
+        set => handshakeTimeout = value > TimeSpan.Zero
+            ? value
             : throw new ArgumentOutOfRangeException(nameof(value), "Handshake timeout must be strictly positive.");
     }
 }

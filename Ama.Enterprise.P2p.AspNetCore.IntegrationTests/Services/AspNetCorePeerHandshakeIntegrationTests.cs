@@ -71,8 +71,8 @@ public sealed class AspNetCorePeerHandshakeIntegrationTests : IClassFixture<Netw
             HandshakeData = Array.Empty<byte>()
         };
         
-        var endpointB = new IPEndPoint(IPAddress.Parse("127.0.0.1"), portB);
-        var discoveredNode = await nodeA.Handshaker.HandshakeAsync(localPayloadA, endpointB, cts.Token);
+        var bareTargetB = HandshakeAddress.Parse($"127.0.0.1:{portB}");
+        var discoveredNode = await nodeA.Handshaker.HandshakeAsync(localPayloadA, bareTargetB, cts.Token);
 
         // Assert
         discoveredNode.ShouldNotBeNull("Handshake failed to return a valid PeerNode.");
@@ -82,13 +82,18 @@ public sealed class AspNetCorePeerHandshakeIntegrationTests : IClassFixture<Netw
         var aspEndpoint = (AspNetCorePeerEndpoint)discoveredNode.Value.Node.Endpoint;
         aspEndpoint.Port.ShouldBe(portB);
 
+        var fullUrlTargetB = HandshakeAddress.Parse($"http://127.0.0.1:{portB}/ama-enterprise/p2p-handshake/{meshId}");
+        var discoveredViaFullUrl = await nodeA.Handshaker.HandshakeAsync(localPayloadA, fullUrlTargetB, cts.Token);
+        discoveredViaFullUrl.ShouldNotBeNull("Handshake using full HTTP URL failed.");
+        discoveredViaFullUrl.Value.Node.Id.ShouldBe(peerBId);
+
         testOutputHelper.WriteLine("Direct handshake completed successfully.");
     }
 
     [IntegrationFact]
     public async Task AspNetCorePeerHandshaker_DirectHandshake_Https_Succeeds()
     {
-        var (certPath, certPass) = GenerateTestCertificate();
+        var certInfo = GenerateTestCertificate();
         try
         {
             // Arrange
@@ -102,8 +107,8 @@ public sealed class AspNetCorePeerHandshakeIntegrationTests : IClassFixture<Netw
             var portB = resourceManager.GetNextPort();
 
             testOutputHelper.WriteLine("Initializing Nodes for Direct ASP.NET Core Standalone HTTPS Handshake...");
-            await using var nodeA = CreateTestNode(meshId, peerAId, portA, null, 0, true, certPath, certPass);
-            await using var nodeB = CreateTestNode(meshId, peerBId, portB, null, 0, true, certPath, certPass);
+            await using var nodeA = CreateTestNode(meshId, peerAId, portA, null, 0, true, certInfo.Path, certInfo.Password);
+            await using var nodeB = CreateTestNode(meshId, peerBId, portB, null, 0, true, certInfo.Path, certInfo.Password);
 
             // Act
             testOutputHelper.WriteLine("Starting ASP.NET Core Handshaker background services...");
@@ -121,8 +126,8 @@ public sealed class AspNetCorePeerHandshakeIntegrationTests : IClassFixture<Netw
                 Node = localNodeA,
                 HandshakeData = Array.Empty<byte>()
             };
-            var endpointB = new IPEndPoint(IPAddress.Parse("127.0.0.1"), portB);
-            var discoveredNode = await nodeA.Handshaker.HandshakeAsync(localPayloadA, endpointB, cts.Token);
+            var targetB = HandshakeAddress.Parse($"https://127.0.0.1:{portB}");
+            var discoveredNode = await nodeA.Handshaker.HandshakeAsync(localPayloadA, targetB, cts.Token);
 
             // Assert
             discoveredNode.ShouldNotBeNull("Handshake failed to return a valid PeerNode over HTTPS.");
@@ -136,7 +141,7 @@ public sealed class AspNetCorePeerHandshakeIntegrationTests : IClassFixture<Netw
         }
         finally
         {
-            if (File.Exists(certPath)) File.Delete(certPath);
+            if (File.Exists(certInfo.Path)) File.Delete(certInfo.Path);
         }
     }
 
@@ -176,8 +181,8 @@ public sealed class AspNetCorePeerHandshakeIntegrationTests : IClassFixture<Netw
             HandshakeData = Array.Empty<byte>()
         };
         
-        var endpointB = new IPEndPoint(IPAddress.Parse("127.0.0.1"), portB);
-        var discoveredNode = await handshakerA.HandshakeAsync(localPayloadA, endpointB, cts.Token);
+        var targetB = HandshakeAddress.Parse($"http://127.0.0.1:{portB}/test-handshake");
+        var discoveredNode = await handshakerA.HandshakeAsync(localPayloadA, targetB, cts.Token);
 
         // Assert
         discoveredNode.ShouldNotBeNull("Handshake failed to return a valid PeerNode.");
@@ -191,6 +196,41 @@ public sealed class AspNetCorePeerHandshakeIntegrationTests : IClassFixture<Netw
         
         await appA.StopAsync(cts.Token);
         await appB.StopAsync(cts.Token);
+    }
+
+    [IntegrationFact]
+    public async Task AspNetCorePeerHandshaker_UnauthenticatedCaller_IsRejectedAndNotRegistered()
+    {
+        // Arrange
+        var meshId = $"aspnetcore-unauth-{Guid.NewGuid():N}";
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var peerAId = new PeerId(Guid.NewGuid());
+        var peerBId = new PeerId(Guid.NewGuid());
+
+        var portA = resourceManager.GetNextPort();
+        var portB = resourceManager.GetNextPort();
+
+        await using var nodeA = CreateTestNode(meshId, peerAId, portA, null, 0);
+        await using var nodeB = CreateTestNode(meshId, peerBId, portB, null, 0, authenticator: new RejectAllPeerAuthenticator());
+
+        await nodeA.StartAsync(cts.Token);
+        await nodeB.StartAsync(cts.Token);
+        await Task.Delay(TimeSpan.FromMilliseconds(500), cts.Token);
+
+        var localPayloadA = new PeerHandshakePayload
+        {
+            Node = new PeerNode(peerAId, new AspNetCorePeerEndpoint("127.0.0.1", portA)),
+            HandshakeData = Array.Empty<byte>()
+        };
+
+        // Act
+        var result = await nodeA.Handshaker.HandshakeAsync(localPayloadA, HandshakeAddress.Parse($"http://127.0.0.1:{portB}"), cts.Token);
+
+        // Assert
+        result.ShouldBeNull("Unauthenticated handshake should be rejected with 403 Forbidden before returning local payload.");
+        var registeredOnB = await nodeB.Registry.GetAllPeersAsync(meshId, cts.Token);
+        registeredOnB.ShouldNotContain(p => p.Id.Equals(peerAId));
     }
 
     [IntegrationFact]
@@ -413,7 +453,16 @@ public sealed class AspNetCorePeerHandshakeIntegrationTests : IClassFixture<Netw
         mesh2Discovered.ShouldBeTrue("Nodes failed to discover each other on implicitly separated Mesh 2 securely.");
     }
 
-    private AspNetCoreTestNode CreateTestNode(string meshId, PeerId peerId, int listenPort, string? multicastGroup, int multicastPort, bool useHttps = false, string? certPath = null, string? certPass = null)
+    private AspNetCoreTestNode CreateTestNode(
+        string meshId,
+        PeerId peerId,
+        int listenPort,
+        string? multicastGroup,
+        int multicastPort,
+        bool useHttps = false,
+        string? certPath = null,
+        string? certPass = null,
+        IPeerAuthenticator? authenticator = null)
     {
         var services = new ServiceCollection();
 
@@ -452,6 +501,11 @@ public sealed class AspNetCorePeerHandshakeIntegrationTests : IClassFixture<Netw
             options.CertificateFilePath = certPath;
             options.CertificatePassword = certPass;
         });
+
+        if (authenticator is not null)
+        {
+            services.AddKeyedSingleton(meshId, authenticator);
+        }
 
         if (!string.IsNullOrEmpty(multicastGroup))
         {
@@ -585,7 +639,7 @@ public sealed class AspNetCorePeerHandshakeIntegrationTests : IClassFixture<Netw
         );
     }
 
-    private static (string Path, string Password) GenerateTestCertificate()
+    private static TestCertificateDto GenerateTestCertificate()
     {
         var password = Guid.NewGuid().ToString("N");
         using var rsa = RSA.Create(2048);
@@ -599,7 +653,22 @@ public sealed class AspNetCorePeerHandshakeIntegrationTests : IClassFixture<Netw
         var pfxBytes = cert.Export(X509ContentType.Pfx, password);
         var path = Path.GetTempFileName() + ".pfx";
         File.WriteAllBytes(path, pfxBytes);
-        return (path, password);
+        return new TestCertificateDto(path, password);
+    }
+
+    private readonly record struct TestCertificateDto(string Path, string Password);
+
+    private sealed class RejectAllPeerAuthenticator : IPeerAuthenticator
+    {
+        public Task<ReadOnlyMemory<byte>> GetLocalHandshakeDataAsync(CancellationToken cancellationToken)
+        {
+            return Task.FromResult(ReadOnlyMemory<byte>.Empty);
+        }
+
+        public Task<bool> AuthenticateAsync(PeerNode peer, ReadOnlyMemory<byte> handshakeData, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(false);
+        }
     }
 
     private sealed record AspNetCoreTestNode(

@@ -26,6 +26,10 @@ using Microsoft.Extensions.Logging;
 using Shouldly;
 using Xunit;
 
+/// <summary>
+/// Integration tests verifying protocol-agnostic <see cref="P2p.Services.Discovery.StaticPeerDiscovery"/>
+/// paired with <see cref="P2p.AspNetCore.Services.Discovery.AspNetCorePeerHandshaker"/> across Standalone and Integrated hosting modes.
+/// </summary>
 public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<NetworkResourceManager>
 {
     private readonly ITestOutputHelper testOutputHelper;
@@ -38,39 +42,34 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
     }
 
     [IntegrationFact]
-    public async Task AspNetCorePeerDiscovery_StandaloneMode_DiscoversAndRegistersPeer_Successfully()
+    public async Task StaticPeerDiscovery_WithAspNetCoreHandshaker_StandaloneMode_DiscoversAndRegistersPeer_Successfully()
     {
         // Arrange
-        var meshId = $"asp-disc-std-{Guid.NewGuid():N}";
+        var meshId = $"asp-static-std-{Guid.NewGuid():N}";
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
 
         var peerAId = new PeerId(Guid.NewGuid());
         var peerBId = new PeerId(Guid.NewGuid());
 
-        var portAHandshake = resourceManager.GetNextPort();
-        var portBHandshake = resourceManager.GetNextPort();
-        var portADiscovery = resourceManager.GetNextPort();
-        var portBDiscovery = resourceManager.GetNextPort();
+        var portA = resourceManager.GetNextPort();
+        var portB = resourceManager.GetNextPort();
 
         using var topologySemaphore = new SemaphoreSlim(0);
-        Action onTopologyChanged = () => 
+        Action onTopologyChanged = () =>
         {
             try { topologySemaphore.Release(); } catch { }
         };
 
-        testOutputHelper.WriteLine("Initializing Nodes for Standalone ASP.NET Core Discovery...");
-        await using var nodeA = CreateStandaloneNode(meshId, peerAId, portAHandshake, portADiscovery, "127.0.0.1", portBDiscovery, false, onTopologyChanged);
-        await using var nodeB = CreateStandaloneNode(meshId, peerBId, portBHandshake, portBDiscovery, "127.0.0.1", portADiscovery, false, onTopologyChanged);
+        testOutputHelper.WriteLine("Initializing Nodes for Standalone StaticPeerDiscovery + AspNetCorePeerHandshaker...");
+        await using var nodeA = CreateStandaloneNode(meshId, peerAId, portA, [$"http://127.0.0.1:{portB}"], onTopologyChanged);
+        await using var nodeB = CreateStandaloneNode(meshId, peerBId, portB, [$"http://127.0.0.1:{portA}"], onTopologyChanged);
 
         // Act
-        testOutputHelper.WriteLine("Starting P2P infrastructure spanning Standalone ASP.NET Core bounds...");
         await nodeA.StartAsync(cts.Token);
         await nodeB.StartAsync(cts.Token);
 
         // Assert
-        testOutputHelper.WriteLine("Waiting for isolated HTTP polling and subsequent Phase 2 handshakes to complete natively...");
-        
-        bool discovered = false;
+        var discovered = false;
         var timeoutTime = DateTime.UtcNow.AddSeconds(30);
 
         while (DateTime.UtcNow < timeoutTime && !cts.Token.IsCancellationRequested)
@@ -83,11 +82,8 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
 
             if (aDiscoveredB.Endpoint is not null && bDiscoveredA.Endpoint is not null)
             {
-                aDiscoveredB.Endpoint.ShouldBeOfType<AspNetCorePeerEndpoint>();
-                bDiscoveredA.Endpoint.ShouldBeOfType<AspNetCorePeerEndpoint>();
-
-                var bEndpoint = (AspNetCorePeerEndpoint)aDiscoveredB.Endpoint;
-                bEndpoint.Port.ShouldBe(portBHandshake);
+                aDiscoveredB.Endpoint.ShouldBeOfType<AspNetCorePeerEndpoint>().Port.ShouldBe(portB);
+                bDiscoveredA.Endpoint.ShouldBeOfType<AspNetCorePeerEndpoint>().Port.ShouldBe(portA);
 
                 discovered = true;
                 break;
@@ -96,46 +92,41 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
             await topologySemaphore.WaitAsync(TimeSpan.FromMilliseconds(500), cts.Token);
         }
 
-        discovered.ShouldBeTrue("Nodes failed to discover each other via Standalone ASP.NET Core polling and HTTP handshakes cleanly efficiently mapping topologies explicitly.");
+        discovered.ShouldBeTrue("Nodes failed to discover each other via StaticPeerDiscovery and Standalone AspNetCorePeerHandshaker.");
     }
 
     [IntegrationFact]
-    public async Task AspNetCorePeerDiscovery_StandaloneMode_Https_DiscoversAndRegistersPeer_Successfully()
+    public async Task StaticPeerDiscovery_WithAspNetCoreHandshaker_StandaloneMode_Https_DiscoversAndRegistersPeer_Successfully()
     {
-        var (certPath, certPass) = GenerateTestCertificate();
+        var certInfo = GenerateTestCertificate();
         try
         {
             // Arrange
-            var meshId = $"asp-disc-std-https-{Guid.NewGuid():N}";
+            var meshId = $"asp-static-std-https-{Guid.NewGuid():N}";
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
 
             var peerAId = new PeerId(Guid.NewGuid());
             var peerBId = new PeerId(Guid.NewGuid());
 
-            var portAHandshake = resourceManager.GetNextPort();
-            var portBHandshake = resourceManager.GetNextPort();
-            var portADiscovery = resourceManager.GetNextPort();
-            var portBDiscovery = resourceManager.GetNextPort();
+            var portA = resourceManager.GetNextPort();
+            var portB = resourceManager.GetNextPort();
 
             using var topologySemaphore = new SemaphoreSlim(0);
-            Action onTopologyChanged = () => 
+            Action onTopologyChanged = () =>
             {
                 try { topologySemaphore.Release(); } catch { }
             };
 
-            testOutputHelper.WriteLine("Initializing Nodes for Standalone ASP.NET Core HTTPS Discovery...");
-            await using var nodeA = CreateStandaloneNode(meshId, peerAId, portAHandshake, portADiscovery, "127.0.0.1", portBDiscovery, true, onTopologyChanged, true, certPath, certPass);
-            await using var nodeB = CreateStandaloneNode(meshId, peerBId, portBHandshake, portBDiscovery, "127.0.0.1", portADiscovery, true, onTopologyChanged, true, certPath, certPass);
+            testOutputHelper.WriteLine("Initializing Nodes for Standalone HTTPS StaticPeerDiscovery + AspNetCorePeerHandshaker...");
+            await using var nodeA = CreateStandaloneNode(meshId, peerAId, portA, [$"https://127.0.0.1:{portB}"], onTopologyChanged, useHttps: true, certInfo.Path, certInfo.Password);
+            await using var nodeB = CreateStandaloneNode(meshId, peerBId, portB, [$"https://127.0.0.1:{portA}"], onTopologyChanged, useHttps: true, certInfo.Path, certInfo.Password);
 
             // Act
-            testOutputHelper.WriteLine("Starting P2P infrastructure spanning Standalone ASP.NET Core HTTPS bounds...");
             await nodeA.StartAsync(cts.Token);
             await nodeB.StartAsync(cts.Token);
 
             // Assert
-            testOutputHelper.WriteLine("Waiting for isolated HTTPS polling and subsequent Phase 2 handshakes to complete natively...");
-            
-            bool discovered = false;
+            var discovered = false;
             var timeoutTime = DateTime.UtcNow.AddSeconds(30);
 
             while (DateTime.UtcNow < timeoutTime && !cts.Token.IsCancellationRequested)
@@ -148,11 +139,8 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
 
                 if (aDiscoveredB.Endpoint is not null && bDiscoveredA.Endpoint is not null)
                 {
-                    aDiscoveredB.Endpoint.ShouldBeOfType<AspNetCorePeerEndpoint>();
-                    bDiscoveredA.Endpoint.ShouldBeOfType<AspNetCorePeerEndpoint>();
-
-                    var bEndpoint = (AspNetCorePeerEndpoint)aDiscoveredB.Endpoint;
-                    bEndpoint.Port.ShouldBe(portBHandshake);
+                    aDiscoveredB.Endpoint.ShouldBeOfType<AspNetCorePeerEndpoint>().Port.ShouldBe(portB);
+                    bDiscoveredA.Endpoint.ShouldBeOfType<AspNetCorePeerEndpoint>().Port.ShouldBe(portA);
 
                     discovered = true;
                     break;
@@ -161,19 +149,19 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
                 await topologySemaphore.WaitAsync(TimeSpan.FromMilliseconds(500), cts.Token);
             }
 
-            discovered.ShouldBeTrue("Nodes failed to discover each other via Standalone ASP.NET Core HTTPS polling explicitly mapping topologies securely.");
+            discovered.ShouldBeTrue("Nodes failed to discover each other over HTTPS via StaticPeerDiscovery and Standalone AspNetCorePeerHandshaker.");
         }
         finally
         {
-            if (File.Exists(certPath)) File.Delete(certPath);
+            if (File.Exists(certInfo.Path)) File.Delete(certInfo.Path);
         }
     }
 
     [IntegrationFact]
-    public async Task AspNetCorePeerDiscovery_IntegratedMode_DiscoversAndRegistersPeer_Successfully()
+    public async Task StaticPeerDiscovery_WithAspNetCoreHandshaker_IntegratedMode_DiscoversAndRegistersPeer_Successfully()
     {
         // Arrange
-        var meshId = $"asp-disc-int-{Guid.NewGuid():N}";
+        var meshId = $"asp-static-int-{Guid.NewGuid():N}";
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
 
         var peerAId = new PeerId(Guid.NewGuid());
@@ -183,24 +171,21 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
         var portB = resourceManager.GetNextPort();
 
         using var topologySemaphore = new SemaphoreSlim(0);
-        Action onTopologyChanged = () => 
+        Action onTopologyChanged = () =>
         {
             try { topologySemaphore.Release(); } catch { }
         };
 
-        testOutputHelper.WriteLine("Initializing WebApplications for Integrated ASP.NET Core Discovery...");
-        await using var appA = CreateIntegratedTestNode(meshId, peerAId, portA, "127.0.0.1", portB, false, onTopologyChanged);
-        await using var appB = CreateIntegratedTestNode(meshId, peerBId, portB, "127.0.0.1", portA, false, onTopologyChanged);
+        testOutputHelper.WriteLine("Initializing Integrated WebApplications using MapP2pMeshHandshakes...");
+        await using var appA = CreateIntegratedNode(meshId, peerAId, portA, [$"http://127.0.0.1:{portB}/test-handshake"], "/test-handshake", onTopologyChanged);
+        await using var appB = CreateIntegratedNode(meshId, peerBId, portB, [$"http://127.0.0.1:{portA}/test-handshake"], "/test-handshake", onTopologyChanged);
 
         // Act
-        testOutputHelper.WriteLine("Starting Integrated ASP.NET Core applications spanning single-port bindings...");
         await appA.StartAsync(cts.Token);
         await appB.StartAsync(cts.Token);
 
         // Assert
-        testOutputHelper.WriteLine("Waiting for HTTP polling routes to hit mapping constraints natively...");
-        
-        bool discovered = false;
+        var discovered = false;
         var timeoutTime = DateTime.UtcNow.AddSeconds(30);
 
         var registryA = appA.Services.GetRequiredService<IPeerRegistry>();
@@ -216,8 +201,8 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
 
             if (aDiscoveredB.Endpoint is not null && bDiscoveredA.Endpoint is not null)
             {
-                var bEndpoint = (AspNetCorePeerEndpoint)aDiscoveredB.Endpoint;
-                bEndpoint.Port.ShouldBe(portB);
+                aDiscoveredB.Endpoint.ShouldBeOfType<AspNetCorePeerEndpoint>().Port.ShouldBe(portB);
+                bDiscoveredA.Endpoint.ShouldBeOfType<AspNetCorePeerEndpoint>().Port.ShouldBe(portA);
 
                 discovered = true;
                 break;
@@ -226,17 +211,17 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
             await topologySemaphore.WaitAsync(TimeSpan.FromMilliseconds(500), cts.Token);
         }
 
-        discovered.ShouldBeTrue("Nodes failed to discover each other natively evaluating Kestrel shared routing pipelines efficiently reliably.");
-        
+        discovered.ShouldBeTrue("Nodes failed to discover each other in Integrated mode using MapP2pMeshHandshakes.");
+
         await appA.StopAsync(cts.Token);
         await appB.StopAsync(cts.Token);
     }
 
     [IntegrationFact]
-    public async Task AspNetCorePeerDiscovery_IntegratedMode_MultipleTargets_DiscoversAllPeersAndIgnoresSelfAndUnreachable_Successfully()
+    public async Task StaticPeerDiscovery_WithAspNetCoreHandshaker_IntegratedMode_MultipleTargets_DiscoversAllPeersAndIgnoresSelfAndUnreachable_Successfully()
     {
         // Arrange
-        var meshId = $"asp-disc-multi-{Guid.NewGuid():N}";
+        var meshId = $"asp-static-multi-{Guid.NewGuid():N}";
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
 
         var peerAId = new PeerId(Guid.NewGuid());
@@ -250,10 +235,10 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
 
         var sharedTargets = new[]
         {
-            $"http://127.0.0.1:{portA}/test-discovery",
-            $"http://127.0.0.1:{portB}/test-discovery",
-            $"http://127.0.0.1:{portC}/test-discovery",
-            $"http://127.0.0.1:{deadPort}/test-discovery"
+            $"http://127.0.0.1:{portA}/test-handshake",
+            $"http://127.0.0.1:{portB}/test-handshake",
+            $"http://127.0.0.1:{portC}/test-handshake",
+            $"http://127.0.0.1:{deadPort}/test-handshake"
         };
 
         using var topologySemaphore = new SemaphoreSlim(0);
@@ -262,10 +247,10 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
             try { topologySemaphore.Release(); } catch { }
         };
 
-        testOutputHelper.WriteLine("Initializing 3 Integrated ASP.NET Core nodes sharing a multi-target URL list...");
-        await using var appA = CreateIntegratedMultiTargetTestNode(meshId, peerAId, portA, sharedTargets, onTopologyChanged);
-        await using var appB = CreateIntegratedMultiTargetTestNode(meshId, peerBId, portB, sharedTargets, onTopologyChanged);
-        await using var appC = CreateIntegratedMultiTargetTestNode(meshId, peerCId, portC, sharedTargets, onTopologyChanged);
+        testOutputHelper.WriteLine("Initializing 3 Integrated ASP.NET Core nodes sharing a StaticPeerDiscovery target URL list...");
+        await using var appA = CreateIntegratedNode(meshId, peerAId, portA, sharedTargets, "/test-handshake", onTopologyChanged);
+        await using var appB = CreateIntegratedNode(meshId, peerBId, portB, sharedTargets, "/test-handshake", onTopologyChanged);
+        await using var appC = CreateIntegratedNode(meshId, peerCId, portC, sharedTargets, "/test-handshake", onTopologyChanged);
 
         // Act
         await appA.StartAsync(cts.Token);
@@ -299,7 +284,7 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
             await topologySemaphore.WaitAsync(TimeSpan.FromMilliseconds(500), cts.Token);
         }
 
-        allConverged.ShouldBeTrue("All 3 nodes should discover each other via multi-target URLs while ignoring themselves and unreachable targets.");
+        allConverged.ShouldBeTrue("All 3 nodes should converge via StaticPeerDiscovery + AspNetCorePeerHandshaker while ignoring themselves and unreachable targets.");
 
         await appA.StopAsync(cts.Token);
         await appB.StopAsync(cts.Token);
@@ -307,10 +292,10 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
     }
 
     [IntegrationFact]
-    public async Task AspNetCorePeerDiscovery_IntegratedMode_OneWayTarget_RegistersCallerBidirectionally_Successfully()
+    public async Task StaticPeerDiscovery_WithAspNetCoreHandshaker_IntegratedMode_OneWayTarget_RegistersCallerBidirectionally_Successfully()
     {
         // Arrange
-        var meshId = $"asp-disc-bidir-{Guid.NewGuid():N}";
+        var meshId = $"asp-static-bidir-{Guid.NewGuid():N}";
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
 
         var peerAId = new PeerId(Guid.NewGuid());
@@ -325,9 +310,9 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
             try { topologySemaphore.Release(); } catch { }
         };
 
-        // Only node A targets node B; node B has no outbound targets configured.
-        await using var appA = CreateIntegratedMultiTargetTestNode(meshId, peerAId, portA, [$"http://127.0.0.1:{portB}"], onTopologyChanged);
-        await using var appB = CreateIntegratedMultiTargetTestNode(meshId, peerBId, portB, Array.Empty<string>(), onTopologyChanged);
+        // Only node A polls node B; node B only exposes its handshake endpoint.
+        await using var appA = CreateIntegratedNode(meshId, peerAId, portA, [$"http://127.0.0.1:{portB}/test-handshake"], "/test-handshake", onTopologyChanged);
+        await using var appB = CreateIntegratedNode(meshId, peerBId, portB, Array.Empty<string>(), "/test-handshake", onTopologyChanged);
 
         // Act
         await appA.StartAsync(cts.Token);
@@ -354,33 +339,97 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
             await topologySemaphore.WaitAsync(TimeSpan.FromMilliseconds(500), cts.Token);
         }
 
-        discoveredBidirectionally.ShouldBeTrue("One-way discovery polling should register peers bidirectionally in both registries.");
+        discoveredBidirectionally.ShouldBeTrue("One-way StaticPeerDiscovery polling should register peers bidirectionally via AspNetCorePeerHandshaker.");
 
         await appA.StopAsync(cts.Token);
         await appB.StopAsync(cts.Token);
     }
 
-    private AspNetCoreTestNode CreateStandaloneNode(string meshId, PeerId peerId, int handshakePort, int discoveryPort, string targetHost, int targetPort, bool targetUseHttps, Action onTopologyChanged, bool useHttps = false, string? certPath = null, string? certPass = null)
+    [IntegrationFact]
+    public async Task StaticPeerDiscovery_WithAspNetCoreHandshaker_IntegratedMode_CustomReverseProxyPathPrefix_DiscoversPeer_Successfully()
+    {
+        // Arrange
+        var meshId = $"asp-static-proxy-{Guid.NewGuid():N}";
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+
+        var peerAId = new PeerId(Guid.NewGuid());
+        var peerBId = new PeerId(Guid.NewGuid());
+
+        var portA = resourceManager.GetNextPort();
+        var portB = resourceManager.GetNextPort();
+
+        using var topologySemaphore = new SemaphoreSlim(0);
+        Action onTopologyChanged = () =>
+        {
+            try { topologySemaphore.Release(); } catch { }
+        };
+
+        // Node A uses the default handshake path prefix locally, but targets Node B hosted behind a custom reverse-proxy prefix.
+        await using var appA = CreateIntegratedNode(meshId, peerAId, portA, [$"http://127.0.0.1:{portB}/gateway/v1/p2p-hs"], "/default-local-hs", onTopologyChanged);
+        await using var appB = CreateIntegratedNode(meshId, peerBId, portB, Array.Empty<string>(), "/gateway/v1/p2p-hs", onTopologyChanged);
+
+        // Act
+        await appA.StartAsync(cts.Token);
+        await appB.StartAsync(cts.Token);
+
+        // Assert
+        var registryA = appA.Services.GetRequiredService<IPeerRegistry>();
+        var registryB = appB.Services.GetRequiredService<IPeerRegistry>();
+
+        var discovered = false;
+        var timeoutTime = DateTime.UtcNow.AddSeconds(30);
+
+        while (DateTime.UtcNow < timeoutTime && !cts.Token.IsCancellationRequested)
+        {
+            var peersA = await registryA.GetAllPeersAsync(meshId, cts.Token);
+            var peersB = await registryB.GetAllPeersAsync(meshId, cts.Token);
+
+            if (peersA.Any(p => p.Id.Equals(peerBId)) && peersB.Any(p => p.Id.Equals(peerAId)))
+            {
+                discovered = true;
+                break;
+            }
+
+            await topologySemaphore.WaitAsync(TimeSpan.FromMilliseconds(500), cts.Token);
+        }
+
+        discovered.ShouldBeTrue("Explicit path prefix on target HandshakeAddress URL should override caller's default PathPrefix.");
+
+        await appA.StopAsync(cts.Token);
+        await appB.StopAsync(cts.Token);
+    }
+
+    private AspNetCoreTestNode CreateStandaloneNode(
+        string meshId,
+        PeerId peerId,
+        int handshakePort,
+        IEnumerable<string> targetAddresses,
+        Action onTopologyChanged,
+        bool useHttps = false,
+        string? certPath = null,
+        string? certPass = null)
     {
         var services = new ServiceCollection();
 
         services.AddCrdt();
 
-        services.AddLogging(builder => 
+        services.AddLogging(builder =>
         {
             builder.AddXunit(testOutputHelper);
             builder.SetMinimumLevel(LogLevel.Trace);
         });
-        
+
         services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
         services.AddSingleton<IPeerTopologyObserver>(new TestTopologyObserver(onTopologyChanged));
 
         services.AddKeyedSingleton<PeerEndpoint>(meshId, new AspNetCorePeerEndpoint("127.0.0.1", handshakePort));
 
-        services.Configure<FailureDetectorOptions>(meshId, options => 
+        services.Configure<FailureDetectorOptions>(meshId, options =>
         {
             options.HeartbeatInterval = TimeSpan.FromSeconds(120);
         });
+
+        var scheme = useHttps ? "https" : "http";
 
         services.AddP2pMesh(meshId, options =>
         {
@@ -392,7 +441,7 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
             options.HostingMode = AspNetCoreHostingMode.Standalone;
             options.StandaloneListenHost = "+";
             options.StandaloneListenPort = handshakePort;
-            options.AdvertisedHandshakePort = handshakePort;
+            options.AdvertisedAddress = $"{scheme}://127.0.0.1:{handshakePort}";
             options.HandshakeTimeout = TimeSpan.FromSeconds(10);
             options.UseHttps = useHttps;
             options.UseHttpsStandalone = useHttps;
@@ -400,20 +449,11 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
             options.CertificateFilePath = certPath;
             options.CertificatePassword = certPass;
         })
-        .AddAspNetCorePeerDiscovery(options =>
+        .AddStaticPeerDiscovery(options =>
         {
-            options.HostingMode = AspNetCoreHostingMode.Standalone;
-            options.StandaloneListenHost = "+";
-            options.StandaloneListenPort = discoveryPort;
-            options.TargetHost = targetHost;
-            options.TargetPort = targetPort;
-            options.TargetUseHttps = targetUseHttps;
+            options.AddTargets(targetAddresses);
             options.DiscoveryInterval = TimeSpan.FromSeconds(2);
             options.DiscoveryTimeout = TimeSpan.FromSeconds(5);
-            options.UseHttpsStandalone = useHttps;
-            options.IgnoreOutboundSslErrors = useHttps;
-            options.CertificateFilePath = certPath;
-            options.CertificatePassword = certPass;
         });
 
         var provider = services.BuildServiceProvider();
@@ -425,60 +465,13 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
         );
     }
 
-    private WebApplication CreateIntegratedTestNode(string meshId, PeerId peerId, int listenPort, string targetHost, int targetPort, bool targetUseHttps, Action onTopologyChanged)
-    {
-        var builder = WebApplication.CreateBuilder();
-
-        builder.Logging.AddXunit(testOutputHelper);
-        builder.Logging.SetMinimumLevel(LogLevel.Trace);
-
-        builder.Services.AddCrdt();
-        builder.Services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
-        builder.Services.AddSingleton<IPeerTopologyObserver>(new TestTopologyObserver(onTopologyChanged));
-
-        builder.Services.AddKeyedSingleton<PeerEndpoint>(meshId, new AspNetCorePeerEndpoint("127.0.0.1", listenPort));
-
-        builder.Services.Configure<FailureDetectorOptions>(meshId, options => 
-        {
-            options.HeartbeatInterval = TimeSpan.FromSeconds(120);
-        });
-
-        builder.Services.AddP2pMesh(meshId, options =>
-        {
-            options.LocalPeerId = peerId.Value;
-        })
-        .AddGossipNetwork()
-        .AddAspNetCorePeerHandshake(options =>
-        {
-            options.HostingMode = AspNetCoreHostingMode.Integrated;
-            options.AdvertisedHandshakePort = listenPort;
-            options.HandshakeTimeout = TimeSpan.FromSeconds(10);
-            options.PathPrefix = "/test-handshake/";
-        })
-        .AddAspNetCorePeerDiscovery(options =>
-        {
-            options.HostingMode = AspNetCoreHostingMode.Integrated;
-            options.TargetHost = targetHost;
-            options.TargetPort = targetPort;
-            options.TargetUseHttps = targetUseHttps;
-            options.DiscoveryInterval = TimeSpan.FromSeconds(2);
-            options.DiscoveryTimeout = TimeSpan.FromSeconds(5);
-            options.PathPrefix = "/test-discovery/";
-        });
-
-        builder.WebHost.ConfigureKestrel(options =>
-        {
-            options.Listen(IPAddress.Parse("127.0.0.1"), listenPort);
-        });
-
-        var app = builder.Build();
-        app.MapP2pMeshHandshakes("/test-handshake");
-        app.MapP2pMeshDiscovery("/test-discovery");
-
-        return app;
-    }
-
-    private WebApplication CreateIntegratedMultiTargetTestNode(string meshId, PeerId peerId, int listenPort, IEnumerable<string> targetUrls, Action onTopologyChanged)
+    private WebApplication CreateIntegratedNode(
+        string meshId,
+        PeerId peerId,
+        int listenPort,
+        IEnumerable<string> targetAddresses,
+        string pathPrefix,
+        Action onTopologyChanged)
     {
         var builder = WebApplication.CreateBuilder();
 
@@ -496,19 +489,31 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
             options.HeartbeatInterval = TimeSpan.FromSeconds(120);
         });
 
-        builder.Services.AddP2pMesh(meshId, options =>
+        var normalizedPrefix = pathPrefix.TrimEnd('/');
+
+        var meshBuilder = builder.Services.AddP2pMesh(meshId, options =>
         {
             options.LocalPeerId = peerId.Value;
         })
         .AddGossipNetwork()
-        .AddAspNetCorePeerDiscovery(options =>
+        .AddAspNetCorePeerHandshake(options =>
         {
             options.HostingMode = AspNetCoreHostingMode.Integrated;
-            options.AddTargets(targetUrls);
-            options.DiscoveryInterval = TimeSpan.FromSeconds(2);
-            options.DiscoveryTimeout = TimeSpan.FromSeconds(5);
-            options.PathPrefix = "/test-discovery/";
+            options.AdvertisedAddress = $"http://127.0.0.1:{listenPort}{normalizedPrefix}";
+            options.AdvertisedHandshakePort = listenPort;
+            options.HandshakeTimeout = TimeSpan.FromSeconds(10);
+            options.PathPrefix = normalizedPrefix;
         });
+
+        if (targetAddresses.Any())
+        {
+            meshBuilder.AddStaticPeerDiscovery(options =>
+            {
+                options.AddTargets(targetAddresses);
+                options.DiscoveryInterval = TimeSpan.FromSeconds(2);
+                options.DiscoveryTimeout = TimeSpan.FromSeconds(5);
+            });
+        }
 
         builder.WebHost.ConfigureKestrel(options =>
         {
@@ -516,12 +521,12 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
         });
 
         var app = builder.Build();
-        app.MapP2pMeshDiscovery("/test-discovery");
+        app.MapP2pMeshHandshakes(normalizedPrefix);
 
         return app;
     }
 
-    private static (string Path, string Password) GenerateTestCertificate()
+    private static TestCertificateDto GenerateTestCertificate()
     {
         var password = Guid.NewGuid().ToString("N");
         using var rsa = RSA.Create(2048);
@@ -535,8 +540,10 @@ public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<Netw
         var pfxBytes = cert.Export(X509ContentType.Pfx, password);
         var path = Path.GetTempFileName() + ".pfx";
         File.WriteAllBytes(path, pfxBytes);
-        return (path, password);
+        return new TestCertificateDto(path, password);
     }
+
+    private readonly record struct TestCertificateDto(string Path, string Password);
 
     private sealed record AspNetCoreTestNode(
         ServiceProvider Provider,

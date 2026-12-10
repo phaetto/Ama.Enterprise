@@ -7,7 +7,7 @@ using System.Text.Json.Serialization;
 using Ama.Enterprise.P2p.Models.Core;
 
 /// <summary>
-/// Represents a lightweight Phase 1 multicast payload used to discover available peer IPs and Phase 2 routing ports.
+/// Represents a lightweight Phase 1 multicast payload used to advertise a peer's mesh membership and Phase 2 handshake address.
 /// </summary>
 public sealed record UdpDiscoveryMessage : IExtensibleDistributedPayload
 {
@@ -17,9 +17,9 @@ public sealed record UdpDiscoveryMessage : IExtensibleDistributedPayload
     public string MeshId { get; init; } = string.Empty;
 
     /// <summary>
-    /// Gets or sets the specific port the originating node is actively listening on for Phase 2 handshakes.
+    /// Gets or sets the control-plane handshake address advertised by the originating node for Phase 2 handshakes.
     /// </summary>
-    public int HandshakePort { get; init; }
+    public string HandshakeAddress { get; init; } = string.Empty;
 
     /// <inheritdoc />
     [JsonExtensionData]
