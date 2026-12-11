@@ -287,8 +287,6 @@
 | `$/Ama.Enterprise.P2p.AspNetCore/Extensions/AspNetCoreDiscoveryServiceCollectionExtensions.cs` | Injected `IPeerRegistry` into `AspNetCorePeerDiscovery` for bidirectional inbound peer registration. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Extensions/EndpointRouteBuilderExtensions.cs` | Refactored ASP.NET Core endpoint routing to use `RequestDelegate` handlers extracting routing context, resolving AOT serialization and trimming warnings. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Extensions/ServiceCollectionExtensions.cs` | Removed implicit `IsEnabled` assignments mapping abstract generic pipeline dependencies. |
-| `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreDiscoveryOptions.cs` | Added `Targets` collection, fluent `AddTarget`/`AddTargets` helpers for multiple HTTP/HTTPS endpoints, and explicit structural equality/copy handling while maintaining backwards compatibility with `TargetHost`/`TargetPort`/`TargetUseHttps`. |
-| `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreDiscoveryTarget.cs` | Readonly record struct representing a normalized HTTP/HTTPS discovery target (host, port, scheme, and optional path prefix) with URL parsing and URI construction. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreHandshakeOptions.cs` | Added optional `AdvertisedAddress` and `AdvertisedHost` properties for advertising public HTTP/HTTPS handshake URLs. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreHostingMode.cs` | Determines whether the ASP.NET Core P2P transport relies on the host application's HTTP pipeline routed via MapP2pMeshEndpoints() or spins up an isolated Standalone Kestrel web server decoupled internally. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreJsonContext.cs` | Generates isolated interoperability processing structured models. Appended Kestrel bounds resolving AOT serialization bounds. |
@@ -297,7 +295,6 @@
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/HttpPayloadProcessResult.cs` | Enumeration identifying deterministic HTTP processing outcomes. Consolidated from removed Http.Core package. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/AspNetCoreTransport.cs` | Removed `IsEnabled` validations relying on DI registration for lifecycle execution. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/AspNetCoreTransportListener.cs` | Refactored standalone listener initialization formatting standard library path constraints guaranteeing distinct execution spaces. |
-| `$/Ama.Enterprise.P2p.AspNetCore/Services/Discovery/AspNetCorePeerDiscovery.cs` | Updated discovery to poll multiple deduplicated targets concurrently with per-target failure isolation and to register authenticated inbound callers bidirectionally in `IPeerRegistry`. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/Discovery/AspNetCorePeerHandshaker.cs` | Migrated to `HandshakeAddress` supporting full HTTP/HTTPS URLs and bare `host:port` targets, disposed `HttpClient`, used zero-copy `MemoryStream.TryGetBuffer` span deserialization with `RequestAborted`, and authenticated inbound peers before returning `200 OK`. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/HttpInboundDispatcher.cs` | Used `MemoryStream.TryGetBuffer` to pass a `ReadOnlySpan<byte>` to `IMeshWireEncoder.Decode` without allocating a duplicate byte array. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/IHttpInboundDispatcher.cs` | Contract decoupling generic abstract HTTP routing frameworks. Consolidated from removed Http.Core package. |
@@ -562,8 +559,6 @@
 | `$/Images/SetFF_P0V3_Run_Pipelining_Msgpack_Encrypt_Http_02.png` | No description provided. |
 | `$/LICENSE` | Dual-license agreement detailing the revenue-capped Community and Enterprise honor-based terms, updated to enforce strictly constrained GPLv3 or standard license bounds for forks and derivative works. |
 | `$/README.md` | Updated peer discovery overview to describe `HandshakeAddress` control-plane onboarding across UDP Multicast, DNS, MQTT, and static seed targets. |
-| `$/apps-todo.txt` | No description provided. |
 | `$/global.json` | No description provided. |
-| `$/journal-serialization-plan.md` | No description provided. |
 | `$/performance.md` | Contains comprehensive load testing scenarios, architecture setups, and performance metrics validating the system's resilience and throughput under different Azure App Service plans. |
 | `$/solution.settings.json` | No description provided. |

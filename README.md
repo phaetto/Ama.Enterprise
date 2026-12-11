@@ -1,6 +1,6 @@
 # Ama.Enterprise
 
-A .NET 10 enterprise-grade toolkit for building decentralized, masterless Peer-to-Peer (P2P) distributed systems. It combines networking meshes with Conflict-free Replicated Data Types (CRDTs) to keep data highly available and eventually consistent across nodes without needing centralized databases or brokers.
+A .NET 10+ enterprise-grade toolkit for building decentralized, masterless Peer-to-Peer (P2P) distributed systems. It combines networking meshes with Conflict-free Replicated Data Types (CRDTs) to keep data highly available and eventually consistent across nodes without needing centralized databases or brokers.
 
 ## Features
 
@@ -22,9 +22,7 @@ A .NET 10 enterprise-grade toolkit for building decentralized, masterless Peer-t
 
 ## State of the repo
 
-The repo is still in preview and I am working to reach the 0.1 version. Until the version reaches 1.0 there will be frequent updates, fixes, but also _refactorings_ that might introduce breaking changes.
-
-The code is running on some PROD systems and is considered stable for low item count (<10K). The main work now is on linear scaling (documents, nodes, replicas, shards, etc), wrap up protocols, algorithms, and tooling to provide more features out-of-the-box.
+The repo is still in preview and I am working to ensure that all the systems are working well, usin low memory and high performance. Until the version reaches 1.0 there will be frequent updates, fixes, but also _refactorings_ that might introduce breaking changes.
 
 ## Quickstart
 

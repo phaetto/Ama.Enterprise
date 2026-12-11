@@ -125,7 +125,7 @@ public static class Program
         // Add core CRDT distributed services and resolve the orchestrator
         services.AddDistributedCrdtCore(options =>
         {
-            options.ActiveSyncEnabled = false;
+            options.ActiveSyncEnabled = true;
             options.PeerEvictionTtlSeconds = 0;
             options.AntiEntropyInitialDelaySeconds = 0;
             options.CheckpointIntervalSeconds = 3;
@@ -142,7 +142,7 @@ public static class Program
             options.WalDirectoryPath = AppContext.BaseDirectory;
             options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftBackgroundGen2;
             options.MaintenanceHardGcFragmentationPercent = 10;
-            options.PackedDocumentLruCacheSize = 10;
+            options.PackedDocumentLruCacheSize = 32;
         });
 
         // Register the showcase JSON AOT and CRDT AOT contexts directly into the generic CRDT pipeline
