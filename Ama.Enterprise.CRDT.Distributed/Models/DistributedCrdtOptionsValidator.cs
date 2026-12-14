@@ -32,6 +32,11 @@ public sealed class DistributedCrdtOptionsValidator : IValidateOptions<Distribut
             AddFailure(ref failures, "ActiveSyncDebounceMilliseconds cannot be negative.");
         }
 
+        if (options.ActiveSyncMaxBatchSize < 0)
+        {
+            AddFailure(ref failures, "ActiveSyncMaxBatchSize cannot be negative.");
+        }
+
         if (options.CheckpointIntervalSeconds <= 0)
         {
             AddFailure(ref failures, "CheckpointIntervalSeconds must be greater than zero.");

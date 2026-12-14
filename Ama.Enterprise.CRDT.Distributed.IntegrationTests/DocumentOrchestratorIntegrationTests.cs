@@ -10,6 +10,7 @@ using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
+using Ama.Enterprise.CRDT.Distributed.Services.Observers;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
 using Ama.Enterprise.P2p.Services.Core;
@@ -17,9 +18,11 @@ using Ama.Enterprise.Project.Tests.Common.Attributes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 using Moq;
 using Shouldly;
 using System;
+using System.Collections.Concurrent;
 using System.Linq;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -691,5 +694,161 @@ public sealed class DocumentOrchestratorIntegrationTests
             var stateA = await orchestrator.GetDocumentStateAsync<DynamicTestState>($"doc-{i}-a", CancellationToken.None);
             stateA.Data.Value.ShouldBe(i * 10);
         }
+    }
+
+    [IntegrationFact]
+    public async Task DistributedCrdtDocument_ActiveSync_ShouldNotStarveUnderSustainedWrites_UsingFixedWindowThrottle()
+    {
+        // Arrange
+        var observer = new RecordingPatchObserver();
+        var sp = BuildNode(s =>
+        {
+            s.Configure<DistributedCrdtOptions>(o =>
+            {
+                o.ActiveSyncEnabled = true;
+                o.ActiveSyncDebounceMilliseconds = 60;
+                o.ActiveSyncMaxBatchSize = 0; // Isolate pure fixed-window time throttling
+            });
+            s.AddSingleton<IDocumentPatchObserver>(observer);
+        });
+
+        var options = sp.GetRequiredService<IOptions<DistributedCrdtOptions>>().Value;
+        var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
+        var scope = scopeManager.GetOrCreateScope("ReplicaA");
+        var orchestrator = scope.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
+        await orchestrator.InitializeAsync(CancellationToken.None);
+
+        const string docId = "hot-fixed-window-doc";
+        await orchestrator.CreateDocumentAsync(docId, "dynamic-type", CancellationToken.None);
+
+        var doc = orchestrator.TryGetLocalDocument<DynamicTestState>(docId)!;
+        var writeCadence = TimeSpan.FromMilliseconds(Math.Max(1, options.ActiveSyncDebounceMilliseconds / 4));
+        const int totalWrites = 20;
+
+        // Act - Continuously write faster than ActiveSyncDebounceMilliseconds.
+        // Under trailing-edge debounce, every write would reset the timer and zero batches would flush during the loop.
+        for (int i = 1; i <= totalWrites; i++)
+        {
+            await orchestrator.ApplyIntentAsync<DynamicTestState>(
+                docId,
+                new Ama.CRDT.Models.Intents.SetIntent(i),
+                nameof(DynamicTestState.Value),
+                CancellationToken.None);
+
+            await Task.Delay(writeCadence, CancellationToken.None);
+        }
+
+        // Assert - Multiple fixed-window flushes must have occurred during sustained writes without waiting for traffic to pause
+        var batchesDuringSustainedWrites = observer.GetRecordedBatchSizes(docId);
+        batchesDuringSustainedWrites.Count.ShouldBeGreaterThanOrEqualTo(2);
+
+        // Flush any remaining trailing operations and verify exact operation accounting
+        await doc.FlushAsync(CancellationToken.None);
+        var allBatches = observer.GetRecordedBatchSizes(docId);
+        allBatches.Sum().ShouldBe(totalWrites);
+    }
+
+    [IntegrationFact]
+    public async Task DistributedCrdtDocument_ActiveSync_ShouldFlushImmediatelyWhenMaxBatchSizeIsReached()
+    {
+        // Arrange
+        var observer = new RecordingPatchObserver();
+        var sp = BuildNode(s =>
+        {
+            s.Configure<DistributedCrdtOptions>(o =>
+            {
+                o.ActiveSyncEnabled = true;
+                o.ActiveSyncDebounceMilliseconds = 5_000; // Long window so timer does not fire during the test
+                o.ActiveSyncMaxBatchSize = 10;
+            });
+            s.AddSingleton<IDocumentPatchObserver>(observer);
+        });
+
+        var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
+        var scope = scopeManager.GetOrCreateScope("ReplicaA");
+        var orchestrator = scope.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
+        await orchestrator.InitializeAsync(CancellationToken.None);
+
+        const string docId = "hot-max-batch-doc";
+        await orchestrator.CreateDocumentAsync(docId, "dynamic-type", CancellationToken.None);
+
+        var doc = orchestrator.TryGetLocalDocument<DynamicTestState>(docId)!;
+
+        // Act 1 - Apply 25 writes; batches of 10 should flush immediately without waiting for the 5s window
+        for (int i = 1; i <= 25; i++)
+        {
+            await orchestrator.ApplyIntentAsync<DynamicTestState>(
+                docId,
+                new Ama.CRDT.Models.Intents.SetIntent(i),
+                nameof(DynamicTestState.Value),
+                CancellationToken.None);
+        }
+
+        // Assert 1 - Exactly 2 full batches of 10 flushed immediately, with 5 ops remaining buffered
+        var immediateBatches = observer.GetRecordedBatchSizes(docId);
+        immediateBatches.Count.ShouldBe(2);
+        immediateBatches[0].ShouldBe(10);
+        immediateBatches[1].ShouldBe(10);
+
+        // Act 2 - Flush remaining 5 buffered operations explicitly
+        await doc.FlushAsync(CancellationToken.None);
+
+        // Assert 2 - Remaining 5 operations are flushed cleanly as a 3rd batch
+        var afterFlushBatches = observer.GetRecordedBatchSizes(docId);
+        afterFlushBatches.Count.ShouldBe(3);
+        afterFlushBatches[2].ShouldBe(5);
+        afterFlushBatches.Sum().ShouldBe(25);
+
+        // Act 3 - Apply a single patch larger than ActiveSyncMaxBatchSize (12 ops >= 10)
+        var largeOps = new List<CrdtOperation>(12);
+        for (int i = 0; i < 12; i++)
+        {
+            largeOps.Add(default(CrdtOperation) with
+            {
+                Id = Guid.NewGuid(),
+                ReplicaId = "ReplicaA",
+                JsonPath = "$.value",
+                Type = OperationType.Upsert,
+                Value = 100 + i,
+                Clock = 100 + i,
+                ShardId = doc.ShardId,
+                ShardClock = 100 + i
+            });
+        }
+
+        await doc.ApplyPatchAsync(new CrdtPatch(largeOps), CancellationToken.None);
+
+        // Assert 3 - Single oversized patch bypasses buffering and broadcasts immediately
+        var afterOversizedPatch = observer.GetRecordedBatchSizes(docId);
+        afterOversizedPatch.Count.ShouldBe(4);
+        afterOversizedPatch[3].ShouldBe(12);
+    }
+
+    private sealed class RecordingPatchObserver : IDocumentPatchObserver
+    {
+        private readonly ConcurrentQueue<RecordedPatchBatchDto> recorded = new();
+
+        public Task OnPatchGeneratedAsync(string documentId, string? documentTypeAlias, CrdtPatch patch, CancellationToken cancellationToken = default)
+        {
+            var count = patch.Operations?.Count ?? 0;
+            recorded.Enqueue(new RecordedPatchBatchDto(documentId, count));
+            return Task.CompletedTask;
+        }
+
+        public List<int> GetRecordedBatchSizes(string documentId)
+        {
+            var result = new List<int>();
+            foreach (var entry in recorded)
+            {
+                if (string.Equals(entry.DocumentId, documentId, StringComparison.Ordinal))
+                {
+                    result.Add(entry.OperationCount);
+                }
+            }
+
+            return result;
+        }
+
+        private readonly record struct RecordedPatchBatchDto(string DocumentId, int OperationCount);
     }
 }

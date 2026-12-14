@@ -56,6 +56,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
 
     private readonly bool activeSyncEnabled;
     private readonly int activeSyncDebounceMs;
+    private readonly int activeSyncMaxBatchSize;
     private readonly bool avoidBlindWrites;
     
     private readonly ICrdtDocumentBuffer<TState> documentBuffer;
@@ -66,6 +67,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     private readonly object debounceSyncRoot = new();
     private List<CrdtOperation>? debounceBuffer;
     private Timer? debounceTimer;
+    private Task? inFlightDebounceBroadcast;
 
     private volatile bool isDirty;
     private volatile bool isDisposed;
@@ -153,6 +155,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
 
         this.activeSyncEnabled = options.Value.ActiveSyncEnabled;
         this.activeSyncDebounceMs = options.Value.ActiveSyncDebounceMilliseconds;
+        this.activeSyncMaxBatchSize = options.Value.ActiveSyncMaxBatchSize;
         this.avoidBlindWrites = options.Value.AvoidBlindCheckpointWrites;
 
         var metadata = metadataManager.Initialize(initialState);
@@ -665,6 +668,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     public async Task FlushAsync(CancellationToken cancellationToken = default)
     {
         List<CrdtOperation>? opsToBroadcast = null;
+        Task? pendingBroadcast;
 
         lock (debounceSyncRoot)
         {
@@ -679,6 +683,18 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 opsToBroadcast = debounceBuffer;
                 debounceBuffer = null;
             }
+
+            pendingBroadcast = inFlightDebounceBroadcast;
+            if (pendingBroadcast is not null && pendingBroadcast.IsCompleted)
+            {
+                inFlightDebounceBroadcast = null;
+                pendingBroadcast = null;
+            }
+        }
+
+        if (pendingBroadcast is not null)
+        {
+            await pendingBroadcast.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
         if (opsToBroadcast != null && opsToBroadcast.Count > 0)
@@ -782,6 +798,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             debounceTimer?.Dispose();
             debounceTimer = null;
             debounceBuffer = null;
+            inFlightDebounceBroadcast = null;
         }
 
         documentBuffer.Dispose();
@@ -1261,60 +1278,107 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
 
     private async Task TriggerActiveSyncBroadcastAsync(CrdtPatch patch, CancellationToken cancellationToken)
     {
-        if (activeSyncEnabled && patch.Operations != null && patch.Operations.Count > 0)
+        if (!activeSyncEnabled || patch.Operations == null || patch.Operations.Count == 0)
         {
-            if (activeSyncDebounceMs > 0)
+            return;
+        }
+
+        if (activeSyncDebounceMs <= 0)
+        {
+            await NotifyPatchGeneratedAsync(patch, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        List<CrdtOperation>? opsToBroadcast = null;
+
+        lock (debounceSyncRoot)
+        {
+            if (isDisposed)
             {
-                lock (debounceSyncRoot)
+                return;
+            }
+
+            if (inFlightDebounceBroadcast is not null && inFlightDebounceBroadcast.IsCompleted)
+            {
+                inFlightDebounceBroadcast = null;
+            }
+
+            if (debounceBuffer is null)
+            {
+                if (activeSyncMaxBatchSize > 0 && patch.Operations.Count >= activeSyncMaxBatchSize)
                 {
-                    if (isDisposed)
-                    {
-                        return;
-                    }
-
-                    debounceBuffer ??= new List<CrdtOperation>(patch.Operations.Count);
+                    // Single patch already meets the batch threshold; broadcast directly outside the lock.
+                }
+                else
+                {
+                    debounceBuffer = new List<CrdtOperation>(patch.Operations.Count);
                     debounceBuffer.AddRange(patch.Operations);
-
-                    if (debounceTimer is null)
-                    {
-                        var restoreFlow = false;
-                        try
-                        {
-                            if (!ExecutionContext.IsFlowSuppressed())
-                            {
-                                ExecutionContext.SuppressFlow();
-                                restoreFlow = true;
-                            }
-
-                            debounceTimer = new Timer(OnDebounceTimerFired, null, activeSyncDebounceMs, Timeout.Infinite);
-                        }
-                        finally
-                        {
-                            if (restoreFlow)
-                            {
-                                ExecutionContext.RestoreFlow();
-                            }
-                        }
-                    }
-                    else
-                    {
-                        debounceTimer.Change(activeSyncDebounceMs, Timeout.Infinite);
-                    }
+                    ArmDebounceTimerLocked(debounceBuffer);
+                    return;
                 }
             }
             else
             {
-                await NotifyPatchGeneratedAsync(patch, cancellationToken).ConfigureAwait(false);
+                debounceBuffer.AddRange(patch.Operations);
+
+                if (activeSyncMaxBatchSize > 0 && debounceBuffer.Count >= activeSyncMaxBatchSize)
+                {
+                    opsToBroadcast = debounceBuffer;
+                    debounceBuffer = null;
+
+                    if (debounceTimer is not null)
+                    {
+                        debounceTimer.Dispose();
+                        debounceTimer = null;
+                    }
+                }
+                else
+                {
+                    // Fixed-window throttle: keep the existing timer deadline so sustained writes
+                    // flush at least once every activeSyncDebounceMs without starvation.
+                    return;
+                }
+            }
+        }
+
+        var patchToBroadcast = opsToBroadcast is not null
+            ? new CrdtPatch(opsToBroadcast)
+            : patch;
+
+        await NotifyPatchGeneratedAsync(patchToBroadcast, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void ArmDebounceTimerLocked(List<CrdtOperation> windowBuffer)
+    {
+        var restoreFlow = false;
+        try
+        {
+            if (!ExecutionContext.IsFlowSuppressed())
+            {
+                ExecutionContext.SuppressFlow();
+                restoreFlow = true;
+            }
+
+            debounceTimer = new Timer(OnDebounceTimerFired, windowBuffer, activeSyncDebounceMs, Timeout.Infinite);
+        }
+        finally
+        {
+            if (restoreFlow)
+            {
+                ExecutionContext.RestoreFlow();
             }
         }
     }
 
     private void OnDebounceTimerFired(object? state)
     {
-        List<CrdtOperation>? opsToBroadcast;
-
         lock (debounceSyncRoot)
         {
+            if (isDisposed || !ReferenceEquals(state, debounceBuffer))
+            {
+                return;
+            }
+
             if (debounceTimer is not null)
             {
                 debounceTimer.Dispose();
@@ -1326,25 +1390,32 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 debounceBuffer = null;
                 return;
             }
-            
-            opsToBroadcast = debounceBuffer;
+
+            var batchedPatch = new CrdtPatch(debounceBuffer);
             debounceBuffer = null;
+
+            var previousBroadcast = inFlightDebounceBroadcast;
+            var currentBroadcast = Task.Run(() => BroadcastDebouncedPatchAsync(batchedPatch));
+            inFlightDebounceBroadcast = previousBroadcast is null || previousBroadcast.IsCompleted
+                ? currentBroadcast
+                : Task.WhenAll(previousBroadcast, currentBroadcast);
+        }
+    }
+
+    private async Task BroadcastDebouncedPatchAsync(CrdtPatch batchedPatch)
+    {
+        if (isDisposed)
+        {
+            return;
         }
 
-        if (opsToBroadcast.Count > 0)
+        try
         {
-            var batchedPatch = new CrdtPatch(opsToBroadcast);
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await NotifyPatchGeneratedAsync(batchedPatch, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    logger.LogError(ex, "Unhandled exception while broadcasting debounced patch for document {DocumentId}.", DocumentId);
-                }
-            });
+            await NotifyPatchGeneratedAsync(batchedPatch, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Unhandled exception while broadcasting debounced patch for document {DocumentId}.", DocumentId);
         }
     }
 

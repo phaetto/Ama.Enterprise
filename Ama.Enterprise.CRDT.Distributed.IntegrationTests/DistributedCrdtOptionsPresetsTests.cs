@@ -54,6 +54,13 @@ public sealed class DistributedCrdtOptionsPresetsTests
         // WAL capacity must always be able to hold at least a full flush batch (2x+ in all presets)
         options.WalChannelCapacity.ShouldBeGreaterThanOrEqualTo(options.WalMaxBatchSize * 2);
 
+        // Active sync throttling presets must define a bounded max batch size to prevent memory spikes
+        options.ActiveSyncMaxBatchSize.ShouldBeGreaterThanOrEqualTo(0);
+        if (options.ActiveSyncEnabled && options.ActiveSyncDebounceMilliseconds > 0)
+        {
+            options.ActiveSyncMaxBatchSize.ShouldBeGreaterThan(0);
+        }
+
         // Soft trim threshold should never exceed hard trim threshold in built-in presets
         if (options.JournalSoftTrimThreshold > 0 && options.JournalHardTrimThreshold > 0)
         {
@@ -88,10 +95,11 @@ public sealed class DistributedCrdtOptionsPresetsTests
         shardedReadHeavy.ShardReplicationFactor.ShouldBeGreaterThan(durableWriteHeavy.ShardReplicationFactor);
         shardedReadHeavy.RpcTimeoutMilliseconds.ShouldBeLessThan(writeHeavy.RpcTimeoutMilliseconds);
 
-        // Write-heavy stays unpacked to avoid per-write pack/unpack overhead, uses wider debounce coalescing, and deeper WAL/journal buffers
+        // Write-heavy stays unpacked to avoid per-write pack/unpack overhead, uses wider fixed-window coalescing, and deeper WAL/journal buffers
         writeHeavy.DefaultDocumentResidencyMode.ShouldBe(CrdtDocumentResidencyMode.Unpacked);
         writeHeavy.PackedDocumentLruCacheSize.ShouldBe(0);
         writeHeavy.ActiveSyncDebounceMilliseconds.ShouldBeGreaterThan(readHeavy.ActiveSyncDebounceMilliseconds);
+        writeHeavy.ActiveSyncMaxBatchSize.ShouldBeGreaterThan(readHeavy.ActiveSyncMaxBatchSize);
         writeHeavy.WalChannelCapacity.ShouldBeGreaterThan(readHeavy.WalChannelCapacity);
         writeHeavy.WalMaxBatchSize.ShouldBeGreaterThan(readHeavy.WalMaxBatchSize);
         writeHeavy.ChannelCapacity.ShouldBeGreaterThan(readHeavy.ChannelCapacity);
@@ -111,6 +119,13 @@ public sealed class DistributedCrdtOptionsPresetsTests
         {
             var options = new DistributedCrdtOptions().UseCommonUsage();
             options.ActiveSyncDebounceMilliseconds = -1;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.ActiveSyncMaxBatchSize = -1;
             options.ValidateConfiguration();
         });
 

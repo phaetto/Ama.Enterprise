@@ -29,12 +29,24 @@ public sealed class DistributedCrdtOptions
     public int PackedDocumentLruCacheSize { get; set; } = 0;
 
     /// <summary>
-    /// Gets or sets the debouncing window in milliseconds for Active Sync broadcasts.
-    /// When greater than 0, rapid successive operations are buffered and broadcasted as a single combined patch when the timer elapses.
-    /// This prevents network broadcast storms and socket saturation under massive throughput loads (e.g., 5000+ ops/sec).
-    /// Defaults to 50 milliseconds (yielding a maximum of 20 network broadcasts per second). Set to 0 for legacy immediate broadcasts.
+    /// Gets or sets the fixed coalescing window in milliseconds for Active Sync broadcasts.
+    /// When greater than 0, rapid successive operations are buffered and broadcasted as a single combined patch once the window elapses
+    /// from the first buffered operation (fixed-window throttle, not a resetting trailing-edge debounce), or earlier if
+    /// <see cref="ActiveSyncMaxBatchSize"/> is reached.
+    /// This prevents network broadcast storms, socket saturation, and unbounded buffer starvation under sustained write loads.
+    /// Defaults to 50 milliseconds (yielding at least 20 flushes per second under sustained writes, or more when max batch size triggers).
+    /// Set to 0 for legacy immediate broadcasts. Must be non-negative.
     /// </summary>
     public int ActiveSyncDebounceMilliseconds { get; set; } = 50;
+
+    /// <summary>
+    /// Gets or sets the maximum number of buffered operations per document before an Active Sync broadcast is flushed immediately,
+    /// without waiting for <see cref="ActiveSyncDebounceMilliseconds"/> to elapse.
+    /// This bounds per-document buffer memory and keeps Global Minimum Version Vector (GMVV) progression steady under intense write bursts.
+    /// Only applies when <see cref="ActiveSyncEnabled"/> is true and <see cref="ActiveSyncDebounceMilliseconds"/> is greater than 0.
+    /// Defaults to 250 operations. Set to 0 to disable batch-size flushing (time-window flushing only). Must be non-negative.
+    /// </summary>
+    public int ActiveSyncMaxBatchSize { get; set; } = 250;
 
     /// <summary>
     /// Gets or sets the interval in seconds at which the background checkpoint service periodically saves the in-memory state to persistent storage.

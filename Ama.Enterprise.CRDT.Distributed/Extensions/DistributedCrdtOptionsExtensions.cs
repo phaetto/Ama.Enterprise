@@ -44,7 +44,7 @@ public static class DistributedCrdtOptionsExtensions
 
     /// <summary>
     /// Configures balanced, general-purpose production settings suitable for mixed read/write distributed applications.
-    /// Enables debounced active sync, double-buffered in-memory WAL batching, blind checkpoint write avoidance,
+    /// Enables fixed-window active sync throttling with bounded batch flushes, double-buffered in-memory WAL batching, blind checkpoint write avoidance,
     /// graceful journal and checkpoint shutdown, and light background GC under heap fragmentation.
     /// </summary>
     /// <param name="options">The <see cref="DistributedCrdtOptions"/> instance to configure.</param>
@@ -63,6 +63,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 50;
+        options.ActiveSyncMaxBatchSize = 250;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
         options.PackedDocumentLruCacheSize = 0;
@@ -143,6 +144,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 15;
+        options.ActiveSyncMaxBatchSize = 128;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.PackedMetadata;
         options.PackedDocumentLruCacheSize = 512;
@@ -243,7 +245,7 @@ public static class DistributedCrdtOptionsExtensions
 
     /// <summary>
     /// Configures settings optimized for write-dominated workloads (such as telemetry counters, IoT state streams, live collaborative mutations, or high-rate event ingestion).
-    /// Keeps documents <see cref="CrdtDocumentResidencyMode.Unpacked"/> to eliminate per-write pack/unpack serialization overhead, coalesces outbound patches over a 75ms window,
+    /// Keeps documents <see cref="CrdtDocumentResidencyMode.Unpacked"/> to eliminate per-write pack/unpack serialization overhead, coalesces outbound patches over a 75ms fixed window (or 500-op max batch),
     /// uses deep stripe channels and a 16,000-slot in-memory WAL buffer, defers full checkpoints to 60 seconds to amortize storage I/O across thousands of writes,
     /// raises journal trim limits (25,000 / 60,000) to avoid expensive snapshot fallbacks, and backs off anti-entropy under write load.
     /// </summary>
@@ -263,6 +265,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 75;
+        options.ActiveSyncMaxBatchSize = 500;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
         options.PackedDocumentLruCacheSize = 0;
@@ -344,6 +347,7 @@ public static class DistributedCrdtOptionsExtensions
         options.UseWriteHeavy();
 
         options.ActiveSyncDebounceMilliseconds = 50;
+        options.ActiveSyncMaxBatchSize = 500;
 
         options.JournalMode = CrdtJournalMode.DiskWal;
         options.WalChannelCapacity = 8_000;
@@ -394,6 +398,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 20;
+        options.ActiveSyncMaxBatchSize = 200;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
         options.PackedDocumentLruCacheSize = 0;
@@ -472,6 +477,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 100;
+        options.ActiveSyncMaxBatchSize = 1_000;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
         options.PackedDocumentLruCacheSize = 0;
@@ -550,6 +556,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 10;
+        options.ActiveSyncMaxBatchSize = 64;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
         options.PackedDocumentLruCacheSize = 0;
@@ -629,6 +636,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 100;
+        options.ActiveSyncMaxBatchSize = 100;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.PackedMetadata;
         options.PackedDocumentLruCacheSize = 128;
@@ -708,6 +716,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 100;
+        options.ActiveSyncMaxBatchSize = 100;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.FullySerialized;
         options.PackedDocumentLruCacheSize = 64;
@@ -786,6 +795,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 25;
+        options.ActiveSyncMaxBatchSize = 128;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
         options.PackedDocumentLruCacheSize = 0;
@@ -866,6 +876,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 20;
+        options.ActiveSyncMaxBatchSize = 128;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
         options.PackedDocumentLruCacheSize = 0;
@@ -945,6 +956,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 250;
+        options.ActiveSyncMaxBatchSize = 500;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.PackedMetadata;
         options.PackedDocumentLruCacheSize = 256;
@@ -1024,6 +1036,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 250;
+        options.ActiveSyncMaxBatchSize = 1_000;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
         options.PackedDocumentLruCacheSize = 0;
@@ -1102,6 +1115,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ActiveSyncEnabled = true;
         options.ActiveSyncDebounceMilliseconds = 0;
+        options.ActiveSyncMaxBatchSize = 0;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
         options.PackedDocumentLruCacheSize = 0;
