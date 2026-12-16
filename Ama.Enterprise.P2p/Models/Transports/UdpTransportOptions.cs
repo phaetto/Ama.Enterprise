@@ -18,6 +18,12 @@ public sealed class UdpTransportOptions : IEquatable<UdpTransportOptions>
     /// </summary>
     public int ListenPort { get; set; } = 0;
 
+    /// <summary>
+    /// Gets or sets the timeout applied to outbound UDP datagram send operations before evicting an unreachable peer.
+    /// Defaults to 5 seconds.
+    /// </summary>
+    public TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
     /// <inheritdoc />
     public bool Equals(UdpTransportOptions? other)
     {
@@ -25,12 +31,13 @@ public sealed class UdpTransportOptions : IEquatable<UdpTransportOptions>
         if (ReferenceEquals(this, other)) return true;
         
         return ListenHost == other.ListenHost &&
-               ListenPort == other.ListenPort;
+               ListenPort == other.ListenPort &&
+               SendTimeout.Equals(other.SendTimeout);
     }
 
     /// <inheritdoc />
     public override bool Equals(object? obj) => Equals(obj as UdpTransportOptions);
 
     /// <inheritdoc />
-    public override int GetHashCode() => HashCode.Combine(ListenHost, ListenPort);
+    public override int GetHashCode() => HashCode.Combine(ListenHost, ListenPort, SendTimeout);
 }

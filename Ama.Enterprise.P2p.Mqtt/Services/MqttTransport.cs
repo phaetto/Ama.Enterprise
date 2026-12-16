@@ -9,16 +9,21 @@ using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Mqtt.Models;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 /// <summary>
 /// Outbound transport mechanism routing P2P messages over isolated MQTT channels.
 /// </summary>
 public sealed class MqttTransport : ITransport, IDisposable
 {
+    private static readonly TimeSpan DefaultSendTimeout = TimeSpan.FromSeconds(5);
+
     private readonly string meshId;
     private readonly IMqttClientManager clientManager;
     private readonly IMeshWireEncoder wireEncoder;
     private readonly ILogger<MqttTransport> logger;
+    private readonly IPeerRegistry? peerRegistry;
+    private readonly IOptionsMonitor<MqttTransportOptions>? optionsMonitor;
 
     private readonly Meter meter;
     private readonly Counter<long> messagesSentCounter;
@@ -34,7 +39,9 @@ public sealed class MqttTransport : ITransport, IDisposable
         IMqttClientManager clientManager,
         IMeshWireEncoder wireEncoder,
         ILogger<MqttTransport> logger,
-        IMeterFactory? meterFactory = null)
+        IMeterFactory? meterFactory = null,
+        IPeerRegistry? peerRegistry = null,
+        IOptionsMonitor<MqttTransportOptions>? optionsMonitor = null)
     {
         ArgumentNullException.ThrowIfNull(meshId);
         ArgumentNullException.ThrowIfNull(clientManager);
@@ -45,6 +52,8 @@ public sealed class MqttTransport : ITransport, IDisposable
         this.clientManager = clientManager;
         this.wireEncoder = wireEncoder;
         this.logger = logger;
+        this.peerRegistry = peerRegistry;
+        this.optionsMonitor = optionsMonitor;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.MqttTransport") ?? new Meter("Ama.Enterprise.P2p.MqttTransport");
         this.messagesSentCounter = this.meter.CreateCounter<long>(
@@ -66,7 +75,7 @@ public sealed class MqttTransport : ITransport, IDisposable
     }
 
     /// <inheritdoc />
-    public Task SendAsync(PeerEndpoint endpoint, IMeshMessage message, CancellationToken cancellationToken)
+    public async Task SendAsync(PeerEndpoint endpoint, IMeshMessage message, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(isDisposed, this);
         ArgumentNullException.ThrowIfNull(endpoint);
@@ -75,8 +84,16 @@ public sealed class MqttTransport : ITransport, IDisposable
         if (endpoint is not MqttPeerEndpoint mqttEndpoint)
         {
             logger.LogWarning("[{MeshId}] Cannot send MQTT message. Target endpoint is not an MqttPeerEndpoint.", meshId);
-            return Task.CompletedTask;
+            return;
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var configuredTimeout = optionsMonitor?.Get(meshId).SendTimeout ?? DefaultSendTimeout;
+        var effectiveTimeout = configuredTimeout > TimeSpan.Zero ? configuredTimeout : DefaultSendTimeout;
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(effectiveTimeout);
 
         var payload = wireEncoder.Encode(message);
 
@@ -84,7 +101,16 @@ public sealed class MqttTransport : ITransport, IDisposable
         messagesSentCounter.Add(1, tags);
         payloadBytesHistogram.Record(payload.Length, tags);
 
-        return clientManager.PublishAsync(mqttEndpoint.ClientId, payload, cancellationToken);
+        try
+        {
+            await clientManager.PublishAsync(mqttEndpoint.ClientId, payload, cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "[{MeshId}] MQTT transport failure when publishing to client {ClientId}. Evicting peer from registry.", meshId, mqttEndpoint.ClientId);
+            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
+            throw;
+        }
     }
 
     /// <inheritdoc />
@@ -93,5 +119,23 @@ public sealed class MqttTransport : ITransport, IDisposable
         if (isDisposed) return;
         meter.Dispose();
         isDisposed = true;
+    }
+
+    private async Task RemoveDeadPeerAsync(PeerEndpoint endpoint)
+    {
+        if (peerRegistry is null)
+        {
+            return;
+        }
+
+        var allPeers = await peerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
+        foreach (var peer in allPeers)
+        {
+            if (peer.Id.Value != Guid.Empty && Equals(peer.Endpoint, endpoint))
+            {
+                logger.LogInformation("[{MeshId}] Automatically removing unreachable MQTT peer {PeerId}.", meshId, peer.Id);
+                await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
     }
 }

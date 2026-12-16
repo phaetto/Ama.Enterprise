@@ -95,4 +95,39 @@ public sealed class InMemoryPeerRegistryTests
         await Should.ThrowAsync<ArgumentException>(async () => 
             await registry.AddOrUpdatePeerAsync(TestMeshId, node, PeerStatus.Active, CancellationToken.None));
     }
+
+    [Fact]
+    public async Task TopologyVersion_IncrementsOnlyWhenPeerMembershipOrStatusChanges()
+    {
+        // Arrange
+        var initialVersion = registry.TopologyVersion;
+        initialVersion.ShouldBeGreaterThan(0);
+
+        var peerId = new PeerId(Guid.NewGuid());
+        var node = new PeerNode(peerId, new TcpPeerEndpoint("localhost", 8080));
+
+        // Act 1 - Add new peer
+        await registry.AddOrUpdatePeerAsync(TestMeshId, node, PeerStatus.Active, CancellationToken.None);
+        var afterJoinVersion = registry.TopologyVersion;
+        afterJoinVersion.ShouldBeGreaterThan(initialVersion);
+
+        // Act 2 - Update existing peer with identical status -> version must NOT advance
+        await registry.AddOrUpdatePeerAsync(TestMeshId, node, PeerStatus.Active, CancellationToken.None);
+        registry.TopologyVersion.ShouldBe(afterJoinVersion);
+
+        // Act 3 - Status transition Active -> Suspect -> version must advance
+        await registry.AddOrUpdatePeerAsync(TestMeshId, node, PeerStatus.Suspect, CancellationToken.None);
+        var afterSuspectVersion = registry.TopologyVersion;
+        afterSuspectVersion.ShouldBeGreaterThan(afterSuspectVersion - 1);
+        afterSuspectVersion.ShouldBeGreaterThan(afterJoinVersion);
+
+        // Act 4 - Remove peer -> version must advance
+        await registry.RemovePeerAsync(TestMeshId, peerId, CancellationToken.None);
+        var afterRemoveVersion = registry.TopologyVersion;
+        afterRemoveVersion.ShouldBeGreaterThan(afterSuspectVersion);
+
+        // Act 5 - Remove non-existent peer -> version must NOT advance
+        await registry.RemovePeerAsync(TestMeshId, peerId, CancellationToken.None);
+        registry.TopologyVersion.ShouldBe(afterRemoveVersion);
+    }
 }

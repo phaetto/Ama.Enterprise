@@ -195,9 +195,11 @@ public sealed class AntiEntropyStateSyncIntegrationTests
     {
         // Arrange
         var mockSender = new Mock<IDirectMessageSender>();
+        var mockBroadcast = new Mock<IP2pAlgorithm>();
         var sp = BuildNode("Replica1", services =>
         {
             services.Replace(ServiceDescriptor.Singleton(mockSender.Object));
+            services.Replace(ServiceDescriptor.Singleton(mockBroadcast.Object));
         });
 
         var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
@@ -212,15 +214,18 @@ public sealed class AntiEntropyStateSyncIntegrationTests
         var registry = sp.GetRequiredService<IPeerRegistry>();
         await registry.AddOrUpdatePeerAsync(TestMeshId, peerNode, PeerStatus.Active, CancellationToken.None);
         
-        // Assert - Should trigger point-to-point direct message for anti-entropy right away
-        mockSender.Verify(p => p.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()), Times.Once());
+        // Assert - Should trigger targeted point-to-point direct message for the first peer without epidemic broadcasts
+        mockSender.Verify(p => p.SendDirectAsync(peerNode.Id, It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()), Times.Once());
+        mockBroadcast.Verify(p => p.BroadcastAsync(It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()), Times.Never());
         
-        // Act - Add second peer to test thread-safe connection check constraints
+        // Act - Add second peer and verify it also immediately receives its own point-to-point state sync without broadcast storms
         var peerNode2 = new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("http://localhost2", 5001));
         await registry.AddOrUpdatePeerAsync(TestMeshId, peerNode2, PeerStatus.Active, CancellationToken.None);
 
-        // Assert - Still averting overlapping broadcasts
-        mockSender.Verify(p => p.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()), Times.Once());
+        // Assert - Each newly joined peer received exactly one targeted direct sync and zero epidemic broadcasts
+        mockSender.Verify(p => p.SendDirectAsync(peerNode.Id, It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()), Times.Once());
+        mockSender.Verify(p => p.SendDirectAsync(peerNode2.Id, It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()), Times.Once());
+        mockBroadcast.Verify(p => p.BroadcastAsync(It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
     [IntegrationFact]

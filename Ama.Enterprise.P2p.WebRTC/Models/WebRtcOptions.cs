@@ -19,6 +19,12 @@ public sealed class WebRtcOptions : IEquatable<WebRtcOptions>
     /// </summary>
     public TimeSpan IceGatheringTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// Gets or sets the timeout applied to outbound WebRTC Data Channel send operations before evicting an unreachable peer.
+    /// Defaults to 5 seconds.
+    /// </summary>
+    public TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
     /// <inheritdoc />
     public bool Equals(WebRtcOptions? other)
     {
@@ -26,7 +32,8 @@ public sealed class WebRtcOptions : IEquatable<WebRtcOptions>
         if (ReferenceEquals(this, other)) return true;
 
         return IceServers.SequenceEqual(other.IceServers) &&
-               IceGatheringTimeout.Equals(other.IceGatheringTimeout);
+               IceGatheringTimeout.Equals(other.IceGatheringTimeout) &&
+               SendTimeout.Equals(other.SendTimeout);
     }
 
     /// <inheritdoc />
@@ -41,6 +48,7 @@ public sealed class WebRtcOptions : IEquatable<WebRtcOptions>
             hash.Add(server);
         }
         hash.Add(IceGatheringTimeout);
+        hash.Add(SendTimeout);
         return hash.ToHashCode();
     }
 }

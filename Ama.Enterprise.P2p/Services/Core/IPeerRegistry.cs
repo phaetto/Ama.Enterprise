@@ -8,8 +8,22 @@ using Ama.Enterprise.P2p.Models.Core;
 /// <summary>
 /// Manages the local node's routing table and awareness of other peers.
 /// </summary>
+/// <example>
+/// <code>
+/// var version = peerRegistry.TopologyVersion;
+/// var activePeers = await peerRegistry.GetPeersByStatusAsync("mesh-1", PeerStatus.Active, cancellationToken);
+/// </code>
+/// </example>
 public interface IPeerRegistry
 {
+    /// <summary>
+    /// Gets a monotonically increasing version stamp incremented whenever a peer joins, departs, or changes status.
+    /// Consumers can compare this value lock-free to cache derived topology structures (such as consistent hash rings)
+    /// and invalidate them only when peer membership or health changes.
+    /// A return value of <c>0</c> indicates that epoch tracking is not implemented by the custom registry, disabling epoch caching.
+    /// </summary>
+    long TopologyVersion => 0;
+
     /// <summary>
     /// Adds a new peer or updates the status and endpoint of an existing peer within a specific mesh.
     /// </summary>

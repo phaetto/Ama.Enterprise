@@ -3,6 +3,7 @@ namespace Ama.Enterprise.CRDT.Distributed.IntegrationTests;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -21,14 +22,21 @@ using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using Ama.Enterprise.CRDT.Distributed.Services.Observers;
 using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
+using Ama.Enterprise.P2p.Extensions;
+using Ama.Enterprise.P2p.Models.Algorithms;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Models.Transports;
+using Ama.Enterprise.P2p.Services;
 using Ama.Enterprise.P2p.Services.Core;
 using Ama.Enterprise.Project.Tests.Common.Attributes;
+using Ama.Enterprise.Project.Tests.Common.Networking;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Moq;
 using Shouldly;
+using Xunit;
 
 [CrdtAotType(typeof(ClusterTopologyObserverIntegrationTests.TopologyObserverDocState))]
 [CrdtAotType(typeof(Dictionary<string, string>))]
@@ -47,7 +55,8 @@ public sealed partial class ClusterTopologyObserverTestJsonContext : JsonSeriali
 /// and <see cref="ICrdtOrchestratorObserver"/> do not fire repeatedly or cause anti-entropy resync loops when
 /// non-local shard DVVs are trimmed from memory to keep memory footprint low.
 /// </summary>
-public sealed class ClusterTopologyObserverIntegrationTests : IAsyncDisposable
+public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManager resourceManager)
+    : IClassFixture<NetworkResourceManager>, IAsyncDisposable
 {
     private const string MeshId = "TopologyObserverMesh";
     private const string DocTypeAlias = "topo-obs-doc";
@@ -138,7 +147,9 @@ public sealed class ClusterTopologyObserverIntegrationTests : IAsyncDisposable
         }
     }
 
+    private readonly NetworkResourceManager resourceManager = resourceManager ?? throw new ArgumentNullException(nameof(resourceManager));
     private readonly List<TopologyTestNode> nodes = new();
+    private readonly List<LiveTcpTopologyNode> liveTcpNodes = new();
 
     [IntegrationFact]
     public async Task ShardedCluster_WhenDemotedShardsRemoveLocalDvv_DoesNotFireTopologyObserversRepeatedlyOrResendSnapshotsOnAntiEntropy()
@@ -358,7 +369,449 @@ public sealed class ClusterTopologyObserverIntegrationTests : IAsyncDisposable
         Volatile.Read(ref node2.OrchestratorObserver.TriggerCount).ShouldBe(0);
     }
 
-    private async Task<TopologyTestNode> CreateNodeAsync(string replicaId, int replicationFactor)
+    [IntegrationFact]
+    public async Task SequentialMultiNodeJoin_InNonShardedAndShardedModes_MapsAllReplicasBidirectionallyImmediately_EvenWithOneWayDiscovery()
+    {
+        // 1. Non-sharded 4-node sequential join (without manual ClusterTracker seeding and with periodic anti-entropy disabled)
+        using (var nonShardedFabric = new TopologyTestMeshFabric())
+        {
+            var nsNodes = new[]
+            {
+                await CreateNodeAsync("NS-Replica-1", replicationFactor: 1, enableSharding: false),
+                await CreateNodeAsync("NS-Replica-2", replicationFactor: 1, enableSharding: false),
+                await CreateNodeAsync("NS-Replica-3", replicationFactor: 1, enableSharding: false),
+                await CreateNodeAsync("NS-Replica-4", replicationFactor: 1, enableSharding: false)
+            };
+
+            foreach (var joining in nsNodes)
+            {
+                nonShardedFabric.RegisterNodeTransport(joining);
+            }
+
+            // Simulate sequential joins where only the newly joining node initiates discovery against existing nodes (one-way join trigger)
+            for (int i = 1; i < nsNodes.Length; i++)
+            {
+                for (int j = 0; j < i; j++)
+                {
+                    var existing = nsNodes[j];
+                    var joiner = nsNodes[i];
+
+                    // Existing node knows joiner passively in transport registry before joiner triggers outbound join
+                    // Register existing on joiner (triggers OnPeerJoinedAsync on joiner) and joiner on existing
+                    await existing.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(joiner.PeerId, new TcpPeerEndpoint("127.0.0.1", 9200 + i)), PeerStatus.Active, CancellationToken.None);
+                    await joiner.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(existing.PeerId, new TcpPeerEndpoint("127.0.0.1", 9200 + j)), PeerStatus.Active, CancellationToken.None);
+                }
+
+                await nonShardedFabric.DrainNetworkAsync();
+            }
+
+            foreach (var nodeA in nsNodes)
+            {
+                foreach (var nodeB in nsNodes)
+                {
+                    if (nodeA.PeerId == nodeB.PeerId)
+                    {
+                        continue;
+                    }
+
+                    nodeA.ClusterTracker.GetReplicaIdByPeerId(nodeB.PeerId.Value.ToString()).ShouldBe(nodeB.ReplicaId);
+                    nodeA.ClusterTracker.GetPeerIdByReplicaId(nodeB.ReplicaId).ShouldBe(nodeB.PeerId.Value.ToString());
+                }
+            }
+        }
+
+        // 2. Sharded asymmetric 3-node join: Peer B already has Peer A in IPeerRegistry while drops were active,
+        // then drops stop and ONLY Peer A fires OnPeerJoinedAsync -> Peer B must reply bidirectionally in 1 RTT!
+        using (var shardedFabric = new TopologyTestMeshFabric { DropDirectSyncMessages = true })
+        {
+            var s1 = await CreateNodeAsync("S-Replica-1", replicationFactor: 2, enableSharding: true, stabilizationDelayMs: 5000);
+            var s2 = await CreateNodeAsync("S-Replica-2", replicationFactor: 2, enableSharding: true, stabilizationDelayMs: 5000);
+            var s3 = await CreateNodeAsync("S-Replica-3", replicationFactor: 2, enableSharding: true, stabilizationDelayMs: 5000);
+
+            shardedFabric.RegisterNodeTransport(s1);
+            shardedFabric.RegisterNodeTransport(s2);
+            shardedFabric.RegisterNodeTransport(s3);
+
+            // Pre-populate s2 and s3 with s1 while direct syncs are dropped so s2 and s3 do NOT send initial join packets
+            await s2.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(s1.PeerId, new TcpPeerEndpoint("127.0.0.1", 9301)), PeerStatus.Active, CancellationToken.None);
+            await s3.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(s1.PeerId, new TcpPeerEndpoint("127.0.0.1", 9301)), PeerStatus.Active, CancellationToken.None);
+            // Clear s2/s3 outbound announcement timestamps by simulating fresh scope state before s1 connects
+            s2.Scope.ServiceProvider.GetRequiredService<ICrdtAntiEntropyCoordinator>().ClearPeerIdentityAnnouncement(s1.PeerId);
+            s3.Scope.ServiceProvider.GetRequiredService<ICrdtAntiEntropyCoordinator>().ClearPeerIdentityAnnouncement(s1.PeerId);
+
+            // Re-enable network and let ONLY s1 add s2 and s3 -> s1 sends unidirectional topology announcements to s2 and s3,
+            // and s2 and s3 must immediately reply bidirectionally so s1 ALSO maps s2 and s3 without waiting 5000ms!
+            shardedFabric.DropDirectSyncMessages = false;
+            await s1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(s2.PeerId, new TcpPeerEndpoint("127.0.0.1", 9302)), PeerStatus.Active, CancellationToken.None);
+            await s1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(s3.PeerId, new TcpPeerEndpoint("127.0.0.1", 9303)), PeerStatus.Active, CancellationToken.None);
+
+            await shardedFabric.DrainNetworkAsync();
+
+            s1.ClusterTracker.GetReplicaIdByPeerId(s2.PeerId.Value.ToString()).ShouldBe("S-Replica-2");
+            s1.ClusterTracker.GetReplicaIdByPeerId(s3.PeerId.Value.ToString()).ShouldBe("S-Replica-3");
+            s2.ClusterTracker.GetReplicaIdByPeerId(s1.PeerId.Value.ToString()).ShouldBe("S-Replica-1");
+            s3.ClusterTracker.GetReplicaIdByPeerId(s1.PeerId.Value.ToString()).ShouldBe("S-Replica-1");
+        }
+    }
+
+    [IntegrationFact]
+    public async Task PeerStatusFlap_DeadOrSuspectToActive_ImmediatelyRestoresReplicaMappingWithoutWaitingForPeriodicAntiEntropy()
+    {
+        using var fabric = new TopologyTestMeshFabric();
+        var node1 = await CreateNodeAsync("Flap-Replica-1", replicationFactor: 2, enableSharding: true, stabilizationDelayMs: 5000);
+        var node2 = await CreateNodeAsync("Flap-Replica-2", replicationFactor: 2, enableSharding: true, stabilizationDelayMs: 5000);
+
+        fabric.RegisterNodeTransport(node1);
+        fabric.RegisterNodeTransport(node2);
+
+        var peer2OnNode1 = new PeerNode(node2.PeerId, new TcpPeerEndpoint("127.0.0.1", 9402));
+        var peer1OnNode2 = new PeerNode(node1.PeerId, new TcpPeerEndpoint("127.0.0.1", 9401));
+
+        await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peer2OnNode1, PeerStatus.Active, CancellationToken.None);
+        await node2.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peer1OnNode2, PeerStatus.Active, CancellationToken.None);
+        await fabric.DrainNetworkAsync();
+
+        node1.ClusterTracker.GetReplicaIdByPeerId(node2.PeerId.Value.ToString()).ShouldBe("Flap-Replica-2");
+
+        // Simulate status flap on Node 1: Active -> Dead (unmaps PeerId in ClusterTracker while entry remains in InMemoryPeerRegistry) -> Suspect -> Active
+        await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peer2OnNode1, PeerStatus.Dead, CancellationToken.None);
+        node1.ClusterTracker.GetReplicaIdByPeerId(node2.PeerId.Value.ToString()).ShouldBeNull();
+
+        await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peer2OnNode1, PeerStatus.Suspect, CancellationToken.None);
+        node1.ClusterTracker.GetReplicaIdByPeerId(node2.PeerId.Value.ToString()).ShouldBeNull();
+
+        // Act - Recover from Suspect -> Active via AddOrUpdatePeerAsync (fires OnPeerStatusChangedAsync, NOT OnPeerJoinedAsync)
+        await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peer2OnNode1, PeerStatus.Active, CancellationToken.None);
+        await fabric.DrainNetworkAsync();
+
+        // Assert - Node 1 immediately re-exchanged topology announcements and restored Flap-Replica-2 mapping!
+        node1.ClusterTracker.GetReplicaIdByPeerId(node2.PeerId.Value.ToString()).ShouldBe("Flap-Replica-2");
+        node1.ClusterTracker.GetPeerIdByReplicaId("Flap-Replica-2").ShouldBe(node2.PeerId.Value.ToString());
+    }
+
+    [IntegrationFact]
+    public async Task ShardedStabilizationSync_WhenDeferredByInboundBacklog_RequeuesPendingPeersAndSyncsOnceBacklogClears()
+    {
+        var inboundQueue1 = new InboundMessageQueue<IMeshMessage>();
+        using var fabric = new TopologyTestMeshFabric();
+
+        var node1 = await CreateNodeAsync(
+            "Backlog-Replica-1",
+            replicationFactor: 2,
+            enableSharding: true,
+            stabilizationDelayMs: 150,
+            configureExtra: services =>
+            {
+                services.AddKeyedSingleton<IInboundMessageQueue<IMeshMessage>>(MeshId, inboundQueue1);
+            });
+        var node2 = await CreateNodeAsync(
+            "Backlog-Replica-2",
+            replicationFactor: 2,
+            enableSharding: true,
+            stabilizationDelayMs: 5000);
+
+        // Node 2 has an existing document before Node 1 joins the mesh; flush pre-join ActiveSync broadcasts
+        // before wiring the shared mesh fabric so convergence relies strictly on stabilized anti-entropy.
+        await node2.Orchestrator.CreateDocumentAsync("backlog-doc-1", DocTypeAlias, CancellationToken.None);
+        await node2.Orchestrator.ApplyIntentAsync<TopologyObserverDocState>(
+            "backlog-doc-1",
+            new MapSetIntent("K1", "RecoveredAfterBacklog"),
+            nameof(TopologyObserverDocState.DataMap),
+            IntentDeliveryMode.Acknowledged,
+            CancellationToken.None);
+        await node2.Orchestrator.FlushAsync(CancellationToken.None);
+        foreach (var patchObserver in node2.Scope.ServiceProvider.GetServices<IDocumentPatchObserver>())
+        {
+            await patchObserver.FlushAsync(CancellationToken.None);
+        }
+
+        fabric.RegisterNodeTransport(node1);
+        fabric.RegisterNodeTransport(node2);
+
+        // Hold an artificial message in Node 1's inbound network queue so PendingCount == 1 when the 150ms stabilization timer fires
+        var payloadBytes = System.Text.Encoding.UTF8.GetBytes("1,2,3");
+        var heldMsg = new GossipMessage(
+            MeshId,
+            "1.0.0",
+            Guid.NewGuid(),
+            node2.PeerId,
+            1,
+            payloadBytes);
+        await inboundQueue1.WriteAsync(heldMsg, CancellationToken.None);
+        inboundQueue1.PendingCount.ShouldBe(1);
+
+        // Register peers (Node 1 has 150ms stabilization delay; Node 2 has 5000ms so only Node 1's stabilized timer drives data sync)
+        await node2.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(node1.PeerId, new TcpPeerEndpoint("127.0.0.1", 9501)), PeerStatus.Active, CancellationToken.None);
+        await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(node2.PeerId, new TcpPeerEndpoint("127.0.0.1", 9502)), PeerStatus.Active, CancellationToken.None);
+        await fabric.DrainNetworkAsync();
+
+        // Wait 220ms (past the first 150ms tick, but well within the 5 * 150ms = 750ms max deferral cap)
+        await Task.Delay(220);
+        await fabric.DrainNetworkAsync();
+
+        // Verify Node 1 deferred the full data shard sync while backlog was active (only the initial topology announcement sent so far from Node 1)
+        var fullSyncsFromNode1WhileBacklogged = fabric.RecordedMessages
+            .Count(m => m.Sender == node1.PeerId && m.MessageType == "CrdtSync");
+        fullSyncsFromNode1WhileBacklogged.ShouldBe(1);
+
+        var docWhileBacklogged = node1.Orchestrator.TryGetLocalDocument<TopologyObserverDocState>("backlog-doc-1");
+        if (docWhileBacklogged != null)
+        {
+            docWhileBacklogged.ReadData().DataMap.ContainsKey("K1").ShouldBeFalse();
+        }
+
+        // Clear the held message from inboundQueue1 so PendingCount drops to 0 (break once empty since the channel writer stays open)
+        using (var drainCts = new CancellationTokenSource(TimeSpan.FromSeconds(2)))
+        {
+            await foreach (var _ in inboundQueue1.ReadAllAsync(drainCts.Token))
+            {
+                if (inboundQueue1.PendingCount == 0)
+                {
+                    break;
+                }
+            }
+        }
+
+        inboundQueue1.PendingCount.ShouldBe(0);
+
+        // Wait for the automatically rescheduled 150ms timer to fire now that the backlog is cleared
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        while (!cts.Token.IsCancellationRequested)
+        {
+            await fabric.DrainNetworkAsync();
+            var syncCount = fabric.RecordedMessages.Count(m => m.Sender == node1.PeerId && m.MessageType == "CrdtSync");
+            var localDoc = node1.Orchestrator.TryGetLocalDocument<TopologyObserverDocState>("backlog-doc-1");
+            if (syncCount > fullSyncsFromNode1WhileBacklogged &&
+                localDoc != null &&
+                localDoc.ReadData().DataMap.TryGetValue("K1", out var val) &&
+                val == "RecoveredAfterBacklog")
+            {
+                break;
+            }
+
+            await Task.Delay(40);
+        }
+
+        await node1.Orchestrator.FlushAsync(CancellationToken.None);
+        var convergedData = await node1.Orchestrator.GetDocumentDataAsync<TopologyObserverDocState>("backlog-doc-1", CancellationToken.None);
+        convergedData.DataMap.ShouldContainKeyAndValue("K1", "RecoveredAfterBacklog");
+        fabric.RecordedMessages.Count(m => m.Sender == node1.PeerId && m.MessageType == "CrdtSync")
+            .ShouldBeGreaterThan(fullSyncsFromNode1WhileBacklogged);
+    }
+
+    [IntegrationFact]
+    public async Task ReconnectedReplicaWithNewPeerId_ImmediatelyReplacesStalePeerIdAcrossPatchAndRpcPayloads()
+    {
+        var node1 = await CreateNodeAsync("Target-Replica-1", replicationFactor: 2);
+        var serializer = node1.ServiceProvider.GetRequiredService<ICrdtSerializer>();
+
+        await node1.Orchestrator.CreateDocumentAsync("remap-doc-1", DocTypeAlias, CancellationToken.None);
+
+        // Seed stale PeerId_1 -> "Restarting-Replica" in Node 1's ClusterTracker (simulating pre-crash session before 30s failure detection)
+        var stalePeerId = new PeerId(Guid.NewGuid());
+        node1.ClusterTracker.UpdatePeerState("Restarting-Replica", stalePeerId.Value.ToString(), new ShardVersionVectorMap());
+        node1.ClusterTracker.GetPeerIdByReplicaId("Restarting-Replica").ShouldBe(stalePeerId.Value.ToString());
+
+        // 1. Restarting-Replica reconnects with newPeerIdA and sends a CrdtReadReq RPC before stalePeerId times out
+        var newPeerIdA = new PeerId(Guid.NewGuid());
+        await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(newPeerIdA, new TcpPeerEndpoint("127.0.0.1", 9601)), PeerStatus.Active, CancellationToken.None);
+
+        var readReq = new CrdtReadRequestDto
+        {
+            CorrelationId = Guid.NewGuid(),
+            DocumentId = "remap-doc-1",
+            DocumentTypeAlias = DocTypeAlias
+        };
+        var readWrapper = new CrdtMessageWrapper("remap-doc-1", "CrdtReadReq", serializer.SerializeToBytes(readReq), "Restarting-Replica", DocTypeAlias);
+        await node1.PayloadHandler.HandlePayloadAsync(MeshId, newPeerIdA, serializer.SerializeToBytes(readWrapper), CancellationToken.None);
+
+        node1.ClusterTracker.GetReplicaIdByPeerId(stalePeerId.Value.ToString()).ShouldBeNull();
+        node1.ClusterTracker.GetReplicaIdByPeerId(newPeerIdA.Value.ToString()).ShouldBe("Restarting-Replica");
+        node1.ClusterTracker.GetPeerIdByReplicaId("Restarting-Replica").ShouldBe(newPeerIdA.Value.ToString());
+
+        // 2. Restarting-Replica restarts AGAIN with newPeerIdB and sends a CrdtPatch (even with empty operations / non-local shard)
+        var newPeerIdB = new PeerId(Guid.NewGuid());
+        var patchMsg = new CrdtPatchMessage("Restarting-Replica", new CrdtPatch(Array.Empty<CrdtOperation>()));
+        var patchWrapper = new CrdtMessageWrapper("remap-doc-1", "CrdtPatch", serializer.SerializeToBytes(patchMsg), "Restarting-Replica", DocTypeAlias);
+        await node1.PayloadHandler.HandlePayloadAsync(MeshId, newPeerIdB, serializer.SerializeToBytes(patchWrapper), CancellationToken.None);
+
+        node1.ClusterTracker.GetReplicaIdByPeerId(newPeerIdA.Value.ToString()).ShouldBeNull();
+        node1.ClusterTracker.GetReplicaIdByPeerId(newPeerIdB.Value.ToString()).ShouldBe("Restarting-Replica");
+        node1.ClusterTracker.GetPeerIdByReplicaId("Restarting-Replica").ShouldBe(newPeerIdB.Value.ToString());
+    }
+
+    [IntegrationFact]
+    public async Task AntiEntropyCoordinator_PrioritizesAllUnmappedPeersBeforeRandomMappedPeerSelection()
+    {
+        var node1 = await CreateNodeAsync("Priority-Replica-1", replicationFactor: 2, enableSharding: true, stabilizationDelayMs: 60000);
+        var serializer = node1.ServiceProvider.GetRequiredService<ICrdtSerializer>();
+
+        var mappedPeers = Enumerable.Range(1, 4).Select(_ => new PeerId(Guid.NewGuid())).ToArray();
+        var unmappedPeers = Enumerable.Range(1, 2).Select(_ => new PeerId(Guid.NewGuid())).ToArray();
+
+        // Register 4 already-mapped peers and 2 un-mapped peers in IPeerRegistry
+        for (int i = 0; i < mappedPeers.Length; i++)
+        {
+            await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(mappedPeers[i], new TcpPeerEndpoint("127.0.0.1", 9700 + i)), PeerStatus.Active, CancellationToken.None);
+            node1.ClusterTracker.UpdatePeerState($"Mapped-Replica-{i + 1}", mappedPeers[i].Value.ToString(), new ShardVersionVectorMap());
+        }
+
+        for (int i = 0; i < unmappedPeers.Length; i++)
+        {
+            await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(unmappedPeers[i], new TcpPeerEndpoint("127.0.0.1", 9750 + i)), PeerStatus.Active, CancellationToken.None);
+            // Simulate that initial join sync was missed/dropped so these 2 active peers remain un-mapped in ClusterTracker
+            node1.ClusterTracker.RemovePeerByNetworkId(unmappedPeers[i].Value.ToString());
+        }
+
+        var dispatchedTargets = new ConcurrentBag<(PeerId Target, CrdtStateSyncMessage SyncMsg)>();
+        node1.SenderMock.Reset();
+        node1.SenderMock
+            .Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Callback<PeerId, ReadOnlyMemory<byte>, CancellationToken>((target, payload, _) =>
+            {
+                var wrapper = serializer.DeserializeFromBytes<CrdtMessageWrapper>(payload.ToArray());
+                if (wrapper.MessageType == "CrdtSync")
+                {
+                    var sync = serializer.DeserializeFromBytes<CrdtStateSyncMessage>(wrapper.Payload!);
+                    dispatchedTargets.Add((target, sync));
+                }
+            })
+            .Returns(Task.CompletedTask);
+
+        // Act - Execute a single anti-entropy dispatch cycle
+        await node1.Orchestrator.DispatchAntiEntropyStateAsync(CancellationToken.None);
+
+        // Assert - Both un-mapped peers were deterministically targeted immediately (as topology announcements in sharded mode),
+        // AND 1 random already-mapped peer also received a regular anti-entropy state sync!
+        var results = dispatchedTargets.ToList();
+        results.Count.ShouldBe(3);
+
+        foreach (var unmapped in unmappedPeers)
+        {
+            results.ShouldContain(x => x.Target == unmapped && x.SyncMsg.IsTopologyAnnouncementOnly);
+        }
+
+        results.Count(x => mappedPeers.Contains(x.Target) && !x.SyncMsg.IsTopologyAnnouncementOnly).ShouldBe(1);
+    }
+
+    [IntegrationFact]
+    public async Task LiveTcpSequentialMultiNodeJoin_InNonShardedAndShardedModes_MapsAllReplicasBidirectionallyUnder200Milliseconds()
+    {
+        // 1. Non-sharded 3-node sequential join over real TCP sockets
+        var nonShardedDirectory = new LiveTcpHandshakeDirectory();
+        var ns1 = await CreateLiveTcpNodeAsync("LiveNS-Replica-1", enableSharding: false, replicationFactor: 1, stabilizationDelayMs: 0, enableGracefulGoodbye: true, nonShardedDirectory);
+        var ns2 = await CreateLiveTcpNodeAsync("LiveNS-Replica-2", enableSharding: false, replicationFactor: 1, stabilizationDelayMs: 0, enableGracefulGoodbye: true, nonShardedDirectory);
+        var ns3 = await CreateLiveTcpNodeAsync("LiveNS-Replica-3", enableSharding: false, replicationFactor: 1, stabilizationDelayMs: 0, enableGracefulGoodbye: true, nonShardedDirectory);
+
+        // Pre-warm serializer so cold JIT compilation does not skew sub-200ms network mapping measurements
+        WarmUpSerializer(ns1.ServiceProvider.GetRequiredService<ICrdtSerializer>());
+
+        var sw = Stopwatch.StartNew();
+        (await ns2.HandshakeCoordinator.HandshakeAsync(ns1.HandshakeAddress, registerPeer: true, CancellationToken.None)).ShouldNotBeNull();
+        await WaitForBidirectionalMappingAsync([ns1, ns2], TimeSpan.FromSeconds(2));
+        sw.Stop();
+        sw.ElapsedMilliseconds.ShouldBeLessThan(200, "Non-sharded 2nd node join should map ReplicaIds bidirectionally in < 200ms.");
+
+        sw.Restart();
+        await Task.WhenAll(
+            ns3.HandshakeCoordinator.HandshakeAsync(ns1.HandshakeAddress, registerPeer: true, CancellationToken.None),
+            ns3.HandshakeCoordinator.HandshakeAsync(ns2.HandshakeAddress, registerPeer: true, CancellationToken.None));
+        await WaitForBidirectionalMappingAsync([ns1, ns2, ns3], TimeSpan.FromSeconds(2));
+        sw.Stop();
+        sw.ElapsedMilliseconds.ShouldBeLessThan(200, "Non-sharded 3rd node sequential join should map all ReplicaIds bidirectionally in < 200ms.");
+
+        // 2. Sharded 3-node sequential join over real TCP sockets (with 5000ms stabilization window and 3600s anti-entropy disabled)
+        var shardedDirectory = new LiveTcpHandshakeDirectory();
+        var sh1 = await CreateLiveTcpNodeAsync("LiveS-Replica-1", enableSharding: true, replicationFactor: 2, stabilizationDelayMs: 5000, enableGracefulGoodbye: true, shardedDirectory);
+        var sh2 = await CreateLiveTcpNodeAsync("LiveS-Replica-2", enableSharding: true, replicationFactor: 2, stabilizationDelayMs: 5000, enableGracefulGoodbye: true, shardedDirectory);
+        var sh3 = await CreateLiveTcpNodeAsync("LiveS-Replica-3", enableSharding: true, replicationFactor: 2, stabilizationDelayMs: 5000, enableGracefulGoodbye: true, shardedDirectory);
+
+        sw.Restart();
+        (await sh2.HandshakeCoordinator.HandshakeAsync(sh1.HandshakeAddress, registerPeer: true, CancellationToken.None)).ShouldNotBeNull();
+        await WaitForBidirectionalMappingAsync([sh1, sh2], TimeSpan.FromSeconds(2));
+        sw.Stop();
+        sw.ElapsedMilliseconds.ShouldBeLessThan(200, "Sharded 2nd node join should map ReplicaIds bidirectionally in < 200ms without waiting for stabilization timer.");
+
+        sw.Restart();
+        await Task.WhenAll(
+            sh3.HandshakeCoordinator.HandshakeAsync(sh1.HandshakeAddress, registerPeer: true, CancellationToken.None),
+            sh3.HandshakeCoordinator.HandshakeAsync(sh2.HandshakeAddress, registerPeer: true, CancellationToken.None));
+        await WaitForBidirectionalMappingAsync([sh1, sh2, sh3], TimeSpan.FromSeconds(2));
+        sw.Stop();
+        sw.ElapsedMilliseconds.ShouldBeLessThan(200, "Sharded 3rd node sequential join should map all ReplicaIds bidirectionally in < 200ms.");
+    }
+
+    [IntegrationFact]
+    public async Task LiveTcpCrashedReplicaRestart_WithSameReplicaIdAndNewPeerId_ReplacesStalePeerIdOnFirstHandshakeAndRoutesRpcImmediately()
+    {
+        var directory = new LiveTcpHandshakeDirectory();
+        var nodeA = await CreateLiveTcpNodeAsync("CrashTest-Replica-A", enableSharding: true, replicationFactor: 1, stabilizationDelayMs: 50, enableGracefulGoodbye: false, directory, activeSyncEnabled: false);
+        var nodeBCrashed = await CreateLiveTcpNodeAsync("CrashTest-Replica-B", enableSharding: true, replicationFactor: 1, stabilizationDelayMs: 50, enableGracefulGoodbye: false, directory, activeSyncEnabled: false);
+
+        WarmUpSerializer(nodeA.ServiceProvider.GetRequiredService<ICrdtSerializer>());
+
+        (await nodeBCrashed.HandshakeCoordinator.HandshakeAsync(nodeA.HandshakeAddress, registerPeer: true, CancellationToken.None)).ShouldNotBeNull();
+        await WaitForBidirectionalMappingAsync([nodeA, nodeBCrashed], TimeSpan.FromSeconds(2));
+
+        var stalePeerIdB = nodeBCrashed.PeerId;
+        nodeA.ClusterTracker.GetPeerIdByReplicaId("CrashTest-Replica-B").ShouldBe(stalePeerIdB.Value.ToString());
+
+        // Find a document ID whose shard hashes exclusively to CrashTest-Replica-B (so Node A must forward RPC reads/intents to Replica-B)
+        string? docOwnedByB = null;
+        for (int i = 1; i <= 100; i++)
+        {
+            var candidate = $"crash-owner-b-{i}";
+            var targets = await nodeA.DistributionManager.GetTargetNodesForShardAsync($"shard-{candidate}", CancellationToken.None);
+            if (targets.Count == 1 && string.Equals(targets[0], "CrashTest-Replica-B", StringComparison.Ordinal))
+            {
+                docOwnedByB = candidate;
+                break;
+            }
+        }
+
+        docOwnedByB.ShouldNotBeNull();
+
+        // Simulate abrupt crash of Node B (EnableGracefulGoodbye = false, 60s failure detector TTL -> stalePeerIdB remains mapped on Node A)
+        directory.Unregister(nodeBCrashed.HandshakeAddress);
+        await StopLiveTcpNodeAsync(nodeBCrashed);
+
+        nodeA.ClusterTracker.GetPeerIdByReplicaId("CrashTest-Replica-B").ShouldBe(stalePeerIdB.Value.ToString());
+
+        // Act - Restart CrashTest-Replica-B with the SAME ReplicaId and a brand-new PeerId + new TCP port
+        var nodeBRestarted = await CreateLiveTcpNodeAsync("CrashTest-Replica-B", enableSharding: true, replicationFactor: 1, stabilizationDelayMs: 50, enableGracefulGoodbye: false, directory, activeSyncEnabled: false);
+        nodeBRestarted.PeerId.ShouldNotBe(stalePeerIdB);
+
+        var sw = Stopwatch.StartNew();
+        (await nodeBRestarted.HandshakeCoordinator.HandshakeAsync(nodeA.HandshakeAddress, registerPeer: true, CancellationToken.None)).ShouldNotBeNull();
+        await WaitForBidirectionalMappingAsync([nodeA, nodeBRestarted], TimeSpan.FromSeconds(2));
+        sw.Stop();
+
+        // Assert 1 - Stale PeerId was evicted and replaced with new PeerId in < 200ms
+        sw.ElapsedMilliseconds.ShouldBeLessThan(200);
+        nodeA.ClusterTracker.GetReplicaIdByPeerId(stalePeerIdB.Value.ToString()).ShouldBeNull();
+        nodeA.ClusterTracker.GetReplicaIdByPeerId(nodeBRestarted.PeerId.Value.ToString()).ShouldBe("CrashTest-Replica-B");
+        nodeA.ClusterTracker.GetPeerIdByReplicaId("CrashTest-Replica-B").ShouldBe(nodeBRestarted.PeerId.Value.ToString());
+
+        // Assert 2 - Node A immediately forwards acknowledged intents and reads to restarted Replica-B without hitting stalePeerIdB timeouts
+        await nodeA.Orchestrator.CreateDocumentAsync(docOwnedByB!, DocTypeAlias, CancellationToken.None);
+        var forwarded = await nodeA.Orchestrator.ApplyIntentAsync<TopologyObserverDocState>(
+            docOwnedByB!,
+            new MapSetIntent("AfterRestart", "ImmediateFailoverToNewPeerId"),
+            nameof(TopologyObserverDocState.DataMap),
+            IntentDeliveryMode.Acknowledged,
+            CancellationToken.None);
+        forwarded.ShouldBeTrue();
+
+        var remoteState = await nodeA.Orchestrator.GetDocumentDataAsync<TopologyObserverDocState>(docOwnedByB!, CancellationToken.None);
+        remoteState.DataMap.ShouldContainKeyAndValue("AfterRestart", "ImmediateFailoverToNewPeerId");
+    }
+
+    private async Task<TopologyTestNode> CreateNodeAsync(
+        string replicaId,
+        int replicationFactor,
+        bool enableSharding = true,
+        int stabilizationDelayMs = 500,
+        Action<IServiceCollection>? configureExtra = null)
     {
         var senderMock = new Mock<IDirectMessageSender>();
         var gossipMock = new Mock<IP2pAlgorithm>();
@@ -371,7 +824,8 @@ public sealed class ClusterTopologyObserverIntegrationTests : IAsyncDisposable
 
         services.AddDistributedCrdtCore(opt =>
         {
-            opt.EnableSharding = true;
+            opt.EnableSharding = enableSharding;
+            opt.TopologyStabilizationDelayMilliseconds = stabilizationDelayMs;
             opt.ShardReplicationFactor = replicationFactor;
             opt.VirtualNodesPerReplica = 32;
             opt.ActiveSyncEnabled = true;
@@ -401,6 +855,8 @@ public sealed class ClusterTopologyObserverIntegrationTests : IAsyncDisposable
         services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
         services.AddSingleton<IP2pRpcCorrelator, P2pRpcCorrelator>();
         services.AddSingleton(new P2pMeshMetadata(MeshId));
+
+        configureExtra?.Invoke(services);
 
         var sp = services.BuildServiceProvider();
         var hostedServices = sp.GetServices<IHostedService>().ToList();
@@ -492,6 +948,12 @@ public sealed class ClusterTopologyObserverIntegrationTests : IAsyncDisposable
         public ConcurrentQueue<RecordedWireMessageDto> RecordedMessages { get; } = new();
 
         public IReadOnlyList<TopologyTestNode> GetActiveNodes() => activeNodes.Values.ToList();
+
+        public void RegisterNodeTransport(TopologyTestNode node)
+        {
+            WireNodeTransport(node);
+            activeNodes[node.PeerId] = node;
+        }
 
         public async Task ConnectTransportOnlyAsync(params TopologyTestNode[] nodesToConnect)
         {
@@ -619,15 +1081,32 @@ public sealed class ClusterTopologyObserverIntegrationTests : IAsyncDisposable
 
                     var copy = payload.ToArray();
                     var wrapper = serializer.DeserializeFromBytes<CrdtMessageWrapper>(copy);
-                    var recipients = activeNodes.Values.Where(other => other.PeerId != node.PeerId).ToList();
-
-                    foreach (var recipient in recipients)
-                    {
-                        RecordedMessages.Enqueue(new RecordedWireMessageDto(node.PeerId, recipient.PeerId, wrapper.DocumentId, wrapper.MessageType));
-                    }
 
                     inFlightPackets.Add(Task.Run(async () =>
                     {
+                        if (isDisposed)
+                        {
+                            return;
+                        }
+
+                        var activePeerIds = (await node.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None).ConfigureAwait(false))
+                            .Select(p => p.Id)
+                            .ToHashSet();
+
+                        var recipients = activeNodes.Values
+                            .Where(other => other.PeerId != node.PeerId && activePeerIds.Contains(other.PeerId))
+                            .ToList();
+
+                        if (recipients.Count == 0)
+                        {
+                            return;
+                        }
+
+                        foreach (var recipient in recipients)
+                        {
+                            RecordedMessages.Enqueue(new RecordedWireMessageDto(node.PeerId, recipient.PeerId, wrapper.DocumentId, wrapper.MessageType));
+                        }
+
                         var tasks = recipients.Select(r =>
                             r.PayloadHandler.HandlePayloadAsync(MeshId, node.PeerId, copy, CancellationToken.None));
                         await Task.WhenAll(tasks).ConfigureAwait(false);
@@ -638,8 +1117,275 @@ public sealed class ClusterTopologyObserverIntegrationTests : IAsyncDisposable
         }
     }
 
+    private async Task<LiveTcpTopologyNode> CreateLiveTcpNodeAsync(
+        string replicaId,
+        bool enableSharding,
+        int replicationFactor,
+        int stabilizationDelayMs,
+        bool enableGracefulGoodbye,
+        LiveTcpHandshakeDirectory handshakeDirectory,
+        bool activeSyncEnabled = true)
+    {
+        var listenPort = resourceManager.GetNextPort();
+        var peerId = new PeerId(Guid.NewGuid());
+        var localEndpoint = new TcpPeerEndpoint("127.0.0.1", listenPort);
+        var handshakeAddress = HandshakeAddress.Parse($"tcp://127.0.0.1:{listenPort}");
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+
+        services.AddP2pMesh(MeshId, opt =>
+            {
+                opt.LocalPeerId = peerId.Value;
+                opt.HealthCheckInterval = TimeSpan.FromSeconds(60);
+                opt.EnableGracefulGoodbye = enableGracefulGoodbye;
+                opt.GoodbyeTimeout = TimeSpan.FromMilliseconds(300);
+            })
+            .ConfigureFailureDetector(fd =>
+            {
+                fd.HeartbeatInterval = TimeSpan.FromSeconds(60);
+                fd.EnableActiveHeartbeats = false;
+            })
+            .AddGossipNetwork()
+            .AddTcpTransport(tcp =>
+            {
+                tcp.ListenHost = "127.0.0.1";
+                tcp.ListenPort = listenPort;
+                tcp.SendTimeout = TimeSpan.FromSeconds(1);
+            });
+
+        services.AddDistributedCrdtCore(opt =>
+        {
+            opt.EnableSharding = enableSharding;
+            opt.ShardReplicationFactor = replicationFactor;
+            opt.VirtualNodesPerReplica = 32;
+            opt.TopologyStabilizationDelayMilliseconds = stabilizationDelayMs;
+            opt.ActiveSyncEnabled = activeSyncEnabled;
+            opt.ActiveSyncDebounceMilliseconds = 0;
+            opt.RpcTimeoutMilliseconds = 1500;
+            opt.RpcMaxRetries = 2;
+            opt.AntiEntropyInitialDelaySeconds = 3600;
+            opt.AntiEntropyIntervalSeconds = 3600;
+            opt.AntiEntropyMaxAdaptiveIntervalSeconds = 3600;
+            opt.CheckpointIntervalSeconds = 3600;
+            opt.MaintenanceIntervalSeconds = 3600;
+            opt.EnableGracefulShutdown = false;
+        });
+
+        services.AddCrdt()
+                .AddCrdtAotContext(new ClusterTopologyObserverTestAotContext())
+                .AddCrdtJsonTypeInfoResolver(ClusterTopologyObserverTestJsonContext.Default)
+                .AddCrdtShardIdProvider<PerDocumentShardIdProvider>();
+
+        services.AddDistributedDocumentType<TopologyObserverDocState>(DocTypeAlias);
+        services.AddDistributedCrdtReplica(replicaId, MeshId);
+
+        var sp = services.BuildServiceProvider();
+        var hostedServices = sp.GetServices<IHostedService>().ToList();
+        foreach (var hs in hostedServices)
+        {
+            await hs.StartAsync(CancellationToken.None);
+        }
+
+        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
+        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
+
+        var peerRegistry = sp.GetRequiredService<IPeerRegistry>();
+        var failureDetector = sp.GetRequiredKeyedService<IFailureDetector>(MeshId);
+        var authenticator = sp.GetKeyedService<IPeerAuthenticator>(MeshId);
+
+        var handshakerMock = new Mock<IPeerHandshaker>();
+        handshakerMock.SetupGet(h => h.LocalHandshakeAddress).Returns(handshakeAddress);
+        handshakerMock
+            .Setup(h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), It.IsAny<HandshakeAddress>(), It.IsAny<CancellationToken>()))
+            .Returns((PeerHandshakePayload initiatorPayload, HandshakeAddress targetAddr, CancellationToken ct) =>
+                handshakeDirectory.ExecuteInboundHandshakeAsync(initiatorPayload, targetAddr, ct));
+
+        var coordinator = new PeerHandshakeCoordinator(
+            MeshId,
+            sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
+            localEndpoint,
+            handshakerMock.Object,
+            authenticator,
+            failureDetector,
+            peerRegistry,
+            sp.GetRequiredService<ILogger<PeerHandshakeCoordinator>>());
+
+        var liveNode = new LiveTcpTopologyNode(
+            replicaId,
+            peerId,
+            localEndpoint,
+            handshakeAddress,
+            sp,
+            scope,
+            scope.Orchestrator,
+            scope.ClusterTracker,
+            scope.ServiceProvider.GetRequiredService<IShardDistributionManager>(),
+            peerRegistry,
+            failureDetector,
+            authenticator,
+            coordinator,
+            hostedServices);
+
+        handshakeDirectory.Register(liveNode);
+        liveTcpNodes.Add(liveNode);
+        return liveNode;
+    }
+
+    private static async Task StopLiveTcpNodeAsync(LiveTcpTopologyNode node)
+    {
+        if (node.IsStopped)
+        {
+            return;
+        }
+
+        node.IsStopped = true;
+        foreach (var hs in node.HostedServices)
+        {
+            try
+            {
+                await hs.StopAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
+        }
+
+        if (node.ServiceProvider is IAsyncDisposable asyncSp)
+        {
+            await asyncSp.DisposeAsync();
+        }
+        else if (node.ServiceProvider is IDisposable dispSp)
+        {
+            dispSp.Dispose();
+        }
+    }
+
+    private static async Task WaitForBidirectionalMappingAsync(IReadOnlyList<LiveTcpTopologyNode> expectedNodes, TimeSpan timeout)
+    {
+        using var cts = new CancellationTokenSource(timeout);
+        while (!cts.Token.IsCancellationRequested)
+        {
+            var allMapped = true;
+            for (int i = 0; i < expectedNodes.Count && allMapped; i++)
+            {
+                var nodeA = expectedNodes[i];
+                for (int j = 0; j < expectedNodes.Count; j++)
+                {
+                    if (i == j)
+                    {
+                        continue;
+                    }
+
+                    var nodeB = expectedNodes[j];
+                    var mappedPeerId = nodeA.ClusterTracker.GetPeerIdByReplicaId(nodeB.ReplicaId);
+                    var mappedReplicaId = nodeA.ClusterTracker.GetReplicaIdByPeerId(nodeB.PeerId.Value.ToString());
+                    if (!string.Equals(mappedPeerId, nodeB.PeerId.Value.ToString(), StringComparison.Ordinal) ||
+                        !string.Equals(mappedReplicaId, nodeB.ReplicaId, StringComparison.Ordinal))
+                    {
+                        allMapped = false;
+                        break;
+                    }
+                }
+            }
+
+            if (allMapped)
+            {
+                return;
+            }
+
+            await Task.Delay(5, cts.Token);
+        }
+
+        throw new TimeoutException("Timed out waiting for bidirectional ReplicaId <-> PeerId mapping across live TCP nodes.");
+    }
+
+    private static void WarmUpSerializer(ICrdtSerializer serializer)
+    {
+        var warmupSync = new CrdtStateSyncMessage("warmup", new ShardVersionVectorMap(), IsTopologyAnnouncementOnly: true);
+        var syncBytes = serializer.SerializeToBytes(warmupSync);
+        var wrapper = new CrdtMessageWrapper("Cluster", "CrdtSync", syncBytes, "warmup");
+        var wireBytes = serializer.SerializeToBytes(wrapper);
+        _ = serializer.DeserializeFromBytes<CrdtMessageWrapper>(wireBytes);
+        _ = serializer.DeserializeFromBytes<CrdtStateSyncMessage>(syncBytes);
+    }
+
+    private sealed class LiveTcpHandshakeDirectory
+    {
+        private readonly ConcurrentDictionary<string, LiveTcpTopologyNode> registeredNodes = new(StringComparer.Ordinal);
+
+        public void Register(LiveTcpTopologyNode node)
+        {
+            registeredNodes[node.HandshakeAddress.Value] = node;
+        }
+
+        public void Unregister(HandshakeAddress address)
+        {
+            if (!address.IsEmpty)
+            {
+                registeredNodes.TryRemove(address.Value, out _);
+            }
+        }
+
+        public async Task<PeerHandshakePayload?> ExecuteInboundHandshakeAsync(
+            PeerHandshakePayload initiatorPayload,
+            HandshakeAddress targetAddress,
+            CancellationToken cancellationToken)
+        {
+            if (targetAddress.IsEmpty || !registeredNodes.TryGetValue(targetAddress.Value, out var targetNode) || targetNode.IsStopped)
+            {
+                return null;
+            }
+
+            var initiatorData = initiatorPayload.HandshakeData ?? Array.Empty<byte>();
+            var isAuthenticated = await targetNode.Authenticator
+                .AuthenticateAsync(initiatorPayload.Node, initiatorData, cancellationToken)
+                .ConfigureAwait(false);
+            if (!isAuthenticated)
+            {
+                return null;
+            }
+
+            await targetNode.FailureDetector.RecordHeartbeatAsync(initiatorPayload.Node.Id, cancellationToken).ConfigureAwait(false);
+            await targetNode.PeerRegistry.AddOrUpdatePeerAsync(MeshId, initiatorPayload.Node, PeerStatus.Active, cancellationToken).ConfigureAwait(false);
+
+            var targetAuthBytes = await targetNode.Authenticator.GetLocalHandshakeDataAsync(cancellationToken).ConfigureAwait(false);
+            return new PeerHandshakePayload
+            {
+                Node = new PeerNode(targetNode.PeerId, targetNode.LocalEndpoint),
+                HandshakeData = targetAuthBytes.IsEmpty ? Array.Empty<byte>() : targetAuthBytes.ToArray()
+            };
+        }
+    }
+
+    private sealed record LiveTcpTopologyNode(
+        string ReplicaId,
+        PeerId PeerId,
+        TcpPeerEndpoint LocalEndpoint,
+        HandshakeAddress HandshakeAddress,
+        IServiceProvider ServiceProvider,
+        IDistributedCrdtScope Scope,
+        ICrdtDocumentOrchestrator Orchestrator,
+        IClusterStateTracker ClusterTracker,
+        IShardDistributionManager DistributionManager,
+        IPeerRegistry PeerRegistry,
+        IFailureDetector FailureDetector,
+        IPeerAuthenticator Authenticator,
+        IPeerHandshakeCoordinator HandshakeCoordinator,
+        IReadOnlyList<IHostedService> HostedServices)
+    {
+        public bool IsStopped { get; set; }
+    }
+
     public async ValueTask DisposeAsync()
     {
+        foreach (var liveNode in liveTcpNodes)
+        {
+            await StopLiveTcpNodeAsync(liveNode);
+        }
+
+        liveTcpNodes.Clear();
+
         foreach (var node in nodes)
         {
             foreach (var hs in node.HostedServices)

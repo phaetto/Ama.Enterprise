@@ -71,10 +71,10 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                 : null);
 
         var topologyProvider = scope.ServiceProvider.GetService<IScopeTopologyProvider>();
+        var senderIdStr = senderId.Value != Guid.Empty ? senderId.Value.ToString() : string.Empty;
 
         if (senderId.Value != Guid.Empty && topologyProvider != null)
         {
-            var senderIdStr = senderId.Value.ToString();
             var accessContext = new ScopeAccessContext(logicalScopeId, senderIdStr, meshId, "CrdtSync");
             var canAccept = await topologyProvider.CanAcceptScopeFromPeerAsync(accessContext, cancellationToken).ConfigureAwait(false);
             var canReplicate = await topologyProvider.CanReplicateScopeToPeerAsync(accessContext, cancellationToken).ConfigureAwait(false);
@@ -131,16 +131,32 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
             return;
         }
 
-        scope.ClusterTracker.UpdatePeerState(syncMsg.ReplicaId, senderId.Value.ToString(), syncMsg.State);
+        var previousReplicaForSender = senderId.Value != Guid.Empty
+            ? scope.ClusterTracker.GetReplicaIdByPeerId(senderIdStr)
+            : null;
+        var previousPeerForReplica = scope.ClusterTracker.GetPeerIdByReplicaId(syncMsg.ReplicaId);
+        var isNewOrChangedPeerMapping = senderId.Value != Guid.Empty &&
+            (!string.Equals(previousReplicaForSender, syncMsg.ReplicaId, StringComparison.Ordinal) ||
+             !string.Equals(previousPeerForReplica, senderIdStr, StringComparison.Ordinal));
+        var needsBidirectionalIdentityReply = syncMsg.IsTopologyAnnouncementOnly || isNewOrChangedPeerMapping;
+
+        scope.ClusterTracker.UpdatePeerState(syncMsg.ReplicaId, senderIdStr, syncMsg.State);
 
         if (senderId.Value != Guid.Empty && topologyProvider != null)
         {
-            var senderIdStr = senderId.Value.ToString();
             var canReplicateToSender = await topologyProvider.CanReplicateScopeToPeerAsync(
                 new ScopeAccessContext(logicalScopeId, senderIdStr, meshId, "CrdtPatch"),
                 cancellationToken).ConfigureAwait(false);
             if (!canReplicateToSender)
             {
+                await TryDispatchBidirectionalTopologyReplyAsync(
+                    scope,
+                    meshId,
+                    senderId,
+                    antiEntropyCoordinator,
+                    needsBidirectionalIdentityReply,
+                    syncMsg.IsTopologyAnnouncementOnly,
+                    cancellationToken).ConfigureAwait(false);
                 return;
             }
         }
@@ -225,6 +241,14 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                         replicaContext.ReplicaId,
                         syncMsg.ReplicaId,
                         allShardsToEvaluate.Count);
+                    await TryDispatchBidirectionalTopologyReplyAsync(
+                        scope,
+                        meshId,
+                        senderId,
+                        antiEntropyCoordinator,
+                        needsBidirectionalIdentityReply,
+                        syncMsg.IsTopologyAnnouncementOnly,
+                        cancellationToken).ConfigureAwait(false);
                     return;
                 }
 
@@ -296,9 +320,18 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
 
             if (requirements.Count == 0 && shardsWithNoCausalOverlap.Count == 0)
             {
+                await TryDispatchBidirectionalTopologyReplyAsync(
+                    scope,
+                    meshId,
+                    senderId,
+                    antiEntropyCoordinator,
+                    needsBidirectionalIdentityReply,
+                    syncMsg.IsTopologyAnnouncementOnly,
+                    cancellationToken).ConfigureAwait(false);
                 return;
             }
 
+            var sentDirectPayloadToSender = false;
             var shardsRequiringSnapshot = new HashSet<string>(shardsWithNoCausalOverlap, StringComparer.Ordinal);
             var allOps = new List<JournaledOperation>();
 
@@ -497,6 +530,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                                 var finalBytes = serializer.SerializeToBytes(snapshotWrapper);
 
                                 await directSender!.SendDirectAsync(senderId, finalBytes, cancellationToken).ConfigureAwait(false);
+                                sentDirectPayloadToSender = true;
                                 telemetry?.RecordOrchestratorSnapshotDispatched(item.DocumentId, finalBytes.Length);
                             }
                             else
@@ -509,6 +543,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                                     batchKeys,
                                     consistentShardState,
                                     cancellationToken).ConfigureAwait(false);
+                                sentDirectPayloadToSender = true;
                             }
 
                             if (consistentShardState != null && (i + 1) % 25 == 0 && consistentShardState.TryGetValue(shardId, out var refreshedDvv))
@@ -639,7 +674,24 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                     var replyBytes = serializer.SerializeToBytes(replyWrapper);
 
                     await directSender.SendDirectAsync(senderId, replyBytes, cancellationToken).ConfigureAwait(false);
+                    sentDirectPayloadToSender = true;
                 }
+            }
+
+            if (!sentDirectPayloadToSender)
+            {
+                await TryDispatchBidirectionalTopologyReplyAsync(
+                    scope,
+                    meshId,
+                    senderId,
+                    antiEntropyCoordinator,
+                    needsBidirectionalIdentityReply,
+                    syncMsg.IsTopologyAnnouncementOnly,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                antiEntropyCoordinator?.ClearPeerIdentityAnnouncement(senderId);
             }
         }
         finally
@@ -746,5 +798,59 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
         }
 
         return new DottedVersionVector(versions, dots);
+    }
+
+    private static async Task TryDispatchBidirectionalTopologyReplyAsync(
+        IDistributedCrdtScope scope,
+        string meshId,
+        PeerId senderId,
+        ICrdtAntiEntropyCoordinator? antiEntropyCoordinator,
+        bool needsBidirectionalIdentityReply,
+        bool isIncomingTopologyAnnouncement,
+        CancellationToken cancellationToken)
+    {
+        if (!needsBidirectionalIdentityReply || senderId.Value == Guid.Empty || antiEntropyCoordinator == null)
+        {
+            return;
+        }
+
+        if (!await IsPeerActiveInMeshAsync(scope, meshId, senderId, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        if (antiEntropyCoordinator.TryClaimTopologyAnnouncementReply(senderId, isIncomingTopologyAnnouncement))
+        {
+            await antiEntropyCoordinator.DispatchTopologyAnnouncementAsync(scope.Orchestrator, senderId, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async ValueTask<bool> IsPeerActiveInMeshAsync(
+        IDistributedCrdtScope scope,
+        string meshId,
+        PeerId senderId,
+        CancellationToken cancellationToken)
+    {
+        if (senderId.Value == Guid.Empty || string.IsNullOrWhiteSpace(meshId))
+        {
+            return false;
+        }
+
+        var peerRegistry = scope.ServiceProvider.GetService<IPeerRegistry>();
+        if (peerRegistry == null)
+        {
+            return false;
+        }
+
+        var activePeers = await peerRegistry.GetPeersByStatusAsync(meshId, PeerStatus.Active, cancellationToken).ConfigureAwait(false);
+        foreach (var peer in activePeers)
+        {
+            if (peer.Id.Value == senderId.Value)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

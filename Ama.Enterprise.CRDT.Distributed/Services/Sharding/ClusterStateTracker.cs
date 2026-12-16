@@ -3,7 +3,7 @@ namespace Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
-using System.Linq;
+using System.Threading;
 using Ama.CRDT.Models;
 using Ama.CRDT.Services;
 using Ama.CRDT.Services.Pooling;
@@ -12,7 +12,8 @@ using Ama.Enterprise.CRDT.Distributed.Services.Observers;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// Singleton thread-safe implementation capturing localized maps representing overarching remote state matrix limits.
+/// Thread-safe implementation tracking remote CRDT replica version vectors, O(1) bidirectional network-to-replica bindings,
+/// topology epoch stamps, and offline replica states for safe Global Minimum Version Vector (GMVV) journal trimming.
 /// </summary>
 public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
 {
@@ -20,11 +21,13 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
     private readonly ILogger<ClusterStateTracker> logger;
     private readonly ICrdtStringPool stringPool;
     private readonly ReplicaContext? replicaContext;
-    
+
     private readonly Dictionary<string, PeerStateEntry> peerStates = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> networkIdToReplicaId = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> replicaIdToNetworkId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTime> tombstonedReplicas = new(StringComparer.Ordinal);
     private readonly object syncRoot = new();
+    private long topologyVersion = 1;
 
     private readonly Meter meter;
     private readonly Counter<long> stateUpdatesCounter;
@@ -43,13 +46,16 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
         this.stringPool = stringPool ?? CrdtStringPool.Shared;
         this.replicaContext = replicaContext;
-        
+
         this.meter = meterFactory?.Create("Ama.Enterprise.CRDT.Distributed.ClusterStateTracker") ?? new Meter("Ama.Enterprise.CRDT.Distributed.ClusterStateTracker");
         this.stateUpdatesCounter = this.meter.CreateCounter<long>("crdt.cluster.state_updates", "updates", "Number of cluster state updates");
         this.tombstonedPeersCounter = this.meter.CreateCounter<long>("crdt.cluster.tombstoned_peers", "peers", "Number of explicitly tombstoned replicas");
         this.peerRemovalsCounter = this.meter.CreateCounter<long>("crdt.cluster.peer_removals", "peers", "Number of network peers intentionally disconnected preserving states");
         this.expiredTombstonesCounter = this.meter.CreateCounter<long>("crdt.cluster.expired_tombstones", "peers", "Number of explicitly tombstoned replicas purged entirely after evaluating cooldown limits");
     }
+
+    /// <inheritdoc />
+    public long TopologyVersion => Volatile.Read(ref topologyVersion);
 
     /// <inheritdoc />
     public void UpdatePeerState(string peerReplicaId, string peerId, ShardVersionVectorMap globalState)
@@ -80,25 +86,24 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
                 return;
             }
 
-            // 1. Remove any old network mappings for this specific replica (enforce 1:1 relationship)
-            var stalePeerIds = networkIdToReplicaId
-                .Where(x => x.Value == peerReplicaId && x.Key != peerId)
-                .Select(x => x.Key)
-                .ToList();
-                
-            foreach (var stalePeerId in stalePeerIds)
+            // 1. O(1) eviction of any stale network PeerId previously bound to this ReplicaId (enforce strict 1:1 relationship)
+            if (replicaIdToNetworkId.TryGetValue(peerReplicaId, out var existingPeerId) &&
+                !string.Equals(existingPeerId, peerId, StringComparison.Ordinal))
             {
-                networkIdToReplicaId.Remove(stalePeerId);
+                networkIdToReplicaId.Remove(existingPeerId);
                 topologyChanged = true;
             }
 
-            // 2. Handle if the current network PeerId was previously mapped to a DIFFERENT replica
-            if (!networkIdToReplicaId.TryGetValue(peerId, out var oldReplicaId) || oldReplicaId != peerReplicaId)
+            // 2. O(1) handling if the current network PeerId was previously mapped to a DIFFERENT ReplicaId
+            if (!networkIdToReplicaId.TryGetValue(peerId, out var oldReplicaId) ||
+                !string.Equals(oldReplicaId, peerReplicaId, StringComparison.Ordinal))
             {
                 if (oldReplicaId != null)
                 {
+                    replicaIdToNetworkId.Remove(oldReplicaId);
                     peerStates.Remove(oldReplicaId);
                 }
+
                 topologyChanged = true;
             }
 
@@ -127,10 +132,16 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
 
             peerStates[peerReplicaId] = new PeerStateEntry(targetState, DateTime.UtcNow);
             networkIdToReplicaId[peerId] = peerReplicaId;
+            replicaIdToNetworkId[peerReplicaId] = peerId;
+
+            if (topologyChanged)
+            {
+                Interlocked.Increment(ref topologyVersion);
+            }
         }
 
         stateUpdatesCounter.Add(1, new KeyValuePair<string, object?>("replica_id", peerReplicaId));
-        
+
         if (topologyChanged)
         {
             NotifyObservers();
@@ -142,7 +153,49 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
     {
         lock (syncRoot)
         {
-            return peerStates.Values.Select(v => v.State).ToList();
+            if (peerStates.Count == 0)
+            {
+                return Array.Empty<ShardVersionVectorMap>();
+            }
+
+            var result = new List<ShardVersionVectorMap>(peerStates.Count);
+            foreach (var entry in peerStates.Values)
+            {
+                result.Add(CloneShardVersionVectorMap(entry.State));
+            }
+
+            return result;
+        }
+    }
+
+    /// <inheritdoc />
+    public IReadOnlyList<TrackedClusterPeerStateDto> GetTrackedPeerStates()
+    {
+        lock (syncRoot)
+        {
+            if (peerStates.Count == 0)
+            {
+                return Array.Empty<TrackedClusterPeerStateDto>();
+            }
+
+            var result = new List<TrackedClusterPeerStateDto>(peerStates.Count);
+            foreach (var kvp in peerStates)
+            {
+                var replicaId = kvp.Key;
+                if (tombstonedReplicas.ContainsKey(replicaId))
+                {
+                    continue;
+                }
+
+                replicaIdToNetworkId.TryGetValue(replicaId, out var activePeerId);
+                result.Add(new TrackedClusterPeerStateDto(
+                    replicaId,
+                    activePeerId,
+                    CloneShardVersionVectorMap(kvp.Value.State),
+                    kvp.Value.LastSeen));
+            }
+
+            return result;
         }
     }
 
@@ -167,41 +220,47 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
     {
         lock (syncRoot)
         {
-            return networkIdToReplicaId.Values.Distinct().ToList();
+            if (replicaIdToNetworkId.Count == 0)
+            {
+                return Array.Empty<string>();
+            }
+
+            var result = new List<string>(replicaIdToNetworkId.Count);
+            foreach (var replicaId in replicaIdToNetworkId.Keys)
+            {
+                result.Add(replicaId);
+            }
+
+            return result;
         }
     }
 
     /// <inheritdoc />
     public string? GetPeerIdByReplicaId(string replicaId)
     {
-        if (string.IsNullOrWhiteSpace(replicaId)) return null;
+        if (string.IsNullOrWhiteSpace(replicaId))
+        {
+            return null;
+        }
 
         lock (syncRoot)
         {
-            foreach (var kvp in networkIdToReplicaId)
-            {
-                if (kvp.Value == replicaId)
-                {
-                    return kvp.Key;
-                }
-            }
+            return replicaIdToNetworkId.TryGetValue(replicaId, out var peerId) ? peerId : null;
         }
-        return null;
     }
 
     /// <inheritdoc />
     public string? GetReplicaIdByPeerId(string peerId)
     {
-        if (string.IsNullOrWhiteSpace(peerId)) return null;
+        if (string.IsNullOrWhiteSpace(peerId))
+        {
+            return null;
+        }
 
         lock (syncRoot)
         {
-            if (networkIdToReplicaId.TryGetValue(peerId, out var replicaId))
-            {
-                return replicaId;
-            }
+            return networkIdToReplicaId.TryGetValue(peerId, out var replicaId) ? replicaId : null;
         }
-        return null;
     }
 
     /// <inheritdoc />
@@ -217,9 +276,19 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
             // ONLY unmap the network routing. We intentionally DO NOT remove the replica from `peerStates` here!
             // If we remove the CRDT state early, the GMVV will trim the journal and cause amnesia for offline peers.
             // The state remains safely bounded until `GetAndTombstoneExpiredPeers` handles the TTL timeout inherently.
-            removed = networkIdToReplicaId.Remove(peerId);
+            if (networkIdToReplicaId.Remove(peerId, out var mappedReplicaId))
+            {
+                if (replicaIdToNetworkId.TryGetValue(mappedReplicaId, out var currentPeerForReplica) &&
+                    string.Equals(currentPeerForReplica, peerId, StringComparison.Ordinal))
+                {
+                    replicaIdToNetworkId.Remove(mappedReplicaId);
+                }
+
+                Interlocked.Increment(ref topologyVersion);
+                removed = true;
+            }
         }
-        
+
         if (removed)
         {
             peerRemovalsCounter.Add(1);
@@ -230,7 +299,10 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
     /// <inheritdoc />
     public void TombstoneReplica(string replicaId)
     {
-        if (string.IsNullOrWhiteSpace(replicaId)) return;
+        if (string.IsNullOrWhiteSpace(replicaId))
+        {
+            return;
+        }
 
         replicaId = stringPool.GetOrAdd(replicaId);
         bool topologyChanged = false;
@@ -242,24 +314,24 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
                 tombstonedPeersCounter.Add(1, new KeyValuePair<string, object?>("replica_id", replicaId));
                 topologyChanged = true;
             }
-            
+
             if (peerStates.Remove(replicaId))
             {
                 topologyChanged = true;
             }
-            
-            var keysToRemove = networkIdToReplicaId
-                .Where(x => x.Value == replicaId)
-                .Select(x => x.Key)
-                .ToList();
-                
-            foreach (var key in keysToRemove)
+
+            if (replicaIdToNetworkId.Remove(replicaId, out var mappedPeerId))
             {
-                networkIdToReplicaId.Remove(key);
+                networkIdToReplicaId.Remove(mappedPeerId);
                 topologyChanged = true;
             }
+
+            if (topologyChanged)
+            {
+                Interlocked.Increment(ref topologyVersion);
+            }
         }
-        
+
         if (topologyChanged)
         {
             NotifyObservers();
@@ -269,7 +341,10 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
     /// <inheritdoc />
     public string? TombstonePeerByNetworkId(string peerId)
     {
-        if (string.IsNullOrWhiteSpace(peerId)) return null;
+        if (string.IsNullOrWhiteSpace(peerId))
+        {
+            return null;
+        }
 
         string? replicaIdToTombstone = null;
 
@@ -293,7 +368,10 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
     /// <inheritdoc />
     public bool IsReplicaTombstoned(string replicaId)
     {
-        if (string.IsNullOrWhiteSpace(replicaId)) return false;
+        if (string.IsNullOrWhiteSpace(replicaId))
+        {
+            return false;
+        }
 
         lock (syncRoot)
         {
@@ -310,7 +388,7 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
         }
 
         var now = DateTime.UtcNow;
-        var expiredReplicas = new List<string>();
+        List<string>? expiredReplicas = null;
 
         lock (syncRoot)
         {
@@ -318,14 +396,20 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
             {
                 if (now - kvp.Value.LastSeen > ttl)
                 {
+                    expiredReplicas ??= new List<string>();
                     expiredReplicas.Add(kvp.Key);
                 }
             }
         }
 
-        foreach (var replicaId in expiredReplicas)
+        if (expiredReplicas is null)
         {
-            TombstoneReplica(replicaId);
+            return Array.Empty<string>();
+        }
+
+        for (int i = 0; i < expiredReplicas.Count; i++)
+        {
+            TombstoneReplica(expiredReplicas[i]);
         }
 
         return expiredReplicas;
@@ -343,17 +427,24 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
 
         lock (syncRoot)
         {
-            var keysToRemove = new List<string>();
+            List<string>? keysToRemove = null;
             foreach (var kvp in tombstonedReplicas)
             {
                 if (now - kvp.Value > cooldown)
                 {
+                    keysToRemove ??= new List<string>();
                     keysToRemove.Add(kvp.Key);
                 }
             }
 
-            foreach (var key in keysToRemove)
+            if (keysToRemove is null)
             {
+                return;
+            }
+
+            for (int i = 0; i < keysToRemove.Count; i++)
+            {
+                var key = keysToRemove[i];
                 tombstonedReplicas.Remove(key);
                 expiredTombstonesCounter.Add(1, new KeyValuePair<string, object?>("replica_id", key));
             }
@@ -378,7 +469,7 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
             foreach (var kvp in peerStates)
             {
                 var safeMap = new ShardVersionVectorMap();
-                
+
                 foreach (var shardKvp in kvp.Value.State)
                 {
                     var pooledShardKey = stringPool.GetOrAdd(shardKvp.Key);
@@ -404,6 +495,7 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
         lock (syncRoot)
         {
             networkIdToReplicaId.Clear();
+            replicaIdToNetworkId.Clear();
             // Deliberately skipping networkIdToReplicaId import to prevent poisoning live routing
             // with dead ephemeral session identifiers loaded from storage.
 
@@ -423,7 +515,7 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
                 }
 
                 var safeMap = new ShardVersionVectorMap();
-                
+
                 foreach (var shardKvp in kvp.Value.State)
                 {
                     var pooledShardKey = stringPool.GetOrAdd(shardKvp.Key);
@@ -434,8 +526,10 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
                     safeMap,
                     kvp.Value.LastSeen);
             }
+
+            Interlocked.Increment(ref topologyVersion);
         }
-        
+
         // Immediately purge tombstones that expired while offline evaluating limits.
         if (cooldown > TimeSpan.Zero)
         {
@@ -447,7 +541,7 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
     {
         meter.Dispose();
     }
-    
+
     private void NotifyObservers()
     {
         foreach (var observer in observers)

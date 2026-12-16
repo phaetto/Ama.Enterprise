@@ -198,6 +198,11 @@ public sealed class GossipAlgorithm : IP2pAlgorithm, IDisposable
 
         if (activeMeshes.TryGetValue(message.MeshId, out var state) && message is GossipMessage gossipMsg)
         {
+            if (gossipMsg.MessageType is GossipMessageType.Heartbeat or GossipMessageType.Goodbye)
+            {
+                return;
+            }
+
             var tags = new KeyValuePair<string, object?>[] { new("mesh_id", gossipMsg.MeshId) };
             messagesReceivedCounter.Add(1, tags);
 

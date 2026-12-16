@@ -41,6 +41,11 @@ public sealed class P2pNodeOptionsValidator : IValidateOptions<P2pNodeOptions>
             return ValidateOptionsResult.Fail($"{nameof(options.InitialDiscoveryDelay)} must be greater than or equal to zero.");
         }
 
+        if (options.GoodbyeTimeout <= TimeSpan.Zero)
+        {
+            return ValidateOptionsResult.Fail($"{nameof(options.GoodbyeTimeout)} must be greater than zero.");
+        }
+
         return ValidateOptionsResult.Success;
     }
 }

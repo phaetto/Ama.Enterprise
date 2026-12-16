@@ -23,6 +23,12 @@ public sealed class TcpTransportOptions : IEquatable<TcpTransportOptions>
     /// </summary>
     public int MaxMessageSize { get; set; } = 10 * 1024 * 1024;
 
+    /// <summary>
+    /// Gets or sets the timeout applied to outbound TCP connection and send operations before evicting an unreachable peer.
+    /// Defaults to 5 seconds.
+    /// </summary>
+    public TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
     /// <inheritdoc />
     public bool Equals(TcpTransportOptions? other)
     {
@@ -31,12 +37,13 @@ public sealed class TcpTransportOptions : IEquatable<TcpTransportOptions>
         
         return ListenHost == other.ListenHost &&
                ListenPort == other.ListenPort &&
-               MaxMessageSize == other.MaxMessageSize;
+               MaxMessageSize == other.MaxMessageSize &&
+               SendTimeout.Equals(other.SendTimeout);
     }
 
     /// <inheritdoc />
     public override bool Equals(object? obj) => Equals(obj as TcpTransportOptions);
 
     /// <inheritdoc />
-    public override int GetHashCode() => HashCode.Combine(ListenHost, ListenPort, MaxMessageSize);
+    public override int GetHashCode() => HashCode.Combine(ListenHost, ListenPort, MaxMessageSize, SendTimeout);
 }

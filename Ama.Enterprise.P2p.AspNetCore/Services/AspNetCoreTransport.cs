@@ -110,6 +110,8 @@ public sealed class AspNetCoreTransport : ITransport, IDisposable
             throw new ArgumentOutOfRangeException(nameof(endpoint), "Endpoint port must be between 1 and 65535.");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
         var options = optionsMonitor.Get(meshId);
 
         var basePath = string.IsNullOrWhiteSpace(options.PathPrefix) ? "/ama-enterprise/p2p-mesh" : options.PathPrefix.TrimEnd('/');
@@ -126,7 +128,7 @@ public sealed class AspNetCoreTransport : ITransport, IDisposable
         };
 
         using var client = httpClientFactory.CreateClient($"{meshId}_P2pAspNetCoreTransport");
-        client.Timeout = TimeSpan.FromSeconds(5); // TODO: Add/Use to options
+        client.Timeout = options.SendTimeout > TimeSpan.Zero ? options.SendTimeout : TimeSpan.FromSeconds(5);
 
         var payload = wireEncoder.Encode(message);
 
@@ -150,17 +152,18 @@ public sealed class AspNetCoreTransport : ITransport, IDisposable
             using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or TimeoutException)
         {
             logger.LogWarning(ex, "[{MeshId}] ASP.NET Core Transport failure when communicating with {Url}. Removing peer from registry.", meshId, uriBuilder.Uri);
-            
-            var allPeers = await peerRegistry.GetAllPeersAsync(meshId, cancellationToken).ConfigureAwait(false);
-            var deadPeer = allPeers.FirstOrDefault(p => p.Endpoint.Equals(endpoint));
 
-            if (deadPeer.Id.Value != Guid.Empty)
+            var allPeers = await peerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
+            foreach (var peer in allPeers)
             {
-                logger.LogInformation("[{MeshId}] Automatically removing unreachable ASP.NET Core peer {PeerId}.", meshId, deadPeer.Id);
-                await peerRegistry.RemovePeerAsync(meshId, deadPeer.Id, cancellationToken).ConfigureAwait(false);
+                if (peer.Id.Value != Guid.Empty && Equals(peer.Endpoint, endpoint))
+                {
+                    logger.LogInformation("[{MeshId}] Automatically removing unreachable ASP.NET Core peer {PeerId}.", meshId, peer.Id);
+                    await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
+                }
             }
 
             throw;

@@ -9,8 +9,10 @@ using Ama.CRDT.Services;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Ama.Enterprise.P2p.Models.Core;
+using Ama.Enterprise.P2p.Models.Transports;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
 using Shouldly;
@@ -376,6 +378,100 @@ public sealed class ConsistentHashShardDistributionManagerIntegrationTests
         targets.ShouldContain("replica-internal-only");
         targets.ShouldContain("replica-external-only");
         targets.ShouldNotContain("replica-unrelated");
+    }
+
+    [Fact]
+    public async Task EpochCaching_WithRealRegistryAndClusterTracker_SkipsRedundantRegistryScansOnHotPathAndInvalidatesImmediatelyOnChange()
+    {
+        // Arrange - Use real InMemoryPeerRegistry + real ClusterStateTracker wrapped in a counting spy
+        const string meshId = "epoch-mesh";
+        var realRegistry = new InMemoryPeerRegistry([], NullLogger<InMemoryPeerRegistry>.Instance);
+        var countingRegistry = new CountingPeerRegistryDecorator(realRegistry);
+        var replicaContext = new ReplicaContext { ReplicaId = "replica-0" };
+        using var clusterTracker = new ClusterStateTracker([], NullLogger<ClusterStateTracker>.Instance, replicaContext: replicaContext);
+
+        var peer1 = new PeerId(Guid.NewGuid());
+        var peer2 = new PeerId(Guid.NewGuid());
+        await countingRegistry.AddOrUpdatePeerAsync(meshId, new PeerNode(peer1, new TcpPeerEndpoint("127.0.0.1", 9101)), PeerStatus.Active, CancellationToken.None);
+        clusterTracker.UpdatePeerState("replica-1", peer1.Value.ToString(), new Ama.CRDT.Models.ShardVersionVectorMap());
+
+        var services = new ServiceCollection();
+        services.AddSingleton<IPeerRegistry>(countingRegistry);
+        var sp = services.BuildServiceProvider();
+
+        var manager = new ConsistentHashShardDistributionManager(
+            clusterTracker,
+            replicaContext,
+            sp,
+            [new DistributedCrdtP2pRegistration(meshId, "replica-0")],
+            Options.Create(new DistributedCrdtOptions
+            {
+                EnableSharding = true,
+                ShardReplicationFactor = 5,
+                VirtualNodesPerReplica = 32
+            }));
+
+        // Act 1 - First lookup populates the epoch-stamped ring snapshot (1 registry query)
+        var initialTargets = await manager.GetTargetNodesForShardAsync("hot-shard-1");
+        initialTargets.ShouldBe(["replica-0", "replica-1"], ignoreOrder: true);
+        countingRegistry.GetPeersByStatusCallCount.ShouldBe(1);
+
+        // Act 2 - 500 hot-path shard checks while epochs are unchanged -> ZERO IPeerRegistry queries!
+        for (int i = 0; i < 500; i++)
+        {
+            _ = await manager.IsShardLocalAsync($"hot-shard-{i}");
+            _ = await manager.GetTargetNodesForShardAsync($"hot-shard-{i}");
+        }
+
+        countingRegistry.GetPeersByStatusCallCount.ShouldBe(1);
+
+        // Act 3 - Steady-state DVV update for an already-mapped peer does NOT bump ClusterTracker.TopologyVersion -> still ZERO extra queries!
+        var dvv = new Ama.CRDT.Models.DottedVersionVector();
+        dvv.Versions["replica-1"] = 42;
+        clusterTracker.UpdatePeerState("replica-1", peer1.Value.ToString(), new Ama.CRDT.Models.ShardVersionVectorMap { ["hot-shard-1"] = dvv });
+
+        _ = await manager.GetTargetNodesForShardAsync("hot-shard-1");
+        countingRegistry.GetPeersByStatusCallCount.ShouldBe(1);
+
+        // Act 4 - New peer joins IPeerRegistry (bumps PeerRegistry.TopologyVersion) and maps in ClusterTracker (bumps ClusterTracker.TopologyVersion)
+        await countingRegistry.AddOrUpdatePeerAsync(meshId, new PeerNode(peer2, new TcpPeerEndpoint("127.0.0.1", 9102)), PeerStatus.Active, CancellationToken.None);
+        clusterTracker.UpdatePeerState("replica-2", peer2.Value.ToString(), new Ama.CRDT.Models.ShardVersionVectorMap());
+
+        var expandedTargets = await manager.GetTargetNodesForShardAsync("hot-shard-1");
+        expandedTargets.ShouldBe(["replica-0", "replica-1", "replica-2"], ignoreOrder: true);
+        countingRegistry.GetPeersByStatusCallCount.ShouldBe(2);
+
+        // Subsequent hot-path lookups again hit the O(1) volatile epoch check without querying IPeerRegistry
+        for (int i = 0; i < 100; i++)
+        {
+            _ = await manager.IsShardLocalAsync($"hot-shard-{i}");
+        }
+
+        countingRegistry.GetPeersByStatusCallCount.ShouldBe(2);
+    }
+
+    private sealed class CountingPeerRegistryDecorator(IPeerRegistry inner) : IPeerRegistry
+    {
+        private int getPeersByStatusCallCount;
+
+        public int GetPeersByStatusCallCount => Volatile.Read(ref getPeersByStatusCallCount);
+
+        public long TopologyVersion => inner.TopologyVersion;
+
+        public Task AddOrUpdatePeerAsync(string meshId, PeerNode node, PeerStatus status, CancellationToken cancellationToken)
+            => inner.AddOrUpdatePeerAsync(meshId, node, status, cancellationToken);
+
+        public Task RemovePeerAsync(string meshId, PeerId peerId, CancellationToken cancellationToken)
+            => inner.RemovePeerAsync(meshId, peerId, cancellationToken);
+
+        public Task<IEnumerable<PeerNode>> GetAllPeersAsync(string meshId, CancellationToken cancellationToken)
+            => inner.GetAllPeersAsync(meshId, cancellationToken);
+
+        public Task<IEnumerable<PeerNode>> GetPeersByStatusAsync(string meshId, PeerStatus status, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref getPeersByStatusCallCount);
+            return inner.GetPeersByStatusAsync(meshId, status, cancellationToken);
+        }
     }
 
     private static ManagerTestContext SetupManager(bool enableSharding, int replicationFactor, int nodeCount)

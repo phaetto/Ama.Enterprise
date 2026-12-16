@@ -14,16 +14,20 @@ using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Models.Transports;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 /// <summary>
 /// Implements isolated outbound transport using robust TCP streams explicitly mapped against bounded architectures.
 /// </summary>
 public sealed class TcpTransport : ITransport, IDisposable
 {
+    private static readonly TimeSpan DefaultSendTimeout = TimeSpan.FromSeconds(5);
+
     private readonly string meshId;
     private readonly IMeshWireEncoder wireEncoder;
     private readonly IPeerRegistry peerRegistry;
     private readonly ILogger<TcpTransport> logger;
+    private readonly IOptionsMonitor<TcpTransportOptions>? optionsMonitor;
 
     private readonly Meter meter;
     private readonly Counter<long> messagesSentCounter;
@@ -37,7 +41,8 @@ public sealed class TcpTransport : ITransport, IDisposable
         IMeshWireEncoder wireEncoder,
         IPeerRegistry peerRegistry,
         ILogger<TcpTransport> logger,
-        IMeterFactory? meterFactory = null)
+        IMeterFactory? meterFactory = null,
+        IOptionsMonitor<TcpTransportOptions>? optionsMonitor = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
         ArgumentNullException.ThrowIfNull(wireEncoder);
@@ -48,6 +53,7 @@ public sealed class TcpTransport : ITransport, IDisposable
         this.wireEncoder = wireEncoder;
         this.peerRegistry = peerRegistry;
         this.logger = logger;
+        this.optionsMonitor = optionsMonitor;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.TcpTransport") ?? new Meter("Ama.Enterprise.P2p.TcpTransport");
         this.messagesSentCounter = this.meter.CreateCounter<long>(
@@ -94,11 +100,24 @@ public sealed class TcpTransport : ITransport, IDisposable
             throw new ArgumentOutOfRangeException(nameof(endpoint), "Endpoint port must be between 1 and 65535.");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var configuredTimeout = optionsMonitor?.Get(meshId).SendTimeout ?? DefaultSendTimeout;
+        var effectiveTimeout = configuredTimeout > TimeSpan.Zero ? configuredTimeout : DefaultSendTimeout;
+
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(TimeSpan.FromSeconds(30)); // TODO: put to options, search for all CancelAfter
+        cts.CancelAfter(effectiveTimeout);
 
         var endpointLock = endpointLocks.GetOrAdd(tcpEndpoint, _ => new SemaphoreSlim(1, 1));
-        await endpointLock.WaitAsync(cts.Token).ConfigureAwait(false);
+        try
+        {
+            await endpointLock.WaitAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
+            throw;
+        }
 
         try
         {
@@ -145,24 +164,12 @@ public sealed class TcpTransport : ITransport, IDisposable
             }
 
             logger.LogWarning(ex, "[{MeshId}] TCP transport failure when communicating with {Host}:{Port}. Removing dead peer structurally.", meshId, tcpEndpoint.Host, tcpEndpoint.Port);
-            await RemoveDeadPeerAsync(endpoint, cancellationToken).ConfigureAwait(false);
+            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
             throw;
         }
         finally
         {
             endpointLock.Release();
-        }
-    }
-
-    private async Task RemoveDeadPeerAsync(PeerEndpoint endpoint, CancellationToken cancellationToken)
-    {
-        var allPeers = await peerRegistry.GetAllPeersAsync(meshId, cancellationToken).ConfigureAwait(false);
-        var deadPeer = allPeers.FirstOrDefault(p => p.Endpoint.Equals(endpoint));
-
-        if (deadPeer.Id.Value != Guid.Empty)
-        {
-            logger.LogInformation("[{MeshId}] Automatically removing unreachable TCP peer {PeerId}.", meshId, deadPeer.Id);
-            await peerRegistry.RemovePeerAsync(meshId, deadPeer.Id, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -182,6 +189,19 @@ public sealed class TcpTransport : ITransport, IDisposable
         endpointLocks.Clear();
 
         meter.Dispose();
+    }
+
+    private async Task RemoveDeadPeerAsync(PeerEndpoint endpoint)
+    {
+        var allPeers = await peerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
+        foreach (var peer in allPeers)
+        {
+            if (peer.Id.Value != Guid.Empty && Equals(peer.Endpoint, endpoint))
+            {
+                logger.LogInformation("[{MeshId}] Automatically removing unreachable TCP peer {PeerId}.", meshId, peer.Id);
+                await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
     }
 
     private sealed class ConnectionState : IDisposable

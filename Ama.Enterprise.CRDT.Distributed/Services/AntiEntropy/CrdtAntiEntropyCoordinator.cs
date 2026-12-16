@@ -27,6 +27,8 @@ using Microsoft.Extensions.Options;
 /// </summary>
 public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 {
+    private const long TopologyAnnouncementEchoSuppressionWindowMs = 1500L;
+
     private readonly IServiceProvider serviceProvider;
     private readonly IShardDistributionManager distributionManager;
     private readonly IDistributedCrdtTelemetry telemetry;
@@ -34,6 +36,8 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
     private readonly ILogger<CrdtAntiEntropyCoordinator> logger;
     private readonly DistributedCrdtOptions options;
     private readonly ConcurrentDictionary<string, byte> activeAntiEntropyShards = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<PeerId, long> lastOutboundIdentityTicks = new();
+    private readonly ConcurrentDictionary<PeerId, int> pendingReplyDispatches = new();
     private int activeAntiEntropyCount;
 
     public CrdtAntiEntropyCoordinator(
@@ -204,6 +208,8 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         ArgumentNullException.ThrowIfNull(orchestrator);
         if (targetPeerId.Value == Guid.Empty) return;
 
+        var isReplyDispatch = ConsumePendingReplyDispatch(targetPeerId);
+
         try
         {
             var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
@@ -238,6 +244,11 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 replicaContext.ReplicaId,
                 ScopeId: GetWireScopeId());
             var finalBytes = serializer.SerializeToBytes(wrapper);
+
+            if (!isReplyDispatch)
+            {
+                RecordOutboundIdentityAnnouncement(targetPeerId);
+            }
 
             await directSender.SendDirectAsync(targetPeerId, finalBytes, cancellationToken).ConfigureAwait(false);
 
@@ -396,6 +407,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 GetWireScopeId());
             var finalBytes = serializer.SerializeToBytes(wrapper);
 
+            RecordOutboundIdentityAnnouncement(targetPeerId);
             await directSender.SendDirectAsync(targetPeerId, finalBytes, cancellationToken).ConfigureAwait(false);
 
             telemetry.RecordOrchestratorSnapshotDispatched(documentId, finalBytes.Length);
@@ -462,6 +474,50 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         return new ShardAntiEntropyWorkScope(this, shardId);
     }
 
+    /// <inheritdoc />
+    public void RecordOutboundIdentityAnnouncement(PeerId targetPeerId)
+    {
+        if (targetPeerId.Value == Guid.Empty)
+        {
+            return;
+        }
+
+        lastOutboundIdentityTicks[targetPeerId] = Environment.TickCount64;
+    }
+
+    /// <inheritdoc />
+    public bool TryClaimTopologyAnnouncementReply(PeerId senderPeerId, bool isIncomingTopologyAnnouncement)
+    {
+        if (senderPeerId.Value == Guid.Empty)
+        {
+            return false;
+        }
+
+        var nowTicks = Environment.TickCount64;
+        if (lastOutboundIdentityTicks.TryRemove(senderPeerId, out var lastSentTicks))
+        {
+            if ((nowTicks - lastSentTicks) < TopologyAnnouncementEchoSuppressionWindowMs)
+            {
+                return false;
+            }
+        }
+
+        pendingReplyDispatches.AddOrUpdate(senderPeerId, 1, static (_, count) => count + 1);
+        return true;
+    }
+
+    /// <inheritdoc />
+    public void ClearPeerIdentityAnnouncement(PeerId peerId)
+    {
+        if (peerId.Value == Guid.Empty)
+        {
+            return;
+        }
+
+        lastOutboundIdentityTicks.TryRemove(peerId, out _);
+        pendingReplyDispatches.TryRemove(peerId, out _);
+    }
+
     private async Task DispatchAntiEntropyStateCoreAsync(
         ICrdtDocumentOrchestrator orchestrator,
         IReadOnlySet<string>? allowedShards,
@@ -477,9 +533,11 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 return;
             }
 
+            var clusterTracker = serviceProvider.GetService<IClusterStateTracker>();
             var boundMeshIds = GetBoundMeshIds(replicaContext.ReplicaId);
 
             var validPeers = new List<PeerId>();
+            List<PeerId>? unmappedPeers = null;
             var seenPeerIds = new HashSet<Guid>();
 
             foreach (var meshId in boundMeshIds)
@@ -496,7 +554,31 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                     var isExpected = await CanCommunicateScopeWithPeerAsync(logicalScopeId, networkIdStr, "CrdtSync", cancellationToken).ConfigureAwait(false);
                     if (isExpected)
                     {
-                        validPeers.Add(peer.Id);
+                        if (clusterTracker != null && string.IsNullOrWhiteSpace(clusterTracker.GetReplicaIdByPeerId(networkIdStr)))
+                        {
+                            unmappedPeers ??= new List<PeerId>();
+                            unmappedPeers.Add(peer.Id);
+                        }
+                        else
+                        {
+                            validPeers.Add(peer.Id);
+                        }
+                    }
+                }
+            }
+
+            if (unmappedPeers is { Count: > 0 })
+            {
+                for (int i = 0; i < unmappedPeers.Count; i++)
+                {
+                    var unmappedPeerId = unmappedPeers[i];
+                    if (options.EnableSharding)
+                    {
+                        await DispatchTopologyAnnouncementAsync(orchestrator, unmappedPeerId, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await DispatchAntiEntropyStateAsync(orchestrator, unmappedPeerId, allowedShards, cancellationToken).ConfigureAwait(false);
                     }
                 }
             }
@@ -567,6 +649,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 ScopeId: GetWireScopeId());
             var finalBytes = serializer.SerializeToBytes(wrapper);
 
+            RecordOutboundIdentityAnnouncement(targetPeerId);
             await directSender.SendDirectAsync(targetPeerId, finalBytes, cancellationToken).ConfigureAwait(false);
 
             telemetry.RecordOrchestratorAntiEntropySync(replicaContext.ReplicaId);
@@ -904,6 +987,26 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         {
             return 0;
         }
+    }
+
+    private bool ConsumePendingReplyDispatch(PeerId targetPeerId)
+    {
+        while (pendingReplyDispatches.TryGetValue(targetPeerId, out var count))
+        {
+            if (count <= 1)
+            {
+                if (pendingReplyDispatches.TryRemove(new KeyValuePair<PeerId, int>(targetPeerId, count)))
+                {
+                    return true;
+                }
+            }
+            else if (pendingReplyDispatches.TryUpdate(targetPeerId, count - 1, count))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private sealed class AntiEntropyWorkScope(CrdtAntiEntropyCoordinator owner) : IDisposable

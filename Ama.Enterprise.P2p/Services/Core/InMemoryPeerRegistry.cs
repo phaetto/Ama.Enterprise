@@ -23,6 +23,10 @@ public sealed class InMemoryPeerRegistry(
     private readonly ICrdtStringPool stringPool = stringPool ?? CrdtStringPool.Shared;
 
     private readonly ConcurrentDictionary<PeerRegistryKey, PeerEntry> peers = new();
+    private long topologyVersion = 1;
+
+    /// <inheritdoc />
+    public long TopologyVersion => Volatile.Read(ref topologyVersion);
 
     /// <inheritdoc />
     public async Task AddOrUpdatePeerAsync(string meshId, PeerNode node, PeerStatus status, CancellationToken cancellationToken)
@@ -56,6 +60,11 @@ public sealed class InMemoryPeerRegistry(
                 return entry;
             });
 
+        if (isNew || (oldStatus.HasValue && oldStatus.Value != status))
+        {
+            Interlocked.Increment(ref topologyVersion);
+        }
+
         if (isNew)
         {
             logger.LogInformation("[{MeshId}] New peer joined the registry: {PeerId}", meshId, node.Id.Value);
@@ -85,6 +94,7 @@ public sealed class InMemoryPeerRegistry(
         var key = new PeerRegistryKey(meshId, peerId);
         if (peers.TryRemove(key, out _))
         {
+            Interlocked.Increment(ref topologyVersion);
             logger.LogInformation("[{MeshId}] Peer {PeerId} was removed from the registry.", meshId, peerId.Value);
             await NotifyObserversAsync(observer => observer.OnPeerDepartedAsync(meshId, peerId, cancellationToken)).ConfigureAwait(false);
         }
@@ -126,6 +136,28 @@ public sealed class InMemoryPeerRegistry(
             .ToList();
 
         return Task.FromResult<IEnumerable<PeerNode>>(result);
+    }
+
+    internal async ValueTask TryRecoverSuspectPeerAsync(string meshId, PeerId peerId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(meshId) || peerId.Value == Guid.Empty)
+        {
+            return;
+        }
+
+        var key = new PeerRegistryKey(meshId, peerId);
+        if (!peers.TryGetValue(key, out var existing) || existing.Status != PeerStatus.Suspect)
+        {
+            return;
+        }
+
+        var updated = existing with { Status = PeerStatus.Active };
+        if (peers.TryUpdate(key, updated, existing))
+        {
+            Interlocked.Increment(ref topologyVersion);
+            logger.LogInformation("[{MeshId}] Peer {PeerId} recovered from Suspect to Active upon inbound traffic.", meshId, peerId.Value);
+            await NotifyObserversAsync(observer => observer.OnPeerStatusChangedAsync(meshId, peerId, PeerStatus.Active, cancellationToken)).ConfigureAwait(false);
+        }
     }
 
     private async Task NotifyObserversAsync(Func<IPeerTopologyObserver, Task> action)

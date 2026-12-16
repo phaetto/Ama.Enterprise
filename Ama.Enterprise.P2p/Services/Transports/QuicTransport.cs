@@ -108,18 +108,29 @@ public sealed class QuicTransport : ITransport, IDisposable
             throw new PlatformNotSupportedException("System.Net.Quic is not supported on this operating system.");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var options = optionsMonitor.Get(meshId);
+        var effectiveTimeout = options.SendTimeout > TimeSpan.Zero ? options.SendTimeout : TimeSpan.FromSeconds(5);
+
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(TimeSpan.FromSeconds(30));
+        cts.CancelAfter(effectiveTimeout);
 
         var endpointLock = endpointLocks.GetOrAdd(quicEndpoint, _ => new SemaphoreSlim(1, 1));
-        await endpointLock.WaitAsync(cts.Token).ConfigureAwait(false);
+        try
+        {
+            await endpointLock.WaitAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
+            throw;
+        }
 
         try
         {
             if (!activeConnections.TryGetValue(quicEndpoint, out var connection))
             {
-                var options = optionsMonitor.Get(meshId);
-                
                 var clientOptions = new QuicClientConnectionOptions
                 {
                     RemoteEndPoint = new DnsEndPoint(quicEndpoint.Host, quicEndpoint.Port),
@@ -172,24 +183,12 @@ public sealed class QuicTransport : ITransport, IDisposable
             }
 
             logger.LogWarning(ex, "[{MeshId}] QUIC transport failure when communicating with {Host}:{Port}. Removing dead peer structurally.", meshId, quicEndpoint.Host, quicEndpoint.Port);
-            await RemoveDeadPeerAsync(endpoint, cancellationToken).ConfigureAwait(false);
+            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
             throw;
         }
         finally
         {
             endpointLock.Release();
-        }
-    }
-
-    private async Task RemoveDeadPeerAsync(PeerEndpoint endpoint, CancellationToken cancellationToken)
-    {
-        var allPeers = await peerRegistry.GetAllPeersAsync(meshId, cancellationToken).ConfigureAwait(false);
-        var deadPeer = allPeers.FirstOrDefault(p => p.Endpoint.Equals(endpoint));
-
-        if (deadPeer.Id.Value != Guid.Empty)
-        {
-            logger.LogInformation("[{MeshId}] Automatically removing unreachable QUIC peer {PeerId}.", meshId, deadPeer.Id);
-            await peerRegistry.RemovePeerAsync(meshId, deadPeer.Id, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -209,5 +208,18 @@ public sealed class QuicTransport : ITransport, IDisposable
         endpointLocks.Clear();
 
         meter.Dispose();
+    }
+
+    private async Task RemoveDeadPeerAsync(PeerEndpoint endpoint)
+    {
+        var allPeers = await peerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
+        foreach (var peer in allPeers)
+        {
+            if (peer.Id.Value != Guid.Empty && Equals(peer.Endpoint, endpoint))
+            {
+                logger.LogInformation("[{MeshId}] Automatically removing unreachable QUIC peer {PeerId}.", meshId, peer.Id);
+                await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
     }
 }

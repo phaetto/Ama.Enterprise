@@ -115,6 +115,14 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
         return Task.FromResult(PeerStatus.Active);
     }
 
+    internal void ForgetPeer(PeerId peerId)
+    {
+        if (peerId.Value != Guid.Empty)
+        {
+            lastHeartbeats.TryRemove(peerId, out _);
+        }
+    }
+
     /// <inheritdoc />
     public void Dispose()
     {

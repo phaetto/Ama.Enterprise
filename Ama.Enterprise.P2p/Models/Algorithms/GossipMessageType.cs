@@ -1,7 +1,7 @@
 namespace Ama.Enterprise.P2p.Models.Algorithms;
 
 /// <summary>
-/// Defines the behavior and explicit target payload mapping of a generic gossip message, enabling advanced push-pull capabilities.
+/// Defines the behavior and explicit target payload mapping of a generic gossip message, enabling advanced push-pull and lifecycle capabilities.
 /// </summary>
 public enum GossipMessageType : byte
 {
@@ -18,5 +18,15 @@ public enum GossipMessageType : byte
     /// <summary>
     /// Direct targeted pull request requesting missing payloads previously identified via an explicit push digest.
     /// </summary>
-    PullRequest = 2
+    PullRequest = 2,
+
+    /// <summary>
+    /// Lightweight point-to-point keepalive heartbeat frame refreshing peer liveness without dispatching application payloads.
+    /// </summary>
+    Heartbeat = 3,
+
+    /// <summary>
+    /// Best-effort graceful disconnect notification instructing remote peers to immediately evict the departing sender from active routing.
+    /// </summary>
+    Goodbye = 4
 }

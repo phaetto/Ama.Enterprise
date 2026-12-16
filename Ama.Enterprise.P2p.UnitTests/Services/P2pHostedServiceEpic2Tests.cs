@@ -1,0 +1,259 @@
+namespace Ama.Enterprise.P2p.UnitTests.Services;
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
+using Ama.CRDT.Extensions;
+using Ama.Enterprise.P2p.Extensions;
+using Ama.Enterprise.P2p.Models.Core;
+using Ama.Enterprise.P2p.Models.Transports;
+using Ama.Enterprise.P2p.Services;
+using Ama.Enterprise.P2p.Services.Core;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Moq;
+using Shouldly;
+using Xunit;
+
+public sealed class P2pHostedServiceEpic2Tests
+{
+    private const string MeshId = "Epic2TestMesh";
+
+    [Fact]
+    public void P2pNodeOptions_DefaultMaxDiscoveryInterval_ShouldBeResponsiveThirtySeconds()
+    {
+        var options = new P2pNodeOptions();
+
+        options.MaxDiscoveryInterval.ShouldBe(TimeSpan.FromSeconds(30));
+        options.EnableGracefulGoodbye.ShouldBeTrue();
+        options.GoodbyeTimeout.ShouldBe(TimeSpan.FromMilliseconds(500));
+    }
+
+    [Fact]
+    public async Task DiscoveryLoop_WhenSleepingInExponentialBackoff_WakesImmediatelyOnPeerDeparture()
+    {
+        var discoveryCalls = 0;
+        var secondPollTriggered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var wakePollTriggered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var discoveryMock = new Mock<IPeerDiscovery>();
+        discoveryMock.SetupGet(d => d.DiscoveryInterval).Returns(TimeSpan.FromSeconds(10));
+        discoveryMock.Setup(d => d.StartListeningAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        discoveryMock.Setup(d => d.StopListeningAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        discoveryMock
+            .Setup(d => d.DiscoverPeersAsync(It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                var count = Interlocked.Increment(ref discoveryCalls);
+                if (count == 1)
+                {
+                    secondPollTriggered.TrySetResult();
+                }
+                else if (count >= 2)
+                {
+                    wakePollTriggered.TrySetResult();
+                }
+
+                return Task.FromResult(Enumerable.Empty<PeerNode>());
+            });
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddCrdt();
+        services.AddP2pMesh(MeshId, opt =>
+        {
+            opt.InitialDiscoveryDelay = TimeSpan.Zero;
+            opt.MinActivePeers = 1;
+            opt.MaxActivePeers = 2;
+            opt.MaxDiscoveryInterval = TimeSpan.FromSeconds(30);
+            opt.HealthCheckInterval = TimeSpan.FromSeconds(30);
+            opt.EnableGracefulGoodbye = false;
+        });
+        services.AddKeyedSingleton<IPeerDiscovery>(MeshId, discoveryMock.Object);
+
+        await using var provider = services.BuildServiceProvider();
+        var registry = provider.GetRequiredService<IPeerRegistry>();
+        var peer1 = new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("127.0.0.1", 19001));
+        var peer2 = new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("127.0.0.1", 19002));
+        await registry.AddOrUpdatePeerAsync(MeshId, peer1, PeerStatus.Active, CancellationToken.None);
+        await registry.AddOrUpdatePeerAsync(MeshId, peer2, PeerStatus.Active, CancellationToken.None);
+
+        var hostedService = provider.GetRequiredService<P2pHostedService>();
+        await hostedService.StartAsync(CancellationToken.None);
+
+        try
+        {
+            await secondPollTriggered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            // Allow DiscoveryLoopAsync to enter its 20-second backoff sleep
+            await Task.Delay(60);
+
+            // Act - Removing an active peer should wake DiscoveryLoopAsync immediately instead of sleeping 20s
+            await registry.RemovePeerAsync(MeshId, peer1.Id, CancellationToken.None);
+
+            await wakePollTriggered.Task.WaitAsync(TimeSpan.FromSeconds(1));
+            Volatile.Read(ref discoveryCalls).ShouldBeGreaterThanOrEqualTo(2);
+        }
+        finally
+        {
+            await hostedService.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task DirectMessageSender_WhenTransportThrowsWithCanceledTimeoutToken_StillEvictsDeadPeerAndSkipsDeadEntries()
+    {
+        var transportMock = new Mock<ITransport>();
+        transportMock.Setup(t => t.CanHandle(It.IsAny<PeerEndpoint>())).Returns(true);
+        transportMock
+            .Setup(t => t.SendAsync(It.IsAny<PeerEndpoint>(), It.IsAny<IMeshMessage>(), It.IsAny<CancellationToken>()))
+            .Returns<PeerEndpoint, IMeshMessage, CancellationToken>((_, _, _) =>
+            {
+                using var expiredCts = new CancellationTokenSource();
+                expiredCts.Cancel();
+                return Task.FromException(new OperationCanceledException(expiredCts.Token));
+            });
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddCrdt();
+        services.AddP2pMesh(MeshId);
+        services.AddKeyedSingleton<ITransport>(MeshId, transportMock.Object);
+
+        await using var provider = services.BuildServiceProvider();
+        var registry = provider.GetRequiredService<IPeerRegistry>();
+        var directSender = provider.GetRequiredService<IDirectMessageSender>();
+
+        var deadPeer = new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("127.0.0.1", 19101));
+        await registry.AddOrUpdatePeerAsync(MeshId, deadPeer, PeerStatus.Dead, CancellationToken.None);
+
+        // Sending to an already-Dead peer should not invoke the outbound transport
+        await directSender.SendDirectAsync(deadPeer.Id, new byte[] { 1, 2, 3 }, CancellationToken.None);
+        transportMock.Verify(t => t.SendAsync(It.IsAny<PeerEndpoint>(), It.IsAny<IMeshMessage>(), It.IsAny<CancellationToken>()), Times.Never);
+
+        // Sending to an Active peer whose transport times out must evict the peer using CancellationToken.None
+        var failingActivePeer = new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("127.0.0.1", 19102));
+        await registry.AddOrUpdatePeerAsync(MeshId, failingActivePeer, PeerStatus.Active, CancellationToken.None);
+
+        await Should.ThrowAsync<OperationCanceledException>(async () =>
+            await directSender.SendDirectAsync(failingActivePeer.Id, new byte[] { 4, 5, 6 }, CancellationToken.None));
+
+        var remainingPeers = await registry.GetAllPeersAsync(MeshId, CancellationToken.None);
+        remainingPeers.Select(p => p.Id).ShouldNotContain(failingActivePeer.Id);
+    }
+
+    [Fact]
+    public async Task IdleTwoNodeTcpCluster_ActiveHeartbeatsKeepPeersAlive_AndStopAsyncSendsGoodbyeForImmediateEviction()
+    {
+        var portA = GetAvailableTcpPort();
+        var portB = GetAvailableTcpPort();
+        var payloadCountA = 0;
+        var payloadCountB = 0;
+
+        await using var providerA = BuildLiveTcpNode(portA, () => Interlocked.Increment(ref payloadCountA));
+        await using var providerB = BuildLiveTcpNode(portB, () => Interlocked.Increment(ref payloadCountB));
+
+        var peerIdA = new PeerId(providerA.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<P2pNodeOptions>>().Get(MeshId).LocalPeerId);
+        var peerIdB = new PeerId(providerB.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<P2pNodeOptions>>().Get(MeshId).LocalPeerId);
+
+        var hostA = providerA.GetRequiredService<P2pHostedService>();
+        var hostB = providerB.GetRequiredService<P2pHostedService>();
+        var registryA = providerA.GetRequiredService<IPeerRegistry>();
+        var registryB = providerB.GetRequiredService<IPeerRegistry>();
+
+        await hostA.StartAsync(CancellationToken.None);
+        await hostB.StartAsync(CancellationToken.None);
+
+        try
+        {
+            await registryA.AddOrUpdatePeerAsync(MeshId, new PeerNode(peerIdB, new TcpPeerEndpoint("127.0.0.1", portB)), PeerStatus.Active, CancellationToken.None);
+            await registryB.AddOrUpdatePeerAsync(MeshId, new PeerNode(peerIdA, new TcpPeerEndpoint("127.0.0.1", portA)), PeerStatus.Active, CancellationToken.None);
+
+            var detectorA = providerA.GetRequiredKeyedService<IFailureDetector>(MeshId);
+            var detectorB = providerB.GetRequiredKeyedService<IFailureDetector>(MeshId);
+            await detectorA.RecordHeartbeatAsync(peerIdB, CancellationToken.None);
+            await detectorB.RecordHeartbeatAsync(peerIdA, CancellationToken.None);
+
+            // Wait past 8x HeartbeatInterval (8 * 70ms = 560ms > 6x DeadThreshold = 420ms) with ZERO application traffic
+            await Task.Delay(600);
+
+            // Both idle peers remain Active thanks to lightweight P2P Heartbeat frames, with 0 application payload dispatches
+            var activeOnA = (await registryA.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None)).ToList();
+            var activeOnB = (await registryB.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None)).ToList();
+            activeOnA.Select(p => p.Id).ShouldContain(peerIdB);
+            activeOnB.Select(p => p.Id).ShouldContain(peerIdA);
+            Volatile.Read(ref payloadCountA).ShouldBe(0);
+            Volatile.Read(ref payloadCountB).ShouldBe(0);
+
+            // Act - Graceful shutdown of Node B broadcasts Goodbye so Node A evicts Node B immediately (< 200ms, before DeadThreshold)
+            await hostB.StopAsync(CancellationToken.None);
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+            while (!cts.IsCancellationRequested)
+            {
+                var allOnA = (await registryA.GetAllPeersAsync(MeshId, CancellationToken.None)).ToList();
+                if (allOnA.Count == 0)
+                {
+                    break;
+                }
+
+                await Task.Delay(15);
+            }
+
+            (await registryA.GetAllPeersAsync(MeshId, CancellationToken.None)).ShouldBeEmpty();
+        }
+        finally
+        {
+            await hostA.StopAsync(CancellationToken.None);
+        }
+    }
+
+    private static ServiceProvider BuildLiveTcpNode(int listenPort, Action onApplicationPayload)
+    {
+        var handlerMock = new Mock<IApplicationPayloadHandler>();
+        handlerMock
+            .Setup(h => h.HandlePayloadAsync(It.IsAny<string>(), It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Callback(() => onApplicationPayload())
+            .Returns(Task.CompletedTask);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddCrdt();
+        services.AddP2pMesh(MeshId, opt =>
+            {
+                opt.LocalPeerId = Guid.NewGuid();
+                opt.HealthCheckInterval = TimeSpan.FromMilliseconds(60);
+                opt.EnableGracefulGoodbye = true;
+                opt.GoodbyeTimeout = TimeSpan.FromMilliseconds(300);
+            })
+            .ConfigureFailureDetector(fd =>
+            {
+                fd.HeartbeatInterval = TimeSpan.FromMilliseconds(70);
+                fd.SuspectThresholdMultiplier = 3;
+                fd.DeadThresholdMultiplier = 6;
+                fd.EnableActiveHeartbeats = true;
+            })
+            .AddTcpTransport(tcp =>
+            {
+                tcp.ListenHost = "127.0.0.1";
+                tcp.ListenPort = listenPort;
+                tcp.SendTimeout = TimeSpan.FromMilliseconds(500);
+            });
+
+        services.AddKeyedSingleton<IApplicationPayloadHandler>(MeshId, handlerMock.Object);
+        return services.BuildServiceProvider();
+    }
+
+    private static int GetAvailableTcpPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
+    }
+}

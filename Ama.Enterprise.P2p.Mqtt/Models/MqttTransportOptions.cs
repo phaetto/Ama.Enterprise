@@ -42,6 +42,12 @@ public sealed class MqttTransportOptions : IEquatable<MqttTransportOptions>
     /// </summary>
     public TimeSpan ReconnectDelay { get; set; } = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// Gets or sets the timeout applied to outbound MQTT publish operations before evicting an unreachable peer.
+    /// Defaults to 5 seconds.
+    /// </summary>
+    public TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
     /// <inheritdoc />
     public bool Equals(MqttTransportOptions? other)
     {
@@ -54,7 +60,8 @@ public sealed class MqttTransportOptions : IEquatable<MqttTransportOptions>
                string.Equals(Username, other.Username, StringComparison.Ordinal) &&
                string.Equals(Password, other.Password, StringComparison.Ordinal) &&
                UseTls == other.UseTls &&
-               ReconnectDelay.Equals(other.ReconnectDelay);
+               ReconnectDelay.Equals(other.ReconnectDelay) &&
+               SendTimeout.Equals(other.SendTimeout);
     }
 
     /// <inheritdoc />
@@ -63,6 +70,6 @@ public sealed class MqttTransportOptions : IEquatable<MqttTransportOptions>
     /// <inheritdoc />
     public override int GetHashCode()
     {
-        return HashCode.Combine(Host, Port, TopicPrefix, Username, Password, UseTls, ReconnectDelay);
+        return HashCode.Combine(Host, Port, TopicPrefix, Username, Password, UseTls, ReconnectDelay, SendTimeout);
     }
 }

@@ -13,7 +13,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Implementation of <see cref="IDirectMessageSender"/> providing targeted point-to-point delivery.
+/// Implementation of <see cref="IDirectMessageSender"/> providing targeted point-to-point delivery with active-peer preference and automatic dead-peer eviction on send failure.
 /// </summary>
 public sealed class DirectMessageSender : IDirectMessageSender, IDisposable
 {
@@ -46,22 +46,48 @@ public sealed class DirectMessageSender : IDirectMessageSender, IDisposable
     /// <inheritdoc />
     public async Task SendDirectAsync(PeerId targetPeerId, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
     {
+        if (targetPeerId.Value == Guid.Empty)
+        {
+            throw new ArgumentException("Target peer ID cannot be empty.", nameof(targetPeerId));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
         var registry = serviceProvider.GetRequiredService<IPeerRegistry>();
-        
+        string? suspectFallbackMeshId = null;
+        PeerNode suspectFallbackPeer = default;
+
         foreach (var mesh in meshes)
         {
             var meshId = mesh.MeshId;
-            var peers = await registry.GetAllPeersAsync(meshId, cancellationToken).ConfigureAwait(false);
-            var targetPeer = peers.FirstOrDefault(p => p.Id.Equals(targetPeerId));
+            var activePeers = await registry.GetPeersByStatusAsync(meshId, PeerStatus.Active, CancellationToken.None).ConfigureAwait(false);
+            var activeTarget = activePeers.FirstOrDefault(p => p.Id.Equals(targetPeerId));
 
-            if (targetPeer.Id.Value != Guid.Empty)
+            if (activeTarget.Id.Value != Guid.Empty && activeTarget.Endpoint is not null)
             {
-                await SendToPeerInternalAsync(meshId, targetPeer, payload, cancellationToken).ConfigureAwait(false);
+                await SendToPeerInternalAsync(registry, meshId, activeTarget, payload, cancellationToken).ConfigureAwait(false);
                 return;
             }
+
+            if (suspectFallbackMeshId is null)
+            {
+                var suspectPeers = await registry.GetPeersByStatusAsync(meshId, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                var suspectTarget = suspectPeers.FirstOrDefault(p => p.Id.Equals(targetPeerId));
+                if (suspectTarget.Id.Value != Guid.Empty && suspectTarget.Endpoint is not null)
+                {
+                    suspectFallbackMeshId = meshId;
+                    suspectFallbackPeer = suspectTarget;
+                }
+            }
         }
-        
-        logger.LogWarning("Cannot send targeted direct message. Peer {PeerId} not found in any active mesh topology.", targetPeerId.Value);
+
+        if (suspectFallbackMeshId is not null)
+        {
+            await SendToPeerInternalAsync(registry, suspectFallbackMeshId, suspectFallbackPeer, payload, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        logger.LogWarning("Cannot send targeted direct message. Active peer {PeerId} not found in any active mesh topology.", targetPeerId.Value);
     }
 
     /// <inheritdoc />
@@ -72,31 +98,57 @@ public sealed class DirectMessageSender : IDirectMessageSender, IDisposable
             throw new ArgumentException("Mesh ID cannot be null or whitespace.", nameof(meshId));
         }
 
-        var registry = serviceProvider.GetRequiredService<IPeerRegistry>();
-        var peers = await registry.GetAllPeersAsync(meshId, cancellationToken).ConfigureAwait(false);
-        var targetPeer = peers.FirstOrDefault(p => p.Id.Equals(targetPeerId));
-
-        if (targetPeer.Id.Value != Guid.Empty)
+        if (targetPeerId.Value == Guid.Empty)
         {
-            await SendToPeerInternalAsync(meshId, targetPeer, payload, cancellationToken).ConfigureAwait(false);
+            throw new ArgumentException("Target peer ID cannot be empty.", nameof(targetPeerId));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var registry = serviceProvider.GetRequiredService<IPeerRegistry>();
+        var activePeers = await registry.GetPeersByStatusAsync(meshId, PeerStatus.Active, CancellationToken.None).ConfigureAwait(false);
+        var targetPeer = activePeers.FirstOrDefault(p => p.Id.Equals(targetPeerId));
+
+        if (targetPeer.Id.Value == Guid.Empty)
+        {
+            var suspectPeers = await registry.GetPeersByStatusAsync(meshId, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+            targetPeer = suspectPeers.FirstOrDefault(p => p.Id.Equals(targetPeerId));
+        }
+
+        if (targetPeer.Id.Value != Guid.Empty && targetPeer.Endpoint is not null)
+        {
+            await SendToPeerInternalAsync(registry, meshId, targetPeer, payload, cancellationToken).ConfigureAwait(false);
             return;
         }
-        
-        logger.LogWarning("Cannot send targeted direct message. Peer {PeerId} not found in the explicit mesh topology {MeshId}.", targetPeerId.Value, meshId);
+
+        logger.LogWarning("Cannot send targeted direct message. Active peer {PeerId} not found in the explicit mesh topology {MeshId}.", targetPeerId.Value, meshId);
     }
 
-    private async Task SendToPeerInternalAsync(string meshId, PeerNode peer, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    /// <inheritdoc />
+    public void Dispose()
     {
+        meter.Dispose();
+    }
+
+    private async Task SendToPeerInternalAsync(
+        IPeerRegistry registry,
+        string meshId,
+        PeerNode peer,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
         var nodeOptions = nodeOptionsMonitor.Get(meshId);
         var router = serviceProvider.GetRequiredKeyedService<ITransportRouter>(meshId);
 
-        // Wrap as a single-hop packet. A TTL of 1 mathematically ensures it dies exactly after delivery avoiding propagation.
+        // Wrap as a single-hop packet. A TTL of 1 guarantees it is not relayed beyond the direct recipient.
         var message = new GossipMessage(
             meshId,
             Constants.ProtocolVersion,
             Guid.NewGuid(),
             new PeerId(nodeOptions.LocalPeerId),
-            1, 
+            1,
             GossipMessageType.Broadcast,
             null,
             payload);
@@ -106,13 +158,29 @@ public sealed class DirectMessageSender : IDirectMessageSender, IDisposable
         payloadBytesHistogram.Record(payload.Length, tags);
 
         logger.LogTrace("[{MeshId}] Sending direct point-to-point message {MessageId} to {TargetPeerId}", meshId, message.MessageId, peer.Id.Value);
-        
-        await router.SendAsync(peer.Endpoint, message, cancellationToken).ConfigureAwait(false);
-    }
 
-    /// <inheritdoc />
-    public void Dispose()
-    {
-        meter.Dispose();
+        try
+        {
+            await router.SendAsync(peer.Endpoint, message, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "[{MeshId}] Direct point-to-point delivery to peer {TargetPeerId} failed. Evicting unreachable peer from registry.",
+                meshId,
+                peer.Id.Value);
+
+            try
+            {
+                await registry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception removeEx)
+            {
+                logger.LogDebug(removeEx, "[{MeshId}] Failed to remove unreachable peer {TargetPeerId} after direct send error.", meshId, peer.Id.Value);
+            }
+
+            throw;
+        }
     }
 }

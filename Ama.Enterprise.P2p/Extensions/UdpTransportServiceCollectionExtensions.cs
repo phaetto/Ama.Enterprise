@@ -53,7 +53,9 @@ public static class UdpTransportServiceCollectionExtensions
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredKeyedService<IMeshWireEncoder>(key),
                 sp.GetRequiredService<IPeerRegistry>(),
-                sp.GetRequiredService<ILogger<UdpTransport>>()));
+                sp.GetRequiredService<ILogger<UdpTransport>>(),
+                sp.GetService<System.Diagnostics.Metrics.IMeterFactory>(),
+                sp.GetRequiredService<IOptionsMonitor<UdpTransportOptions>>()));
 
         builder.Services.AddKeyedSingleton<ITransportListener>(meshId, (sp, key) =>
             new UdpTransportListener(

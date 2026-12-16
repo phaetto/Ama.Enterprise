@@ -54,9 +54,11 @@ public static class ServiceCollectionExtensions
 
         services.AddAmaEnterpriseLicense();
 
-        if (!services.Any(s => s.ImplementationType == typeof(P2pHostedService)))
+        if (!services.Any(s => s.ServiceType == typeof(P2pHostedService) || s.ImplementationType == typeof(P2pHostedService)))
         {
-            services.AddHostedService<P2pHostedService>();
+            services.AddSingleton<P2pHostedService>();
+            services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(sp => sp.GetRequiredService<P2pHostedService>());
+            services.AddSingleton<IPeerTopologyObserver>(sp => sp.GetRequiredService<P2pHostedService>());
         }
 
         if (!services.Any(s => s.ImplementationType == typeof(DirectMessageSender)))
@@ -115,8 +117,11 @@ public static class ServiceCollectionExtensions
                 sp.GetRequiredService<IPeerRegistry>(),
                 sp.GetRequiredService<ILogger<PeerHandshakeCoordinator>>()));
 
+        services.AddKeyedSingleton<TransportRouter>(meshId, (sp, key) =>
+            new TransportRouter(sp.GetKeyedServices<ITransport>(key), sp.GetService<System.Diagnostics.Metrics.IMeterFactory>()));
+
         services.AddKeyedSingleton<ITransportRouter>(meshId, (sp, key) =>
-            new TransportRouter(sp.GetKeyedServices<ITransport>(key)));
+            sp.GetRequiredKeyedService<TransportRouter>(key));
 
         services.AddKeyedSingleton<IApplicationPayloadDispatcher>(meshId, (sp, key) =>
             new ApplicationPayloadDispatcher(

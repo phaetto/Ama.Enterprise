@@ -41,6 +41,12 @@ public sealed class QuicTransportOptions : IEquatable<QuicTransportOptions>
     /// </summary>
     public string AlpnProtocol { get; set; } = "ama-p2p-quic";
 
+    /// <summary>
+    /// Gets or sets the timeout applied to outbound QUIC connection and stream send operations before evicting an unreachable peer.
+    /// Defaults to 5 seconds.
+    /// </summary>
+    public TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
     /// <inheritdoc />
     public bool Equals(QuicTransportOptions? other)
     {
@@ -51,6 +57,7 @@ public sealed class QuicTransportOptions : IEquatable<QuicTransportOptions>
                ListenPort == other.ListenPort &&
                MaxMessageSize == other.MaxMessageSize &&
                AlpnProtocol == other.AlpnProtocol &&
+               SendTimeout.Equals(other.SendTimeout) &&
                Equals(ServerCertificate, other.ServerCertificate) &&
                Equals(RemoteCertificateValidationCallback, other.RemoteCertificateValidationCallback);
     }
@@ -59,5 +66,5 @@ public sealed class QuicTransportOptions : IEquatable<QuicTransportOptions>
     public override bool Equals(object? obj) => Equals(obj as QuicTransportOptions);
 
     /// <inheritdoc />
-    public override int GetHashCode() => HashCode.Combine(ListenHost, ListenPort, MaxMessageSize, AlpnProtocol);
+    public override int GetHashCode() => HashCode.Combine(ListenHost, ListenPort, MaxMessageSize, AlpnProtocol, SendTimeout);
 }

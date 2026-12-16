@@ -104,4 +104,43 @@ public interface ICrdtAntiEntropyCoordinator
     /// <param name="orchestratorPendingCommandCount">The number of pending commands in the orchestrator channel.</param>
     /// <returns>An <see cref="IDisposable"/> releasing the shard work scope, or <see langword="null"/> if busy.</returns>
     IDisposable? TryAcquireAntiEntropyWorkScope(string shardId, int orchestratorPendingCommandCount);
+
+    /// <summary>
+    /// Records that the local replica identity has been sent directly to the specified target peer.
+    /// </summary>
+    /// <param name="targetPeerId">The target network peer identifier.</param>
+    /// <example>
+    /// <code>
+    /// antiEntropy.RecordOutboundIdentityAnnouncement(targetPeerId);
+    /// </code>
+    /// </example>
+    void RecordOutboundIdentityAnnouncement(PeerId targetPeerId);
+
+    /// <summary>
+    /// Determines whether the local replica should send a bidirectional topology announcement reply to <paramref name="senderPeerId"/>
+    /// and atomically records the reply timestamp to prevent echo loops.
+    /// </summary>
+    /// <param name="senderPeerId">The network peer identifier that sent an inbound state sync.</param>
+    /// <param name="isIncomingTopologyAnnouncement">Indicates whether the inbound state sync was an explicit join topology announcement.</param>
+    /// <returns><see langword="true"/> if a reply announcement should be dispatched; otherwise, <see langword="false"/>.</returns>
+    /// <example>
+    /// <code>
+    /// if (antiEntropy.TryClaimTopologyAnnouncementReply(senderId, syncMsg.IsTopologyAnnouncementOnly))
+    /// {
+    ///     await antiEntropy.DispatchTopologyAnnouncementAsync(orchestrator, senderId, cancellationToken);
+    /// }
+    /// </code>
+    /// </example>
+    bool TryClaimTopologyAnnouncementReply(PeerId senderPeerId, bool isIncomingTopologyAnnouncement);
+
+    /// <summary>
+    /// Clears any recorded identity announcement state for a peer that has disconnected or been marked dead.
+    /// </summary>
+    /// <param name="peerId">The departed or dead network peer identifier.</param>
+    /// <example>
+    /// <code>
+    /// antiEntropy.ClearPeerIdentityAnnouncement(departedPeerId);
+    /// </code>
+    /// </example>
+    void ClearPeerIdentityAnnouncement(PeerId peerId);
 }

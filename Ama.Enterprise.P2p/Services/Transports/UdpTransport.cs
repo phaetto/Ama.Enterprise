@@ -12,16 +12,20 @@ using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Models.Transports;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 /// <summary>
 /// Implements completely decoupled, natively mapped lightweight UDP datagram delivery mechanisms efficiently safely.
 /// </summary>
 public sealed class UdpTransport : ITransport, IDisposable
 {
+    private static readonly TimeSpan DefaultSendTimeout = TimeSpan.FromSeconds(5);
+
     private readonly string meshId;
     private readonly IMeshWireEncoder wireEncoder;
     private readonly IPeerRegistry peerRegistry;
     private readonly ILogger<UdpTransport> logger;
+    private readonly IOptionsMonitor<UdpTransportOptions>? optionsMonitor;
 
     private readonly Meter meter;
     private readonly Counter<long> messagesSentCounter;
@@ -32,7 +36,8 @@ public sealed class UdpTransport : ITransport, IDisposable
         IMeshWireEncoder wireEncoder,
         IPeerRegistry peerRegistry,
         ILogger<UdpTransport> logger,
-        IMeterFactory? meterFactory = null)
+        IMeterFactory? meterFactory = null,
+        IOptionsMonitor<UdpTransportOptions>? optionsMonitor = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
         ArgumentNullException.ThrowIfNull(wireEncoder);
@@ -43,6 +48,7 @@ public sealed class UdpTransport : ITransport, IDisposable
         this.wireEncoder = wireEncoder;
         this.peerRegistry = peerRegistry;
         this.logger = logger;
+        this.optionsMonitor = optionsMonitor;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.UdpTransport") ?? new Meter("Ama.Enterprise.P2p.UdpTransport");
         this.messagesSentCounter = this.meter.CreateCounter<long>(
@@ -97,8 +103,13 @@ public sealed class UdpTransport : ITransport, IDisposable
             throw new InvalidOperationException($"Payload structures explicitly spanning over strictly sized mapping bounds: {payload.Length} exceeds 65507 bytes seamlessly.");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var configuredTimeout = optionsMonitor?.Get(meshId).SendTimeout ?? DefaultSendTimeout;
+        var effectiveTimeout = configuredTimeout > TimeSpan.Zero ? configuredTimeout : DefaultSendTimeout;
+
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(TimeSpan.FromSeconds(5)); // TODO: Add/Use to options
+        cts.CancelAfter(effectiveTimeout);
 
         var addressFamily = AddressFamily.InterNetwork;
         if (IPAddress.TryParse(udpEndpoint.Host, out var parsedIp))
@@ -129,20 +140,8 @@ public sealed class UdpTransport : ITransport, IDisposable
         catch (Exception ex) when (ex is SocketException or OperationCanceledException)
         {
             logger.LogWarning(ex, "[{MeshId}] Socket exceptions safely isolated bridging natively decoupled datagrams structurally targeting {Host}:{Port}.", meshId, udpEndpoint.Host, udpEndpoint.Port);
-            await RemoveDeadPeerAsync(endpoint, cancellationToken).ConfigureAwait(false);
+            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
             throw;
-        }
-    }
-
-    private async Task RemoveDeadPeerAsync(PeerEndpoint endpoint, CancellationToken cancellationToken)
-    {
-        var allPeers = await peerRegistry.GetAllPeersAsync(meshId, cancellationToken).ConfigureAwait(false);
-        var deadPeer = allPeers.FirstOrDefault(p => p.Endpoint.Equals(endpoint));
-
-        if (deadPeer.Id.Value != Guid.Empty)
-        {
-            logger.LogInformation("[{MeshId}] Dropped unreachable isolated structurally tracked node {PeerId}.", meshId, deadPeer.Id);
-            await peerRegistry.RemovePeerAsync(meshId, deadPeer.Id, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -150,5 +149,18 @@ public sealed class UdpTransport : ITransport, IDisposable
     public void Dispose()
     {
         meter.Dispose();
+    }
+
+    private async Task RemoveDeadPeerAsync(PeerEndpoint endpoint)
+    {
+        var allPeers = await peerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
+        foreach (var peer in allPeers)
+        {
+            if (peer.Id.Value != Guid.Empty && Equals(peer.Endpoint, endpoint))
+            {
+                logger.LogInformation("[{MeshId}] Dropped unreachable isolated structurally tracked node {PeerId}.", meshId, peer.Id);
+                await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
     }
 }

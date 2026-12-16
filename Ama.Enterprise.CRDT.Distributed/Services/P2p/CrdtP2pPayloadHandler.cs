@@ -125,6 +125,11 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
 
         messagesProcessedCounter.Add(1, new KeyValuePair<string, object?>("message_type", wrapper.MessageType));
 
+        if (wrapper.MessageType != "CrdtEviction" && wrapper.MessageType != "CrdtSync")
+        {
+            TryRegisterOrRefreshSenderMapping(scope, wrapper, senderId);
+        }
+
         if (wrapper.MessageType == "CrdtReadReq" || wrapper.MessageType == "CrdtReadRes" ||
             wrapper.MessageType == "CrdtIntentReq" || wrapper.MessageType == "CrdtIntentRes" ||
             wrapper.MessageType == "CrdtMapReduceReq" || wrapper.MessageType == "CrdtMapReduceRes")
@@ -154,21 +159,6 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
                 IsLocalLoopbackSender,
                 cancellationToken).ConfigureAwait(false);
             return;
-        }
-
-        if (wrapper.MessageType == "CrdtPatch" && senderId.Value != Guid.Empty && !string.IsNullOrWhiteSpace(wrapper.SenderReplicaId))
-        {
-            var replicaContext = scope.ServiceProvider.GetRequiredService<ReplicaContext>();
-            if (!string.Equals(wrapper.SenderReplicaId, replicaContext.ReplicaId, StringComparison.Ordinal) &&
-                !scope.ClusterTracker.IsReplicaTombstoned(wrapper.SenderReplicaId))
-            {
-                var senderIdStr = senderId.Value.ToString();
-                if (string.IsNullOrWhiteSpace(scope.ClusterTracker.GetReplicaIdByPeerId(senderIdStr)) &&
-                    string.IsNullOrWhiteSpace(scope.ClusterTracker.GetPeerIdByReplicaId(wrapper.SenderReplicaId)))
-                {
-                    scope.ClusterTracker.UpdatePeerState(wrapper.SenderReplicaId, senderIdStr, new ShardVersionVectorMap());
-                }
-            }
         }
 
         var targetDoc = string.IsNullOrWhiteSpace(wrapper.DocumentId)
@@ -210,7 +200,9 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
             if (!string.IsNullOrEmpty(patchMsg.ReplicaId) &&
                 string.Equals(patchMsg.ReplicaId, replicaContext.ReplicaId, StringComparison.Ordinal))
             {
-                if (IsLocalLoopbackSender(scope, meshId, senderId))
+                if (IsLocalLoopbackSender(scope, meshId, senderId) ||
+                    (!string.IsNullOrWhiteSpace(wrapper.SenderReplicaId) &&
+                     !string.Equals(wrapper.SenderReplicaId, replicaContext.ReplicaId, StringComparison.Ordinal)))
                 {
                     return;
                 }
@@ -228,18 +220,6 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
             {
                 await RejectEvictedReplicaAsync(scope, meshId, targetDoc.DocumentId, patchMsg.ReplicaId, cancellationToken).ConfigureAwait(false);
                 return;
-            }
-
-            if (!string.IsNullOrWhiteSpace(patchMsg.ReplicaId) && senderId.Value != Guid.Empty)
-            {
-                var senderIdStr = senderId.Value.ToString();
-                var knownReplicaForSender = scope.ClusterTracker.GetReplicaIdByPeerId(senderIdStr);
-                var knownPeerForReplica = scope.ClusterTracker.GetPeerIdByReplicaId(patchMsg.ReplicaId);
-
-                if (string.IsNullOrWhiteSpace(knownReplicaForSender) && string.IsNullOrWhiteSpace(knownPeerForReplica))
-                {
-                    scope.ClusterTracker.UpdatePeerState(patchMsg.ReplicaId, senderIdStr, new ShardVersionVectorMap());
-                }
             }
 
             if (patchMsg.Patch.Operations == null || patchMsg.Patch.Operations.Count == 0)
@@ -260,7 +240,16 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
             var updatedShardState = targetDoc.GetLocalState();
             updatedShardState.TryGetValue(targetDoc.ShardId, out var localShardDvv);
 
-            if (!string.IsNullOrWhiteSpace(patchMsg.ReplicaId) && senderId.Value != Guid.Empty && localShardDvv != null)
+            var directHopReplicaId = !string.IsNullOrWhiteSpace(wrapper.SenderReplicaId)
+                ? wrapper.SenderReplicaId
+                : patchMsg.ReplicaId;
+
+            if (!string.IsNullOrWhiteSpace(patchMsg.ReplicaId) &&
+                !string.IsNullOrWhiteSpace(directHopReplicaId) &&
+                !string.Equals(directHopReplicaId, replicaContext.ReplicaId, StringComparison.Ordinal) &&
+                !scope.ClusterTracker.IsReplicaTombstoned(directHopReplicaId) &&
+                senderId.Value != Guid.Empty &&
+                localShardDvv != null)
             {
                 var peerKnownDvv = new DottedVersionVector();
                 if (localShardDvv.Versions != null &&
@@ -280,7 +269,7 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
                 if (peerKnownDvv.Versions.Count > 0 || peerKnownDvv.Dots.Count > 0)
                 {
                     scope.ClusterTracker.UpdatePeerState(
-                        patchMsg.ReplicaId,
+                        directHopReplicaId,
                         senderId.Value.ToString(),
                         new ShardVersionVectorMap { [targetDoc.ShardId] = peerKnownDvv });
                 }
@@ -491,10 +480,15 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
             return;
         }
 
+        var replicaContext = scope.ServiceProvider.GetRequiredService<ReplicaContext>();
         var wireScopeId = GetWireScopeId(scope);
-        var relayWrapper = string.IsNullOrWhiteSpace(wrapper.ScopeId) && !string.IsNullOrWhiteSpace(wireScopeId)
-            ? wrapper with { ScopeId = wireScopeId }
-            : wrapper;
+        var relayWrapper = wrapper with
+        {
+            SenderReplicaId = replicaContext.ReplicaId,
+            ScopeId = string.IsNullOrWhiteSpace(wrapper.ScopeId) && !string.IsNullOrWhiteSpace(wireScopeId)
+                ? wireScopeId
+                : wrapper.ScopeId
+        };
         byte[]? serializedRelayBytes = null;
 
         var topologyProvider = scope.ServiceProvider.GetService<IScopeTopologyProvider>();
@@ -503,6 +497,8 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
         {
             seenPeers.Add(senderId.Value);
         }
+
+        List<RelayPeerTarget>? relayTargets = null;
 
         foreach (var boundMeshId in boundMeshes)
         {
@@ -525,9 +521,73 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
 
                 if (isAllowed)
                 {
-                    serializedRelayBytes ??= serializer.SerializeToBytes(relayWrapper);
-                    await directSender.SendDirectAsync(boundMeshId, peer.Id, serializedRelayBytes, cancellationToken).ConfigureAwait(false);
+                    relayTargets ??= new List<RelayPeerTarget>();
+                    relayTargets.Add(new RelayPeerTarget(boundMeshId, peer.Id));
                 }
+            }
+        }
+
+        if (relayTargets is { Count: > 0 })
+        {
+            serializedRelayBytes ??= serializer.SerializeToBytes(relayWrapper);
+            var options = scope.ServiceProvider.GetService<Microsoft.Extensions.Options.IOptions<DistributedCrdtOptions>>()?.Value;
+            var relayTimeoutMs = options?.RpcTimeoutMilliseconds is > 0 ? options.RpcTimeoutMilliseconds : 5_000;
+
+            var relayTasks = new Task[relayTargets.Count];
+            for (int i = 0; i < relayTargets.Count; i++)
+            {
+                relayTasks[i] = RelayToSinglePeerIsolatedAsync(
+                    directSender,
+                    peerRegistry,
+                    relayTargets[i],
+                    serializedRelayBytes,
+                    relayTimeoutMs,
+                    cancellationToken);
+            }
+
+            await Task.WhenAll(relayTasks).ConfigureAwait(false);
+        }
+    }
+
+    private async Task RelayToSinglePeerIsolatedAsync(
+        IDirectMessageSender directSender,
+        IPeerRegistry peerRegistry,
+        RelayPeerTarget target,
+        byte[] relayBytes,
+        int timeoutMs,
+        CancellationToken cancellationToken)
+    {
+        var timeoutSpan = TimeSpan.FromMilliseconds(timeoutMs);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeoutSpan);
+
+        try
+        {
+            await directSender
+                .SendDirectAsync(target.MeshId, target.PeerId, relayBytes, timeoutCts.Token)
+                .WaitAsync(timeoutSpan, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "[{ReplicaId}] Failed to relay CrdtPatch to peer {PeerId} in mesh {MeshId}. Evicting unreachable peer and isolating failure.",
+                replicaId,
+                target.PeerId.Value,
+                target.MeshId);
+
+            try
+            {
+                await peerRegistry.RemovePeerAsync(target.MeshId, target.PeerId, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception removeEx)
+            {
+                logger.LogDebug(removeEx, "Failed to evict unreachable peer {PeerId} during patch relay.", target.PeerId.Value);
             }
         }
     }
@@ -676,4 +736,34 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
 
         return incomingScopeId;
     }
+
+    private static void TryRegisterOrRefreshSenderMapping(
+        IDistributedCrdtScope scope,
+        CrdtMessageWrapper wrapper,
+        PeerId senderId)
+    {
+        if (senderId.Value == Guid.Empty || string.IsNullOrWhiteSpace(wrapper.SenderReplicaId))
+        {
+            return;
+        }
+
+        var replicaContext = scope.ServiceProvider.GetRequiredService<ReplicaContext>();
+        if (string.Equals(wrapper.SenderReplicaId, replicaContext.ReplicaId, StringComparison.Ordinal) ||
+            scope.ClusterTracker.IsReplicaTombstoned(wrapper.SenderReplicaId))
+        {
+            return;
+        }
+
+        var senderIdStr = senderId.Value.ToString();
+        var currentReplicaForPeer = scope.ClusterTracker.GetReplicaIdByPeerId(senderIdStr);
+        var currentPeerForReplica = scope.ClusterTracker.GetPeerIdByReplicaId(wrapper.SenderReplicaId);
+
+        if (!string.Equals(currentReplicaForPeer, wrapper.SenderReplicaId, StringComparison.Ordinal) ||
+            !string.Equals(currentPeerForReplica, senderIdStr, StringComparison.Ordinal))
+        {
+            scope.ClusterTracker.UpdatePeerState(wrapper.SenderReplicaId, senderIdStr, new ShardVersionVectorMap());
+        }
+    }
+
+    private readonly record struct RelayPeerTarget(string MeshId, PeerId PeerId);
 }

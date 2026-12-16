@@ -23,6 +23,8 @@ using Microsoft.Extensions.Options;
 /// </summary>
 public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
 {
+    private const long MaxStabilizationDeferralMultiplier = 5L;
+
     private readonly string meshId;
     private readonly string replicaId;
     private readonly DistributedCrdtScopeManager scopeManager;
@@ -30,16 +32,18 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
     private readonly ILogger<CrdtTopologyObserver> logger;
     private IPeerRegistry? peerRegistry;
 
-    private readonly ConcurrentDictionary<Guid, PeerId> pendingPeers = new();
+    private readonly ConcurrentDictionary<Guid, PendingStabilizationPeer> pendingPeers = new();
+    private readonly ConcurrentDictionary<Guid, byte> deferredSuspectPeers = new();
     private readonly Lock stabilizationLock = new();
     private CancellationTokenSource? stabilizationCts;
     private readonly CancellationTokenSource disposeCts = new();
-    private int initialSyncTriggered;
     private int disposed;
 
     private readonly Meter meter;
     private readonly Counter<long> peersJoinedCounter;
     private readonly Counter<long> peersDepartedCounter;
+
+    private readonly record struct PendingStabilizationPeer(PeerId PeerId, long FirstQueuedAtTicks);
 
     public CrdtTopologyObserver(
         string meshId,
@@ -75,65 +79,8 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
             return;
         }
 
-        try
-        {
-            var scopes = GetManagedScopes();
-            var anyScopeExpected = false;
-            var enableSharding = false;
-            var stabilizationDelayMs = 500;
-            var peerIdStr = node.Id.Value.ToString();
-
-            for (int i = 0; i < scopes.Count; i++)
-            {
-                var scope = scopes[i];
-                var logicalScopeId = !string.IsNullOrWhiteSpace(scope.ScopeId) ? scope.ScopeId : scope.ReplicaId;
-                if (!await CanSyncScopeWithPeerAsync(scope, logicalScopeId, peerIdStr, eventMeshId, cancellationToken).ConfigureAwait(false))
-                {
-                    continue;
-                }
-
-                anyScopeExpected = true;
-                var options = scope.ServiceProvider.GetService<IOptions<DistributedCrdtOptions>>()?.Value;
-                enableSharding = options?.EnableSharding ?? false;
-                stabilizationDelayMs = options?.TopologyStabilizationDelayMilliseconds ?? 500;
-
-                if (!enableSharding || stabilizationDelayMs <= 0)
-                {
-                    var registry = peerRegistry ??= serviceProvider.GetRequiredService<IPeerRegistry>();
-                    var activePeers = await registry.GetPeersByStatusAsync(eventMeshId, PeerStatus.Active, cancellationToken).ConfigureAwait(false);
-                    if (activePeers.Count() <= 1 && (scopes.Count > 1 || Interlocked.CompareExchange(ref initialSyncTriggered, 1, 0) == 0))
-                    {
-                        logger.LogInformation(
-                            "[{MeshId}] Connected to peer {PeerId}. Triggering immediate DVV state sync for replica scope {ReplicaId}.",
-                            eventMeshId,
-                            node.Id,
-                            scope.ReplicaId);
-                        await scope.Orchestrator.DispatchAntiEntropyStateAsync(node.Id, cancellationToken).ConfigureAwait(false);
-                    }
-                }
-                else
-                {
-                    logger.LogDebug(
-                        "[{MeshId}] Connected to peer {PeerId} in sharded mode. Sending immediate topology announcement for replica scope {ReplicaId} and scheduling stabilized shard sync in {DelayMs}ms.",
-                        eventMeshId,
-                        node.Id,
-                        scope.ReplicaId,
-                        stabilizationDelayMs);
-
-                    await scope.Orchestrator.DispatchTopologyAnnouncementAsync(node.Id, cancellationToken).ConfigureAwait(false);
-                }
-            }
-
-            if (anyScopeExpected && enableSharding && stabilizationDelayMs > 0)
-            {
-                pendingPeers[node.Id.Value] = node.Id;
-                ScheduleStabilizedDataSync(stabilizationDelayMs);
-            }
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "[{MeshId}] Failed to dispatch state sync upon connecting to peer {PeerId}.", eventMeshId, node.Id);
-        }
+        deferredSuspectPeers.TryRemove(node.Id.Value, out _);
+        await SyncPeerOnJoinOrRecoveryAsync(eventMeshId, node.Id, onlyIfUnmapped: false, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -147,49 +94,75 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
         if (peerId.Value != Guid.Empty)
         {
             pendingPeers.TryRemove(peerId.Value, out _);
+            deferredSuspectPeers.TryRemove(peerId.Value, out _);
 
             var stringId = peerId.Value.ToString();
             logger.LogInformation("[{MeshId}] Peer {PeerId} departed. Preserving localized replica {ReplicaId} CRDT states.", eventMeshId, stringId, replicaId);
-            
+
             var scopes = GetManagedScopes();
             for (int i = 0; i < scopes.Count; i++)
             {
                 scopes[i].ClusterTracker.RemovePeerByNetworkId(stringId);
+                scopes[i].ServiceProvider.GetService<ICrdtAntiEntropyCoordinator>()?.ClearPeerIdentityAnnouncement(peerId);
             }
 
             peersDepartedCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", eventMeshId));
         }
-        
+
         return Task.CompletedTask;
     }
 
     /// <inheritdoc />
-    public Task OnPeerStatusChangedAsync(string eventMeshId, PeerId peerId, PeerStatus newStatus, CancellationToken cancellationToken)
+    public async Task OnPeerStatusChangedAsync(string eventMeshId, PeerId peerId, PeerStatus newStatus, CancellationToken cancellationToken)
     {
-        if (!string.Equals(meshId, eventMeshId, StringComparison.Ordinal))
+        if (!string.Equals(meshId, eventMeshId, StringComparison.Ordinal) || peerId.Value == Guid.Empty)
         {
-            return Task.CompletedTask;
+            return;
         }
 
         if (newStatus == PeerStatus.Dead)
         {
-            if (peerId.Value != Guid.Empty)
+            pendingPeers.TryRemove(peerId.Value, out _);
+            deferredSuspectPeers.TryRemove(peerId.Value, out _);
+
+            var stringId = peerId.Value.ToString();
+            logger.LogInformation("[{MeshId}] Peer {PeerId} marked as Dead targeting localized replica {ReplicaId}.", eventMeshId, stringId, replicaId);
+
+            var scopes = GetManagedScopes();
+            for (int i = 0; i < scopes.Count; i++)
             {
-                pendingPeers.TryRemove(peerId.Value, out _);
-
-                var stringId = peerId.Value.ToString();
-                logger.LogInformation("[{MeshId}] Peer {PeerId} marked as Dead targeting localized replica {ReplicaId}.", eventMeshId, stringId, replicaId);
-                
-                var scopes = GetManagedScopes();
-                for (int i = 0; i < scopes.Count; i++)
-                {
-                    scopes[i].ClusterTracker.RemovePeerByNetworkId(stringId);
-                }
-
-                peersDepartedCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", eventMeshId));
+                scopes[i].ClusterTracker.RemovePeerByNetworkId(stringId);
+                scopes[i].ServiceProvider.GetService<ICrdtAntiEntropyCoordinator>()?.ClearPeerIdentityAnnouncement(peerId);
             }
+
+            peersDepartedCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", eventMeshId));
+            return;
         }
-        return Task.CompletedTask;
+
+        if (newStatus == PeerStatus.Suspect)
+        {
+            if (pendingPeers.TryRemove(peerId.Value, out _))
+            {
+                deferredSuspectPeers[peerId.Value] = 1;
+            }
+
+            logger.LogDebug(
+                "[{MeshId}] Peer {PeerId} marked as Suspect for localized replica {ReplicaId}. Retaining tracked state while awaiting recovery or failure confirmation.",
+                eventMeshId,
+                peerId.Value,
+                replicaId);
+            return;
+        }
+
+        if (newStatus == PeerStatus.Active && Volatile.Read(ref disposed) == 0)
+        {
+            var wasDeferredWhileSuspect = deferredSuspectPeers.TryRemove(peerId.Value, out _);
+            await SyncPeerOnJoinOrRecoveryAsync(
+                eventMeshId,
+                peerId,
+                onlyIfUnmapped: !wasDeferredWhileSuspect,
+                cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public void Dispose()
@@ -227,6 +200,74 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
         meter.Dispose();
     }
 
+    private async Task SyncPeerOnJoinOrRecoveryAsync(
+        string eventMeshId,
+        PeerId peerId,
+        bool onlyIfUnmapped,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var scopes = GetManagedScopes();
+            var shouldScheduleStabilizedSync = false;
+            var stabilizationDelayMs = 500;
+            var peerIdStr = peerId.Value.ToString();
+
+            for (int i = 0; i < scopes.Count; i++)
+            {
+                var scope = scopes[i];
+                if (onlyIfUnmapped && !string.IsNullOrWhiteSpace(scope.ClusterTracker.GetReplicaIdByPeerId(peerIdStr)))
+                {
+                    continue;
+                }
+
+                var logicalScopeId = !string.IsNullOrWhiteSpace(scope.ScopeId) ? scope.ScopeId : scope.ReplicaId;
+                if (!await CanSyncScopeWithPeerAsync(scope, logicalScopeId, peerIdStr, eventMeshId, cancellationToken).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
+                var options = scope.ServiceProvider.GetService<IOptions<DistributedCrdtOptions>>()?.Value;
+                var enableSharding = options?.EnableSharding ?? false;
+                var scopeDelayMs = options?.TopologyStabilizationDelayMilliseconds ?? 500;
+
+                if (!enableSharding || scopeDelayMs <= 0)
+                {
+                    logger.LogInformation(
+                        "[{MeshId}] Connected to peer {PeerId}. Triggering immediate DVV state sync for replica scope {ReplicaId}.",
+                        eventMeshId,
+                        peerId,
+                        scope.ReplicaId);
+                    await scope.Orchestrator.DispatchAntiEntropyStateAsync(peerId, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    stabilizationDelayMs = scopeDelayMs;
+                    shouldScheduleStabilizedSync = true;
+
+                    logger.LogDebug(
+                        "[{MeshId}] Connected to peer {PeerId} in sharded mode. Sending immediate topology announcement for replica scope {ReplicaId} and scheduling stabilized shard sync in {DelayMs}ms.",
+                        eventMeshId,
+                        peerId,
+                        scope.ReplicaId,
+                        scopeDelayMs);
+
+                    await scope.Orchestrator.DispatchTopologyAnnouncementAsync(peerId, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            if (shouldScheduleStabilizedSync && stabilizationDelayMs > 0)
+            {
+                pendingPeers.TryAdd(peerId.Value, new PendingStabilizationPeer(peerId, Environment.TickCount64));
+                ScheduleStabilizedDataSync(stabilizationDelayMs);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "[{MeshId}] Failed to dispatch state sync upon connecting to peer {PeerId}.", eventMeshId, peerId);
+        }
+    }
+
     private void ScheduleStabilizedDataSync(int delayMs)
     {
         if (Volatile.Read(ref disposed) != 0)
@@ -261,36 +302,79 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
         _ = ExecuteStabilizedDataSyncAsync(delayMs, currentCts);
     }
 
-    private async Task ExecuteStabilizedDataSyncAsync(int delayMs, CancellationTokenSource currentCts)
+    private void RescheduleStabilizedDataSyncIfCurrent(int delayMs, CancellationTokenSource completedCts)
     {
-        try
+        if (Volatile.Read(ref disposed) != 0 || pendingPeers.IsEmpty)
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), currentCts.Token).ConfigureAwait(false);
+            return;
+        }
 
-            var peersToSync = new List<PeerId>();
-            foreach (var kvp in pendingPeers)
-            {
-                if (pendingPeers.TryRemove(kvp.Key, out var peerId))
-                {
-                    peersToSync.Add(peerId);
-                }
-            }
-
-            if (peersToSync.Count == 0)
+        CancellationTokenSource? nextCts = null;
+        lock (stabilizationLock)
+        {
+            if (Volatile.Read(ref disposed) != 0 || pendingPeers.IsEmpty)
             {
                 return;
             }
 
+            if (!ReferenceEquals(stabilizationCts, completedCts))
+            {
+                return;
+            }
+
+            nextCts = CancellationTokenSource.CreateLinkedTokenSource(disposeCts.Token);
+            stabilizationCts = nextCts;
+        }
+
+        try
+        {
+            completedCts.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        _ = ExecuteStabilizedDataSyncAsync(delayMs, nextCts);
+    }
+
+    private async Task ExecuteStabilizedDataSyncAsync(int delayMs, CancellationTokenSource currentCts)
+    {
+        List<PendingStabilizationPeer>? drainedPeers = null;
+        HashSet<Guid>? completedPeers = null;
+
+        try
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), currentCts.Token).ConfigureAwait(false);
+
+            drainedPeers = new List<PendingStabilizationPeer>();
+            foreach (var kvp in pendingPeers)
+            {
+                if (pendingPeers.TryRemove(kvp.Key, out var pendingEntry))
+                {
+                    drainedPeers.Add(pendingEntry);
+                }
+            }
+
+            if (drainedPeers.Count == 0)
+            {
+                return;
+            }
+
+            var deferredPeers = new Dictionary<Guid, PendingStabilizationPeer>();
+            completedPeers = new HashSet<Guid>();
+            var maxDeferralWindowMs = Math.Max((long)delayMs, delayMs * MaxStabilizationDeferralMultiplier);
             var scopes = GetManagedScopes();
+
             for (int s = 0; s < scopes.Count; s++)
             {
                 var scope = scopes[s];
                 var logicalScopeId = !string.IsNullOrWhiteSpace(scope.ScopeId) ? scope.ScopeId : scope.ReplicaId;
-                var expectedPeersToSync = new List<PeerId>(peersToSync.Count);
-                for (int i = 0; i < peersToSync.Count; i++)
+                var expectedPeersToSync = new List<PendingStabilizationPeer>(drainedPeers.Count);
+
+                for (int i = 0; i < drainedPeers.Count; i++)
                 {
-                    var candidatePeer = peersToSync[i];
-                    if (await CanSyncScopeWithPeerAsync(scope, logicalScopeId, candidatePeer.Value.ToString(), meshId, currentCts.Token).ConfigureAwait(false))
+                    var candidatePeer = drainedPeers[i];
+                    if (await CanSyncScopeWithPeerAsync(scope, logicalScopeId, candidatePeer.PeerId.Value.ToString(), meshId, currentCts.Token).ConfigureAwait(false))
                     {
                         expectedPeersToSync.Add(candidatePeer);
                     }
@@ -314,36 +398,127 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
                     (commandPipeline is { PendingCommandCount: > 0 }) ||
                     (versionVectorManager != null && versionVectorManager.TryGetActiveSnapshotReceptionState(snapshotActivityWindowMs, out _));
 
+                var readyPeersForScope = new List<PendingStabilizationPeer>(expectedPeersToSync.Count);
                 if (hasInFlightBacklog)
                 {
+                    var nowTicks = Environment.TickCount64;
+                    for (int i = 0; i < expectedPeersToSync.Count; i++)
+                    {
+                        var entry = expectedPeersToSync[i];
+                        if ((nowTicks - entry.FirstQueuedAtTicks) < maxDeferralWindowMs)
+                        {
+                            deferredPeers[entry.PeerId.Value] = entry;
+                        }
+                        else
+                        {
+                            readyPeersForScope.Add(entry);
+                        }
+                    }
+
+                    if (readyPeersForScope.Count == 0)
+                    {
+                        logger.LogDebug(
+                            "[{MeshId}] Deferring stabilized shard DVV state sync for replica {ReplicaId} ({DeferredCount} peer(s) re-queued) because inbound queues or snapshot reception are currently active.",
+                            meshId,
+                            scope.ReplicaId,
+                            expectedPeersToSync.Count);
+                        continue;
+                    }
+
                     logger.LogDebug(
-                        "[{MeshId}] Deferring stabilized shard DVV state sync for replica {ReplicaId} because inbound queues or snapshot reception are currently active. Periodic anti-entropy will resume once queues drain.",
+                        "[{MeshId}] Max stabilization deferral window ({MaxDeferralMs}ms) reached for {PeerCount} peer(s) on replica {ReplicaId}. Proceeding with full shard DVV state sync.",
                         meshId,
+                        maxDeferralWindowMs,
+                        readyPeersForScope.Count,
                         scope.ReplicaId);
-                    continue;
+                }
+                else
+                {
+                    readyPeersForScope.AddRange(expectedPeersToSync);
                 }
 
                 logger.LogInformation(
                     "[{MeshId}] Topology stabilization window ({DelayMs}ms) elapsed with {PeerCount} joined peer(s). Triggering full shard DVV state sync for replica {ReplicaId}.",
                     meshId,
                     delayMs,
-                    expectedPeersToSync.Count,
+                    readyPeersForScope.Count,
                     scope.ReplicaId);
 
-                for (int i = 0; i < expectedPeersToSync.Count; i++)
+                for (int i = 0; i < readyPeersForScope.Count; i++)
                 {
                     currentCts.Token.ThrowIfCancellationRequested();
-                    await scope.Orchestrator.DispatchAntiEntropyStateAsync(expectedPeersToSync[i], currentCts.Token).ConfigureAwait(false);
+                    var readyEntry = readyPeersForScope[i];
+                    await scope.Orchestrator.DispatchAntiEntropyStateAsync(readyEntry.PeerId, currentCts.Token).ConfigureAwait(false);
+                    if (!deferredPeers.ContainsKey(readyEntry.PeerId.Value))
+                    {
+                        completedPeers.Add(readyEntry.PeerId.Value);
+                    }
+                }
+            }
+
+            if (deferredPeers.Count > 0 && Volatile.Read(ref disposed) == 0)
+            {
+                var activePeerSet = await GetActiveMeshPeerSetAsync().ConfigureAwait(false);
+                var requeuedAny = false;
+                foreach (var kvp in deferredPeers)
+                {
+                    if (activePeerSet == null || activePeerSet.Contains(kvp.Key))
+                    {
+                        pendingPeers.TryAdd(kvp.Key, kvp.Value);
+                        requeuedAny = true;
+                    }
+                }
+
+                if (requeuedAny)
+                {
+                    RescheduleStabilizedDataSyncIfCurrent(delayMs, currentCts);
                 }
             }
         }
         catch (OperationCanceledException)
         {
-            // Debounce reset or observer disposed
+            if (drainedPeers is { Count: > 0 } && Volatile.Read(ref disposed) == 0)
+            {
+                var activePeerSet = await GetActiveMeshPeerSetAsync().ConfigureAwait(false);
+                for (int i = 0; i < drainedPeers.Count; i++)
+                {
+                    var entry = drainedPeers[i];
+                    if ((completedPeers == null || !completedPeers.Contains(entry.PeerId.Value)) &&
+                        (activePeerSet == null || activePeerSet.Contains(entry.PeerId.Value)))
+                    {
+                        pendingPeers.TryAdd(entry.PeerId.Value, entry);
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "[{MeshId}] Failed to execute stabilized data shard sync for replica {ReplicaId}.", meshId, replicaId);
+        }
+    }
+
+    private async ValueTask<HashSet<Guid>?> GetActiveMeshPeerSetAsync()
+    {
+        var registry = peerRegistry ??= serviceProvider.GetService<IPeerRegistry>();
+        if (registry == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var activePeers = await registry.GetPeersByStatusAsync(meshId, PeerStatus.Active, CancellationToken.None).ConfigureAwait(false);
+            var activeSet = new HashSet<Guid>();
+            foreach (var peer in activePeers)
+            {
+                activeSet.Add(peer.Id.Value);
+            }
+
+            return activeSet;
+        }
+        catch
+        {
+            return null;
         }
     }
 

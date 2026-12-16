@@ -6,11 +6,24 @@ using Ama.CRDT.Models;
 using Ama.Enterprise.CRDT.Distributed.Models;
 
 /// <summary>
-/// Tracks the last known synchronization bounds (Global Dotted Version Vectors mapped by shards) for all connected peers.
-/// Used specifically to aggregate metrics for safe mathematical journal trimming limits asynchronously.
+/// Tracks the last known synchronization bounds (Global Dotted Version Vectors mapped by shards) for all connected and recently seen peers.
+/// Used to coordinate shard topology rings and aggregate metrics for safe Global Minimum Version Vector (GMVV) journal trimming limits.
 /// </summary>
+/// <example>
+/// <code>
+/// var epoch = tracker.TopologyVersion;
+/// var trackedPeers = tracker.GetTrackedPeerStates();
+/// </code>
+/// </example>
 public interface IClusterStateTracker
 {
+    /// <summary>
+    /// Gets a monotonically increasing version stamp incremented whenever active replica membership,
+    /// <c>PeerId &lt;-&gt; ReplicaId</c> bindings, or tombstone states change.
+    /// A return value of <c>0</c> indicates that epoch tracking is not implemented by a custom/mock tracker, disabling epoch caching.
+    /// </summary>
+    long TopologyVersion => 0;
+
     /// <summary>
     /// Updates the tracked boundaries matching the extracted global synchronizations.
     /// </summary>
@@ -20,9 +33,25 @@ public interface IClusterStateTracker
     void UpdatePeerState(string peerReplicaId, string peerId, ShardVersionVectorMap globalState);
 
     /// <summary>
-    /// Retrieves a complete snapshot containing every currently connected peer.
+    /// Retrieves a complete snapshot containing every tracked peer's shard version vector map.
     /// </summary>
     IReadOnlyList<ShardVersionVectorMap> GetClusterStates();
+
+    /// <summary>
+    /// Retrieves runtime snapshots of all non-tombstoned tracked remote replicas, including both currently connected replicas
+    /// (with their active <see cref="TrackedClusterPeerStateDto.ActiveNetworkPeerId"/>) and temporarily offline replicas
+    /// retained within the peer eviction TTL window so Global Minimum Version Vector (GMVV) journal trimming never drops unseen operations.
+    /// </summary>
+    /// <returns>A read-only list of tracked remote peer states.</returns>
+    /// <example>
+    /// <code>
+    /// foreach (var peer in tracker.GetTrackedPeerStates())
+    /// {
+    ///     // Include peer.State[shardId] in GMVV calculation
+    /// }
+    /// </code>
+    /// </example>
+    IReadOnlyList<TrackedClusterPeerStateDto> GetTrackedPeerStates();
 
     /// <summary>
     /// Retrieves the last known shard version vector map for a specific remote replica identifier, or null if unknown.

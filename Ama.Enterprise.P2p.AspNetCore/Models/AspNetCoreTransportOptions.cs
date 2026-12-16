@@ -66,4 +66,10 @@ public sealed record AspNetCoreTransportOptions
     /// Gets or sets a value indicating whether outbound HTTP requests should ignore SSL certificate validation errors (for example, self-signed certificates).
     /// </summary>
     public bool IgnoreOutboundSslErrors { get; set; } = false;
+
+    /// <summary>
+    /// Gets or sets the timeout applied to outbound HTTP transport POST requests before evicting an unreachable peer.
+    /// Defaults to 5 seconds.
+    /// </summary>
+    public System.TimeSpan SendTimeout { get; set; } = System.TimeSpan.FromSeconds(5);
 }

@@ -143,7 +143,34 @@ public sealed class CrdtMaintenanceService : BackgroundService
                         CrdtCheckpointService.MergeRegistryVersionVector(scope.Orchestrator.Registry, safelyPersistedMap);
                     }
 
-                    var exportedClusterState = scope.ClusterTracker.ExportState();
+                    var trackedPeerStates = scope.ClusterTracker.GetTrackedPeerStates();
+                    var distributionManager = scope.ServiceProvider.GetRequiredService<IShardDistributionManager>();
+                    var shardingEnabled = options.Value.EnableSharding;
+                    var logicalScopeId = !string.IsNullOrWhiteSpace(scope.ScopeId) ? scope.ScopeId : scope.ReplicaId;
+                    List<TrackedClusterPeerStateDto>? eligibleGmvvPeers = null;
+
+                    if (trackedPeerStates.Count > 0)
+                    {
+                        eligibleGmvvPeers = new List<TrackedClusterPeerStateDto>(trackedPeerStates.Count);
+                        for (int p = 0; p < trackedPeerStates.Count; p++)
+                        {
+                            var trackedPeer = trackedPeerStates[p];
+                            if (!string.IsNullOrWhiteSpace(trackedPeer.ActiveNetworkPeerId))
+                            {
+                                var isExpected = await topologyProvider.CanReplicateScopeToPeerAsync(
+                                    new ScopeAccessContext(logicalScopeId, trackedPeer.ActiveNetworkPeerId, null, "GMVV"),
+                                    stoppingToken).ConfigureAwait(false);
+
+                                if (!isExpected)
+                                {
+                                    continue;
+                                }
+                            }
+
+                            eligibleGmvvPeers.Add(trackedPeer);
+                        }
+                    }
+
                     var softThreshold = options.Value.JournalSoftTrimThreshold;
                     var hardThreshold = options.Value.JournalHardTrimThreshold;
 
@@ -196,24 +223,38 @@ public sealed class CrdtMaintenanceService : BackgroundService
                         else
                         {
                             var validClusterStates = new List<DottedVersionVector> { shardDvv };
-                            var logicalScopeId = !string.IsNullOrWhiteSpace(scope.ScopeId) ? scope.ScopeId : scope.ReplicaId;
 
-                            foreach (var networkKvp in exportedClusterState.NetworkIdToReplicaId)
+                            if (eligibleGmvvPeers is { Count: > 0 })
                             {
-                                var isExpected = await topologyProvider.CanReplicateScopeToPeerAsync(
-                                    new ScopeAccessContext(logicalScopeId, networkKvp.Key, null, "GMVV"),
-                                    stoppingToken).ConfigureAwait(false);
+                                var isRegistryShard = scope.Orchestrator.Registry != null &&
+                                    string.Equals(shardId, scope.Orchestrator.Registry.ShardId, StringComparison.Ordinal);
+                                IReadOnlyList<string>? shardTargetReplicas = null;
 
-                                if (isExpected)
+                                if (shardingEnabled && !isRegistryShard)
                                 {
-                                    if (exportedClusterState.PeerStates.TryGetValue(networkKvp.Value, out var peerStateDto))
+                                    shardTargetReplicas = await distributionManager.GetTargetNodesForShardAsync(shardId, stoppingToken).ConfigureAwait(false);
+                                }
+
+                                for (int p = 0; p < eligibleGmvvPeers.Count; p++)
+                                {
+                                    var peer = eligibleGmvvPeers[p];
+
+                                    // In sharded clusters, only replicas assigned to this shard (or temporarily offline replicas
+                                    // that actually hold state for this shard) participate in this shard's GMVV calculation.
+                                    if (shardTargetReplicas != null &&
+                                        !shardTargetReplicas.Contains(peer.ReplicaId, StringComparer.Ordinal) &&
+                                        (!string.IsNullOrWhiteSpace(peer.ActiveNetworkPeerId) || !peer.State.ContainsKey(shardId)))
                                     {
-                                        validClusterStates.Add(peerStateDto.State.TryGetValue(shardId, out var pd) ? pd : new DottedVersionVector());
+                                        continue;
                                     }
+
+                                    validClusterStates.Add(peer.State.TryGetValue(shardId, out var pd) ? pd : new DottedVersionVector());
                                 }
                             }
 
-                            if (validClusterStates.Count > 0)
+                            // Only trim via GMVV when at least one tracked peer participated; in an isolated 1-node cluster with zero known peers,
+                            // wait until peers connect or JournalSoftTrimThreshold / JournalHardTrimThreshold triggers so late joiners do not lose delta ops.
+                            if (validClusterStates.Count > 1)
                             {
                                 var syncService = scope.ServiceProvider.GetRequiredService<IVersionVectorSyncService>();
                                 var gmvv = syncService.CalculateGlobalMinimumVersionVector(validClusterStates);

@@ -298,5 +298,5 @@ CustomSolutions/# Secrets / Local settings
 # Ignore all appsettings.local.json files in any directory
 **/appsettings.local.json
 Scripts/
-
+!.github/scripts/
 .azurite

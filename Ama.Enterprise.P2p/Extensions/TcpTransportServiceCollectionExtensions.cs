@@ -53,7 +53,9 @@ public static class TcpTransportServiceCollectionExtensions
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredKeyedService<IMeshWireEncoder>(key),
                 sp.GetRequiredService<IPeerRegistry>(),
-                sp.GetRequiredService<ILogger<TcpTransport>>()));
+                sp.GetRequiredService<ILogger<TcpTransport>>(),
+                sp.GetService<System.Diagnostics.Metrics.IMeterFactory>(),
+                sp.GetRequiredService<IOptionsMonitor<TcpTransportOptions>>()));
 
         builder.Services.AddKeyedSingleton<ITransportListener>(meshId, (sp, key) =>
             new TcpTransportListener(
