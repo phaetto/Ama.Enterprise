@@ -52,7 +52,6 @@ public static class UdpTransportServiceCollectionExtensions
             new UdpTransport(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredKeyedService<IMeshWireEncoder>(key),
-                sp.GetRequiredService<IPeerRegistry>(),
                 sp.GetRequiredService<ILogger<UdpTransport>>(),
                 sp.GetService<System.Diagnostics.Metrics.IMeterFactory>(),
                 sp.GetRequiredService<IOptionsMonitor<UdpTransportOptions>>()));

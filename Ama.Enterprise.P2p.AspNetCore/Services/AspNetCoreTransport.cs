@@ -3,7 +3,6 @@ namespace Ama.Enterprise.P2p.AspNetCore.Services;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
-using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Threading;
@@ -24,7 +23,6 @@ public sealed class AspNetCoreTransport : ITransport, IDisposable
     private readonly IOptionsMonitor<AspNetCoreTransportOptions> optionsMonitor;
     private readonly IHttpClientFactory httpClientFactory;
     private readonly IMeshWireEncoder wireEncoder;
-    private readonly IPeerRegistry peerRegistry;
     private readonly ILogger<AspNetCoreTransport> logger;
 
     private readonly Meter meter;
@@ -38,7 +36,6 @@ public sealed class AspNetCoreTransport : ITransport, IDisposable
     /// <param name="optionsMonitor">The options monitor providing <see cref="AspNetCoreTransportOptions"/>.</param>
     /// <param name="httpClientFactory">The factory used to create HTTP clients for outbound requests.</param>
     /// <param name="wireEncoder">The wire encoder used to serialize and protect outbound mesh messages.</param>
-    /// <param name="peerRegistry">The peer registry updated when a remote peer becomes unreachable.</param>
     /// <param name="logger">The logger used to record transport activity and errors.</param>
     /// <param name="meterFactory">An optional meter factory used to create OpenTelemetry metrics.</param>
     /// <exception cref="ArgumentNullException">Thrown when any required dependency is <see langword="null"/>.</exception>
@@ -47,7 +44,6 @@ public sealed class AspNetCoreTransport : ITransport, IDisposable
         IOptionsMonitor<AspNetCoreTransportOptions> optionsMonitor,
         IHttpClientFactory httpClientFactory,
         IMeshWireEncoder wireEncoder,
-        IPeerRegistry peerRegistry,
         ILogger<AspNetCoreTransport> logger,
         IMeterFactory? meterFactory = null)
     {
@@ -55,14 +51,12 @@ public sealed class AspNetCoreTransport : ITransport, IDisposable
         ArgumentNullException.ThrowIfNull(optionsMonitor);
         ArgumentNullException.ThrowIfNull(httpClientFactory);
         ArgumentNullException.ThrowIfNull(wireEncoder);
-        ArgumentNullException.ThrowIfNull(peerRegistry);
         ArgumentNullException.ThrowIfNull(logger);
 
         this.meshId = meshId;
         this.optionsMonitor = optionsMonitor;
         this.httpClientFactory = httpClientFactory;
         this.wireEncoder = wireEncoder;
-        this.peerRegistry = peerRegistry;
         this.logger = logger;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.AspNetCoreTransport") ?? new Meter("Ama.Enterprise.P2p.AspNetCoreTransport");
@@ -152,20 +146,20 @@ public sealed class AspNetCoreTransport : ITransport, IDisposable
             using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or TimeoutException)
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
-            logger.LogWarning(ex, "[{MeshId}] ASP.NET Core Transport failure when communicating with {Url}. Removing peer from registry.", meshId, uriBuilder.Uri);
-
-            var allPeers = await peerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
-            foreach (var peer in allPeers)
-            {
-                if (peer.Id.Value != Guid.Empty && Equals(peer.Endpoint, endpoint))
-                {
-                    logger.LogInformation("[{MeshId}] Automatically removing unreachable ASP.NET Core peer {PeerId}.", meshId, peer.Id);
-                    await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
-                }
-            }
-
+            logger.LogWarning(ex, "[{MeshId}] ASP.NET Core transport send to {Url} timed out after {TimeoutMs}ms.", meshId, uriBuilder.Uri, client.Timeout.TotalMilliseconds);
+            throw new TimeoutException(
+                $"[{meshId}] ASP.NET Core transport send to {uriBuilder.Uri} timed out after {client.Timeout.TotalMilliseconds:F0}ms.",
+                ex);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TimeoutException)
+        {
+            logger.LogWarning(ex, "[{MeshId}] ASP.NET Core transport failure when communicating with {Url}.", meshId, uriBuilder.Uri);
             throw;
         }
     }

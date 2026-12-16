@@ -3,7 +3,6 @@ namespace Ama.Enterprise.P2p.Services.Transports;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
-using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -23,7 +22,6 @@ public sealed class UdpTransport : ITransport, IDisposable
 
     private readonly string meshId;
     private readonly IMeshWireEncoder wireEncoder;
-    private readonly IPeerRegistry peerRegistry;
     private readonly ILogger<UdpTransport> logger;
     private readonly IOptionsMonitor<UdpTransportOptions>? optionsMonitor;
 
@@ -34,19 +32,16 @@ public sealed class UdpTransport : ITransport, IDisposable
     public UdpTransport(
         string meshId,
         IMeshWireEncoder wireEncoder,
-        IPeerRegistry peerRegistry,
         ILogger<UdpTransport> logger,
         IMeterFactory? meterFactory = null,
         IOptionsMonitor<UdpTransportOptions>? optionsMonitor = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
         ArgumentNullException.ThrowIfNull(wireEncoder);
-        ArgumentNullException.ThrowIfNull(peerRegistry);
         ArgumentNullException.ThrowIfNull(logger);
 
         this.meshId = meshId;
         this.wireEncoder = wireEncoder;
-        this.peerRegistry = peerRegistry;
         this.logger = logger;
         this.optionsMonitor = optionsMonitor;
 
@@ -137,10 +132,20 @@ public sealed class UdpTransport : ITransport, IDisposable
 
             logger.LogTrace("[{MeshId}] Passed {Bytes} active explicit payload structurally targeting {Host}:{Port} natively decoupled.", meshId, payload.Length, udpEndpoint.Host, udpEndpoint.Port);
         }
-        catch (Exception ex) when (ex is SocketException or OperationCanceledException)
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
-            logger.LogWarning(ex, "[{MeshId}] Socket exceptions safely isolated bridging natively decoupled datagrams structurally targeting {Host}:{Port}.", meshId, udpEndpoint.Host, udpEndpoint.Port);
-            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
+            logger.LogWarning(ex, "[{MeshId}] UDP datagram send to {Host}:{Port} timed out after {TimeoutMs}ms.", meshId, udpEndpoint.Host, udpEndpoint.Port, effectiveTimeout.TotalMilliseconds);
+            throw new TimeoutException(
+                $"[{meshId}] UDP datagram send to {udpEndpoint.Host}:{udpEndpoint.Port} timed out after {effectiveTimeout.TotalMilliseconds:F0}ms.",
+                ex);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (SocketException ex)
+        {
+            logger.LogWarning(ex, "[{MeshId}] Socket exception while sending UDP datagram to {Host}:{Port}.", meshId, udpEndpoint.Host, udpEndpoint.Port);
             throw;
         }
     }
@@ -149,18 +154,5 @@ public sealed class UdpTransport : ITransport, IDisposable
     public void Dispose()
     {
         meter.Dispose();
-    }
-
-    private async Task RemoveDeadPeerAsync(PeerEndpoint endpoint)
-    {
-        var allPeers = await peerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
-        foreach (var peer in allPeers)
-        {
-            if (peer.Id.Value != Guid.Empty && Equals(peer.Endpoint, endpoint))
-            {
-                logger.LogInformation("[{MeshId}] Dropped unreachable isolated structurally tracked node {PeerId}.", meshId, peer.Id);
-                await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
-            }
-        }
     }
 }

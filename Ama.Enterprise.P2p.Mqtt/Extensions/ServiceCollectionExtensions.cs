@@ -101,7 +101,6 @@ public static class ServiceCollectionExtensions
                 sp.GetRequiredKeyedService<IMeshWireEncoder>(key),
                 sp.GetRequiredService<ILogger<MqttTransport>>(),
                 sp.GetService<System.Diagnostics.Metrics.IMeterFactory>(),
-                sp.GetService<IPeerRegistry>(),
                 sp.GetRequiredService<IOptionsMonitor<MqttTransportOptions>>()));
 
         builder.Services.AddKeyedSingleton<ITransportListener>(builder.MeshId, (sp, key) =>

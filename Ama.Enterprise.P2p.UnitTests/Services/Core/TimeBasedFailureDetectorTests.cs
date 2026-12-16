@@ -113,4 +113,68 @@ public sealed class TimeBasedFailureDetectorTests
         await Should.ThrowAsync<ArgumentException>(async () =>
             await detector.EvaluatePeerHealthAsync(new PeerId(Guid.Empty), CancellationToken.None));
     }
+
+    [Fact]
+    public async Task RecordSendFailureAsync_SingleTransientFailure_ShouldKeepPeerActive_AndResetOnSendSuccess()
+    {
+        // Arrange
+        var peerId = new PeerId(Guid.NewGuid());
+        detectorOptions.HeartbeatInterval = TimeSpan.FromSeconds(10);
+        detectorOptions.ConsecutiveSendFailuresForSuspect = 2;
+        detectorOptions.ConsecutiveSendFailuresForDead = 4;
+        await detector.RecordHeartbeatAsync(peerId, CancellationToken.None);
+
+        // Act - First failure is absorbed as transient
+        var statusAfterFirst = await detector.RecordSendFailureAsync(peerId, CancellationToken.None);
+        statusAfterFirst.ShouldBe(PeerStatus.Active);
+
+        // A subsequent successful outbound send resets the transient counter
+        await detector.RecordSendSuccessAsync(peerId, CancellationToken.None);
+
+        // Another single isolated failure should still remain Active
+        var statusAfterResetAndSingleFailure = await detector.RecordSendFailureAsync(peerId, CancellationToken.None);
+        statusAfterResetAndSingleFailure.ShouldBe(PeerStatus.Active);
+    }
+
+    [Fact]
+    public async Task RecordSendFailureAsync_ConsecutiveFailures_ShouldTransitionActiveToSuspectToDead()
+    {
+        // Arrange
+        var peerId = new PeerId(Guid.NewGuid());
+        detectorOptions.HeartbeatInterval = TimeSpan.FromSeconds(10);
+        detectorOptions.ConsecutiveSendFailuresForSuspect = 2;
+        detectorOptions.ConsecutiveSendFailuresForDead = 4;
+        await detector.RecordHeartbeatAsync(peerId, CancellationToken.None);
+
+        // Act & Assert
+        (await detector.RecordSendFailureAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Active);
+        (await detector.RecordSendFailureAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Suspect);
+        (await detector.EvaluatePeerHealthAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Suspect);
+
+        // Once Suspect, outbound send success alone must not clear suspicion until an inbound heartbeat arrives
+        await detector.RecordSendSuccessAsync(peerId, CancellationToken.None);
+        (await detector.EvaluatePeerHealthAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Suspect);
+
+        (await detector.RecordSendFailureAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Suspect);
+        (await detector.RecordSendFailureAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Dead);
+        (await detector.EvaluatePeerHealthAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Dead);
+
+        // An inbound heartbeat clears all send failure state and restores Active
+        await detector.RecordHeartbeatAsync(peerId, CancellationToken.None);
+        (await detector.EvaluatePeerHealthAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Active);
+    }
+
+    [Fact]
+    public async Task RecordSendFailureAsync_EmptyGuid_ShouldThrowArgumentException()
+    {
+        await Should.ThrowAsync<ArgumentException>(async () =>
+            await detector.RecordSendFailureAsync(new PeerId(Guid.Empty), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task RecordSendSuccessAsync_EmptyGuid_ShouldThrowArgumentException()
+    {
+        await Should.ThrowAsync<ArgumentException>(async () =>
+            await detector.RecordSendSuccessAsync(new PeerId(Guid.Empty), CancellationToken.None));
+    }
 }

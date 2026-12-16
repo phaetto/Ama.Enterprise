@@ -53,8 +53,8 @@ public static class QuicTransportServiceCollectionExtensions
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<QuicTransportOptions>>(),
                 sp.GetRequiredKeyedService<IMeshWireEncoder>(key),
-                sp.GetRequiredService<IPeerRegistry>(),
-                sp.GetRequiredService<ILogger<QuicTransport>>()));
+                sp.GetRequiredService<ILogger<QuicTransport>>(),
+                sp.GetService<System.Diagnostics.Metrics.IMeterFactory>()));
 
         builder.Services.AddKeyedSingleton<ITransportListener>(meshId, (sp, key) =>
             new QuicTransportListener(

@@ -373,11 +373,25 @@ public sealed class P2pHostedService(
                     }
                     else if (health == PeerStatus.Suspect)
                     {
-                        await state.PeerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, cancellationToken).ConfigureAwait(false);
+                        if (state.PeerRegistry is InMemoryPeerRegistry inMemoryRegistry)
+                        {
+                            await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Suspect, cancellationToken).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await state.PeerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, cancellationToken).ConfigureAwait(false);
+                        }
                     }
                     else
                     {
-                        await state.PeerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Active, cancellationToken).ConfigureAwait(false);
+                        if (state.PeerRegistry is InMemoryPeerRegistry inMemoryRegistry)
+                        {
+                            await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Active, cancellationToken).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await state.PeerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Active, cancellationToken).ConfigureAwait(false);
+                        }
                     }
                 }
             }
@@ -489,6 +503,7 @@ public sealed class P2pHostedService(
         {
             await router.SendAsync(targetPeer.Endpoint, heartbeatMessage, cancellationToken).ConfigureAwait(false);
             state.LastHeartbeatSentTimestamps[targetPeer.Id] = Stopwatch.GetTimestamp();
+            await state.FailureDetector.RecordSendSuccessAsync(targetPeer.Id, CancellationToken.None).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -496,6 +511,40 @@ public sealed class P2pHostedService(
         catch (Exception ex)
         {
             logger.LogDebug(ex, "[{MeshId}] Lightweight heartbeat delivery to peer {PeerId} failed.", meshId, targetPeer.Id.Value);
+            await ReportPeerSendFailureAsync(meshId, state, targetPeer).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ReportPeerSendFailureAsync(string meshId, MeshState state, PeerNode targetPeer)
+    {
+        try
+        {
+            var status = await state.FailureDetector.RecordSendFailureAsync(targetPeer.Id, CancellationToken.None).ConfigureAwait(false);
+            if (status == PeerStatus.Dead)
+            {
+                if (state.FailureDetector is TimeBasedFailureDetector timeBasedDetector)
+                {
+                    timeBasedDetector.ForgetPeer(targetPeer.Id);
+                }
+
+                logger.LogInformation("[{MeshId}] Peer {PeerId} confirmed Dead by failure detector after heartbeat send failures. Removing from registry.", meshId, targetPeer.Id.Value);
+                await state.PeerRegistry.RemovePeerAsync(meshId, targetPeer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+            else if (status == PeerStatus.Suspect)
+            {
+                if (state.PeerRegistry is InMemoryPeerRegistry inMemoryRegistry)
+                {
+                    await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, targetPeer.Id, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                {
+                    await state.PeerRegistry.AddOrUpdatePeerAsync(meshId, targetPeer, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception reportEx)
+        {
+            logger.LogDebug(reportEx, "[{MeshId}] Failed to report heartbeat send failure for peer {PeerId}.", meshId, targetPeer.Id.Value);
         }
     }
 

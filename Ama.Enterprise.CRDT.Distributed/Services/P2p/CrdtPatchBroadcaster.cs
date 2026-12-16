@@ -26,7 +26,7 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
 {
     private readonly record struct OutboundPatchItem(string DocumentId, string? DocumentTypeAlias, CrdtPatch Patch, TaskCompletionSource? FlushBarrier = null);
 
-    private readonly record struct AuthorizedPeerTarget(string MeshId, PeerId PeerId);
+    private readonly record struct AuthorizedPeerTarget(string MeshId, PeerNode Peer);
 
     private readonly IServiceProvider serviceProvider;
     private readonly IP2pAlgorithm p2pAlgorithm;
@@ -349,7 +349,7 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
                 if (isAllowed)
                 {
                     targets ??= new List<AuthorizedPeerTarget>();
-                    targets.Add(new AuthorizedPeerTarget(meshId, peer.Id));
+                    targets.Add(new AuthorizedPeerTarget(meshId, peer));
                 }
             }
         }
@@ -400,13 +400,23 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(timeoutSpan);
 
+        Task? sendTask = null;
         try
         {
-            var sendTask = useExplicitMeshOverload
-                ? directSender.SendDirectAsync(target.MeshId, target.PeerId, finalBytes, timeoutCts.Token)
-                : directSender.SendDirectAsync(target.PeerId, finalBytes, timeoutCts.Token);
+            sendTask = useExplicitMeshOverload
+                ? directSender.SendDirectAsync(target.MeshId, target.Peer.Id, finalBytes, timeoutCts.Token)
+                : directSender.SendDirectAsync(target.Peer.Id, finalBytes, timeoutCts.Token);
 
             await sendTask.WaitAsync(timeoutSpan, cancellationToken).ConfigureAwait(false);
+
+            if (directSender is not DirectMessageSender)
+            {
+                var failureDetector = serviceProvider.GetKeyedService<IFailureDetector>(target.MeshId);
+                if (failureDetector is not null)
+                {
+                    await failureDetector.RecordSendSuccessAsync(target.Peer.Id, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -417,18 +427,57 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
             broadcastFailuresCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", target.MeshId));
             logger.LogWarning(
                 ex,
-                "Failed to dispatch active sync patch to peer {PeerId} in mesh {MeshId}. Evicting unreachable peer and isolating failure so healthy peers continue receiving updates.",
-                target.PeerId.Value,
+                "Failed to dispatch active sync patch to peer {PeerId} in mesh {MeshId}. Isolating failure so healthy peers continue receiving updates.",
+                target.Peer.Id.Value,
                 target.MeshId);
 
-            try
+            var timedOutBeforeSendCompleted = sendTask is { IsCompleted: false } || timeoutCts.IsCancellationRequested;
+            if (timedOutBeforeSendCompleted || directSender is not DirectMessageSender)
             {
-                await peerRegistry.RemovePeerAsync(target.MeshId, target.PeerId, CancellationToken.None).ConfigureAwait(false);
+                await ReportPeerSendFailureAsync(peerRegistry, target.MeshId, target.Peer).ConfigureAwait(false);
             }
-            catch (Exception removeEx)
+        }
+    }
+
+    private async Task ReportPeerSendFailureAsync(IPeerRegistry peerRegistry, string meshId, PeerNode peer)
+    {
+        try
+        {
+            var failureDetector = serviceProvider.GetKeyedService<IFailureDetector>(meshId);
+            if (failureDetector is null)
             {
-                logger.LogDebug(removeEx, "Failed to evict unreachable peer {PeerId} from mesh {MeshId}.", target.PeerId.Value, target.MeshId);
+                if (peerRegistry is InMemoryPeerRegistry inMemoryRegistry)
+                {
+                    await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                {
+                    await peerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+
+                return;
             }
+
+            var status = await failureDetector.RecordSendFailureAsync(peer.Id, CancellationToken.None).ConfigureAwait(false);
+            if (status == PeerStatus.Dead)
+            {
+                await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+            else if (status == PeerStatus.Suspect)
+            {
+                if (peerRegistry is InMemoryPeerRegistry inMemoryRegistry)
+                {
+                    await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                {
+                    await peerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception reportEx)
+        {
+            logger.LogDebug(reportEx, "Failed to report active sync send failure for peer {PeerId} in mesh {MeshId}.", peer.Id.Value, meshId);
         }
     }
 }

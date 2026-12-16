@@ -122,7 +122,8 @@ public sealed class PushPullGossipAlgorithm : IP2pAlgorithm, IDisposable
                 serviceProvider.GetRequiredKeyedService<ITransportRouter>(meshId),
                 serviceProvider.GetRequiredKeyedService<IPeerSelector>(meshId),
                 serviceProvider.GetRequiredKeyedService<IApplicationPayloadDispatcher>(meshId),
-                serviceProvider.GetRequiredService<IPeerRegistry>()
+                serviceProvider.GetRequiredService<IPeerRegistry>(),
+                serviceProvider.GetKeyedService<IFailureDetector>(meshId)
             );
 
             state.LoopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -389,10 +390,20 @@ public sealed class PushPullGossipAlgorithm : IP2pAlgorithm, IDisposable
                     {
                         messagesSentCounter.Add(1, tags);
                         await state.TransportRouter.SendAsync(currentPeer.Endpoint, currentMessage, cancellationToken).ConfigureAwait(false);
+                        if (state.FailureDetector is not null)
+                        {
+                            await state.FailureDetector.RecordSendSuccessAsync(currentPeer.Id, CancellationToken.None).ConfigureAwait(false);
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
                     }
                     catch (Exception ex)
                     {
-                        logger.LogWarning(ex, "[{MeshId}] Failed to send algorithm envelope {MessageId} to peer.", meshId, currentMessage.MessageId);
+                        logger.LogWarning(ex, "[{MeshId}] Failed to send algorithm envelope {MessageId} to peer {PeerId}.", meshId, currentMessage.MessageId, currentPeer.Id.Value);
+                        await ReportPeerSendFailureAsync(meshId, state, currentPeer).ConfigureAwait(false);
+                        break;
                     }
                 }
             }, cancellationToken));
@@ -431,10 +442,18 @@ public sealed class PushPullGossipAlgorithm : IP2pAlgorithm, IDisposable
             var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
             digestsSentCounter.Add(1, tags);
             await state.TransportRouter.SendAsync(targetPeer.Endpoint, digestMessage, cancellationToken).ConfigureAwait(false);
+            if (state.FailureDetector is not null)
+            {
+                await state.FailureDetector.RecordSendSuccessAsync(targetPeer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "[{MeshId}] Failed to send push-pull digest boundary locally.", meshId);
+            logger.LogWarning(ex, "[{MeshId}] Failed to send push-pull digest to peer {PeerId}.", meshId, targetPeer.Id.Value);
+            await ReportPeerSendFailureAsync(meshId, state, targetPeer).ConfigureAwait(false);
         }
     }
 
@@ -480,7 +499,19 @@ public sealed class PushPullGossipAlgorithm : IP2pAlgorithm, IDisposable
             var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
             pullRequestsSentCounter.Add(1, tags);
 
-            await state.TransportRouter.SendAsync(peer.Endpoint, pullRequest, CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                await state.TransportRouter.SendAsync(peer.Endpoint, pullRequest, CancellationToken.None).ConfigureAwait(false);
+                if (state.FailureDetector is not null)
+                {
+                    await state.FailureDetector.RecordSendSuccessAsync(peer.Id, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "[{MeshId}] Failed to send PullRequest to peer {PeerId}.", meshId, peer.Id.Value);
+                await ReportPeerSendFailureAsync(meshId, state, peer).ConfigureAwait(false);
+            }
         }
     }
 
@@ -512,12 +543,56 @@ public sealed class PushPullGossipAlgorithm : IP2pAlgorithm, IDisposable
                     directFulfillmentsCounter.Add(1, tags);
                     
                     await state.TransportRouter.SendAsync(peer.Endpoint, directMessage, CancellationToken.None).ConfigureAwait(false);
+                    if (state.FailureDetector is not null)
+                    {
+                        await state.FailureDetector.RecordSendSuccessAsync(peer.Id, CancellationToken.None).ConfigureAwait(false);
+                    }
                 }
                 catch (Exception ex)
                 {
                     logger.LogWarning(ex, "[{MeshId}] Failed to fulfill pull request for message {MessageId} to peer {PeerId}.", meshId, cached.Message.MessageId, message.SenderId.Value);
+                    await ReportPeerSendFailureAsync(meshId, state, peer).ConfigureAwait(false);
+                    break;
                 }
             }
+        }
+    }
+
+    private async Task ReportPeerSendFailureAsync(string meshId, ProtocolState state, PeerNode peer)
+    {
+        if (state.FailureDetector is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var status = await state.FailureDetector.RecordSendFailureAsync(peer.Id, CancellationToken.None).ConfigureAwait(false);
+            if (status == PeerStatus.Dead)
+            {
+                if (state.FailureDetector is TimeBasedFailureDetector timeBasedDetector)
+                {
+                    timeBasedDetector.ForgetPeer(peer.Id);
+                }
+
+                logger.LogInformation("[{MeshId}] Peer {PeerId} confirmed Dead by failure detector after push-pull send failures. Removing from registry.", meshId, peer.Id.Value);
+                await state.PeerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+            else if (status == PeerStatus.Suspect)
+            {
+                if (state.PeerRegistry is InMemoryPeerRegistry inMemoryRegistry)
+                {
+                    await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                {
+                    await state.PeerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception reportEx)
+        {
+            logger.LogDebug(reportEx, "[{MeshId}] Failed to report push-pull send failure for peer {PeerId}.", meshId, peer.Id.Value);
         }
     }
 
@@ -593,6 +668,7 @@ public sealed class PushPullGossipAlgorithm : IP2pAlgorithm, IDisposable
         public IPeerSelector PeerSelector { get; }
         public IApplicationPayloadDispatcher Dispatcher { get; }
         public IPeerRegistry PeerRegistry { get; }
+        public IFailureDetector? FailureDetector { get; }
 
         public ConcurrentDictionary<Guid, CachedGossipMessage> MessageCache { get; } = new();
         public ConcurrentQueue<Guid> CachedMessageOrder { get; } = new();
@@ -602,12 +678,18 @@ public sealed class PushPullGossipAlgorithm : IP2pAlgorithm, IDisposable
         public Task? BackgroundLoopTask { get; set; }
         public Task? PushPullLoopTask { get; set; }
 
-        public ProtocolState(ITransportRouter transportRouter, IPeerSelector peerSelector, IApplicationPayloadDispatcher dispatcher, IPeerRegistry peerRegistry)
+        public ProtocolState(
+            ITransportRouter transportRouter,
+            IPeerSelector peerSelector,
+            IApplicationPayloadDispatcher dispatcher,
+            IPeerRegistry peerRegistry,
+            IFailureDetector? failureDetector)
         {
             TransportRouter = transportRouter;
             PeerSelector = peerSelector;
             Dispatcher = dispatcher;
             PeerRegistry = peerRegistry;
+            FailureDetector = failureDetector;
         }
 
         public void Dispose()

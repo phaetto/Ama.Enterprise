@@ -23,10 +23,12 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
     private readonly ILogger<TimeBasedFailureDetector> logger;
 
     private readonly ConcurrentDictionary<PeerId, DateTimeOffset> lastHeartbeats = new ConcurrentDictionary<PeerId, DateTimeOffset>();
+    private readonly ConcurrentDictionary<PeerId, int> consecutiveSendFailures = new ConcurrentDictionary<PeerId, int>();
 
     private readonly Meter meter;
     private readonly Counter<long> heartbeatsRecordedCounter;
     private readonly Counter<long> evaluationsCounter;
+    private readonly Counter<long> sendFailuresRecordedCounter;
 
     public TimeBasedFailureDetector(
         string meshId,
@@ -50,6 +52,11 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
             "evaluations", 
             "Total peer health evaluations processed");
 
+        this.sendFailuresRecordedCounter = this.meter.CreateCounter<long>(
+            "p2p.failure_detector.send_failures_recorded",
+            "failures",
+            "Total peer outbound send failures recorded");
+
         this.meter.CreateObservableGauge(
             "p2p.failure_detector.tracked_peers",
             () => new Measurement<int>(
@@ -67,6 +74,7 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
             throw new ArgumentException("Peer ID cannot be empty.", nameof(peerId));
         }
 
+        consecutiveSendFailures.TryRemove(peerId, out _);
         lastHeartbeats.AddOrUpdate(
             peerId,
             _ => DateTimeOffset.UtcNow,
@@ -75,6 +83,90 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
         heartbeatsRecordedCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", meshId));
 
         logger.LogTrace("[{MeshId}] Recorded heartbeat for peer {PeerId}.", meshId, peerId.Value);
+
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task<PeerStatus> RecordSendFailureAsync(PeerId peerId, CancellationToken cancellationToken)
+    {
+        if (peerId.Value == Guid.Empty)
+        {
+            throw new ArgumentException("Peer ID cannot be empty.", nameof(peerId));
+        }
+
+        var failures = consecutiveSendFailures.AddOrUpdate(
+            peerId,
+            1,
+            (_, existing) => existing == int.MaxValue ? int.MaxValue : existing + 1);
+
+        sendFailuresRecordedCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", meshId));
+
+        var options = optionsMonitor.Get(meshId);
+
+        if (options.ConsecutiveSendFailuresForDead > 0 && failures >= options.ConsecutiveSendFailuresForDead)
+        {
+            logger.LogWarning(
+                "[{MeshId}] Peer {PeerId} reached {Failures} consecutive send failures (dead threshold: {DeadThreshold}). Marking as Dead.",
+                meshId,
+                peerId.Value,
+                failures,
+                options.ConsecutiveSendFailuresForDead);
+            return Task.FromResult(PeerStatus.Dead);
+        }
+
+        if (lastHeartbeats.TryGetValue(peerId, out var lastSeen))
+        {
+            var timeSinceLastHeartbeat = DateTimeOffset.UtcNow - lastSeen;
+            var heartbeatInterval = options.HeartbeatInterval;
+            var deadThreshold = TimeSpan.FromTicks(heartbeatInterval.Ticks * options.DeadThresholdMultiplier);
+            if (timeSinceLastHeartbeat >= deadThreshold)
+            {
+                return Task.FromResult(PeerStatus.Dead);
+            }
+
+            var suspectThreshold = TimeSpan.FromTicks(heartbeatInterval.Ticks * options.SuspectThresholdMultiplier);
+            if (timeSinceLastHeartbeat >= suspectThreshold)
+            {
+                return Task.FromResult(PeerStatus.Suspect);
+            }
+        }
+
+        if (options.ConsecutiveSendFailuresForSuspect > 0 && failures >= options.ConsecutiveSendFailuresForSuspect)
+        {
+            logger.LogDebug(
+                "[{MeshId}] Peer {PeerId} reached {Failures} consecutive send failures (suspect threshold: {SuspectThreshold}). Marking as Suspect.",
+                meshId,
+                peerId.Value,
+                failures,
+                options.ConsecutiveSendFailuresForSuspect);
+            return Task.FromResult(PeerStatus.Suspect);
+        }
+
+        logger.LogDebug(
+            "[{MeshId}] Recorded transient send failure ({Failures}) for peer {PeerId}. Keeping peer Active.",
+            meshId,
+            failures,
+            peerId.Value);
+        return Task.FromResult(PeerStatus.Active);
+    }
+
+    /// <inheritdoc />
+    public Task RecordSendSuccessAsync(PeerId peerId, CancellationToken cancellationToken)
+    {
+        if (peerId.Value == Guid.Empty)
+        {
+            throw new ArgumentException("Peer ID cannot be empty.", nameof(peerId));
+        }
+
+        if (consecutiveSendFailures.TryGetValue(peerId, out var currentFailures))
+        {
+            var suspectThreshold = optionsMonitor.Get(meshId).ConsecutiveSendFailuresForSuspect;
+            if (suspectThreshold <= 0 || currentFailures < suspectThreshold)
+            {
+                consecutiveSendFailures.TryRemove(peerId, out _);
+            }
+        }
 
         return Task.CompletedTask;
     }
@@ -89,6 +181,13 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
 
         evaluationsCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", meshId));
 
+        var options = optionsMonitor.Get(meshId);
+        var hasFailures = consecutiveSendFailures.TryGetValue(peerId, out var failureCount);
+        if (hasFailures && options.ConsecutiveSendFailuresForDead > 0 && failureCount >= options.ConsecutiveSendFailuresForDead)
+        {
+            return Task.FromResult(PeerStatus.Dead);
+        }
+
         if (!lastHeartbeats.TryGetValue(peerId, out var lastSeen))
         {
             // If we have never seen a heartbeat, we assume it's Dead or uninitialized.
@@ -96,7 +195,6 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
         }
 
         var timeSinceLastHeartbeat = DateTimeOffset.UtcNow - lastSeen;
-        var options = optionsMonitor.Get(meshId);
         var heartbeatInterval = options.HeartbeatInterval;
 
         var suspectThreshold = TimeSpan.FromTicks(heartbeatInterval.Ticks * options.SuspectThresholdMultiplier);
@@ -107,7 +205,8 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
             return Task.FromResult(PeerStatus.Dead);
         }
 
-        if (timeSinceLastHeartbeat >= suspectThreshold)
+        if (timeSinceLastHeartbeat >= suspectThreshold ||
+            (hasFailures && options.ConsecutiveSendFailuresForSuspect > 0 && failureCount >= options.ConsecutiveSendFailuresForSuspect))
         {
             return Task.FromResult(PeerStatus.Suspect);
         }
@@ -120,6 +219,7 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
         if (peerId.Value != Guid.Empty)
         {
             lastHeartbeats.TryRemove(peerId, out _);
+            consecutiveSendFailures.TryRemove(peerId, out _);
         }
     }
 

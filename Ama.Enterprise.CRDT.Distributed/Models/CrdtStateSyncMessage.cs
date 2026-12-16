@@ -14,7 +14,8 @@ public sealed record CrdtStateSyncMessage(
     string ReplicaId,
     ShardVersionVectorMap State,
     bool IsTopologyAnnouncementOnly = false,
-    bool IsPartialShardSelection = false) : IEquatable<CrdtStateSyncMessage>, IExtensibleDistributedPayload
+    bool IsPartialShardSelection = false,
+    bool RequestIdentityReply = false) : IEquatable<CrdtStateSyncMessage>, IExtensibleDistributedPayload
 {
     /// <inheritdoc />
     [JsonExtensionData]
@@ -33,12 +34,13 @@ public sealed record CrdtStateSyncMessage(
         return string.Equals(ReplicaId, other.ReplicaId, StringComparison.Ordinal) &&
                Equals(State, other.State) &&
                IsTopologyAnnouncementOnly == other.IsTopologyAnnouncementOnly &&
-               IsPartialShardSelection == other.IsPartialShardSelection;
+               IsPartialShardSelection == other.IsPartialShardSelection &&
+               RequestIdentityReply == other.RequestIdentityReply;
     }
 
     /// <inheritdoc />
     public override int GetHashCode()
     {
-        return HashCode.Combine(ReplicaId, State, IsTopologyAnnouncementOnly, IsPartialShardSelection);
+        return HashCode.Combine(ReplicaId, State, IsTopologyAnnouncementOnly, IsPartialShardSelection, RequestIdentityReply);
     }
 }

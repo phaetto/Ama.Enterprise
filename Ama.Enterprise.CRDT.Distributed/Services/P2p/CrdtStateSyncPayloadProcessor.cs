@@ -138,7 +138,8 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
         var isNewOrChangedPeerMapping = senderId.Value != Guid.Empty &&
             (!string.Equals(previousReplicaForSender, syncMsg.ReplicaId, StringComparison.Ordinal) ||
              !string.Equals(previousPeerForReplica, senderIdStr, StringComparison.Ordinal));
-        var needsBidirectionalIdentityReply = syncMsg.IsTopologyAnnouncementOnly || isNewOrChangedPeerMapping;
+        var needsBidirectionalIdentityReply = syncMsg.IsTopologyAnnouncementOnly || isNewOrChangedPeerMapping || syncMsg.RequestIdentityReply;
+        var bypassIdentityReplyEchoSuppression = syncMsg.RequestIdentityReply && !isNewOrChangedPeerMapping;
 
         scope.ClusterTracker.UpdatePeerState(syncMsg.ReplicaId, senderIdStr, syncMsg.State);
 
@@ -156,6 +157,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                     antiEntropyCoordinator,
                     needsBidirectionalIdentityReply,
                     syncMsg.IsTopologyAnnouncementOnly,
+                    bypassIdentityReplyEchoSuppression,
                     cancellationToken).ConfigureAwait(false);
                 return;
             }
@@ -248,6 +250,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                         antiEntropyCoordinator,
                         needsBidirectionalIdentityReply,
                         syncMsg.IsTopologyAnnouncementOnly,
+                        bypassIdentityReplyEchoSuppression,
                         cancellationToken).ConfigureAwait(false);
                     return;
                 }
@@ -327,6 +330,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                     antiEntropyCoordinator,
                     needsBidirectionalIdentityReply,
                     syncMsg.IsTopologyAnnouncementOnly,
+                    bypassIdentityReplyEchoSuppression,
                     cancellationToken).ConfigureAwait(false);
                 return;
             }
@@ -687,6 +691,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                     antiEntropyCoordinator,
                     needsBidirectionalIdentityReply,
                     syncMsg.IsTopologyAnnouncementOnly,
+                    bypassIdentityReplyEchoSuppression,
                     cancellationToken).ConfigureAwait(false);
             }
             else
@@ -807,6 +812,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
         ICrdtAntiEntropyCoordinator? antiEntropyCoordinator,
         bool needsBidirectionalIdentityReply,
         bool isIncomingTopologyAnnouncement,
+        bool bypassEchoSuppression,
         CancellationToken cancellationToken)
     {
         if (!needsBidirectionalIdentityReply || senderId.Value == Guid.Empty || antiEntropyCoordinator == null)
@@ -819,7 +825,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
             return;
         }
 
-        if (antiEntropyCoordinator.TryClaimTopologyAnnouncementReply(senderId, isIncomingTopologyAnnouncement))
+        if (antiEntropyCoordinator.TryClaimTopologyAnnouncementReply(senderId, isIncomingTopologyAnnouncement, bypassEchoSuppression))
         {
             await antiEntropyCoordinator.DispatchTopologyAnnouncementAsync(scope.Orchestrator, senderId, cancellationToken).ConfigureAwait(false);
         }

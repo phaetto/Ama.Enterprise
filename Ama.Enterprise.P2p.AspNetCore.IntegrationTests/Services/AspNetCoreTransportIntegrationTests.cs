@@ -263,37 +263,6 @@ public sealed class AspNetCoreTransportIntegrationTests(ITestOutputHelper testOu
     }
 
     [IntegrationFact]
-    public async Task AspNetCoreTransport_SendToDeadEndpoint_RemovesPeerAndThrowsHttpRequestException()
-    {
-        // Arrange
-        var meshId = "aspnetcore-mesh-dead";
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        
-        var peerAId = new PeerId(Guid.NewGuid());
-        var deadPeerId = new PeerId(Guid.NewGuid());
-        
-        var portA = resourceManager.GetNextPort();
-        var deadPort = resourceManager.GetNextPort();
-
-        await using var nodeA = CreateTestNode(meshId, peerAId, portA);
-
-        var deadEndpoint = new AspNetCorePeerEndpoint("127.0.0.1", deadPort);
-        
-        // Manually inject a peer into the registry to test auto-removal explicitly
-        var dummyNode = new PeerNode(deadPeerId, deadEndpoint);
-        await nodeA.Registry.AddOrUpdatePeerAsync(meshId, dummyNode, PeerStatus.Active, cts.Token);
-
-        var message = new GossipMessage(meshId, Guid.NewGuid(), peerAId, 10, Array.Empty<byte>());
-        
-        // Act & Assert
-        await Should.ThrowAsync<HttpRequestException>(() => 
-            nodeA.Transport.SendAsync(deadEndpoint, message, cts.Token));
-
-        var registeredPeers = await nodeA.Registry.GetAllPeersAsync(meshId, cts.Token);
-        registeredPeers.Any(p => p.Id == deadPeerId).ShouldBeFalse("Transport failed to automatically remove dead peer from registry.");
-    }
-
-    [IntegrationFact]
     public async Task AspNetCoreTransport_CanHandle_ReturnsFalseForOtherEndpoints()
     {
         // Arrange

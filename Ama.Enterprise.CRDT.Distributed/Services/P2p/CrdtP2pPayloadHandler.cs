@@ -522,7 +522,7 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
                 if (isAllowed)
                 {
                     relayTargets ??= new List<RelayPeerTarget>();
-                    relayTargets.Add(new RelayPeerTarget(boundMeshId, peer.Id));
+                    relayTargets.Add(new RelayPeerTarget(boundMeshId, peer));
                 }
             }
         }
@@ -537,6 +537,7 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
             for (int i = 0; i < relayTargets.Count; i++)
             {
                 relayTasks[i] = RelayToSinglePeerIsolatedAsync(
+                    scope.ServiceProvider,
                     directSender,
                     peerRegistry,
                     relayTargets[i],
@@ -550,6 +551,7 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
     }
 
     private async Task RelayToSinglePeerIsolatedAsync(
+        IServiceProvider scopeServiceProvider,
         IDirectMessageSender directSender,
         IPeerRegistry peerRegistry,
         RelayPeerTarget target,
@@ -561,12 +563,20 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(timeoutSpan);
 
+        Task? sendTask = null;
         try
         {
-            await directSender
-                .SendDirectAsync(target.MeshId, target.PeerId, relayBytes, timeoutCts.Token)
-                .WaitAsync(timeoutSpan, cancellationToken)
-                .ConfigureAwait(false);
+            sendTask = directSender.SendDirectAsync(target.MeshId, target.Peer.Id, relayBytes, timeoutCts.Token);
+            await sendTask.WaitAsync(timeoutSpan, cancellationToken).ConfigureAwait(false);
+
+            if (directSender is not DirectMessageSender)
+            {
+                var failureDetector = scopeServiceProvider.GetKeyedService<IFailureDetector>(target.MeshId);
+                if (failureDetector is not null)
+                {
+                    await failureDetector.RecordSendSuccessAsync(target.Peer.Id, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -576,19 +586,62 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
         {
             logger.LogWarning(
                 ex,
-                "[{ReplicaId}] Failed to relay CrdtPatch to peer {PeerId} in mesh {MeshId}. Evicting unreachable peer and isolating failure.",
+                "[{ReplicaId}] Failed to relay CrdtPatch to peer {PeerId} in mesh {MeshId}. Isolating failure so healthy peers continue receiving updates.",
                 replicaId,
-                target.PeerId.Value,
+                target.Peer.Id.Value,
                 target.MeshId);
 
-            try
+            var timedOutBeforeSendCompleted = sendTask is { IsCompleted: false } || timeoutCts.IsCancellationRequested;
+            if (timedOutBeforeSendCompleted || directSender is not DirectMessageSender)
             {
-                await peerRegistry.RemovePeerAsync(target.MeshId, target.PeerId, CancellationToken.None).ConfigureAwait(false);
+                await ReportPeerSendFailureAsync(scopeServiceProvider, peerRegistry, target.MeshId, target.Peer).ConfigureAwait(false);
             }
-            catch (Exception removeEx)
+        }
+    }
+
+    private async Task ReportPeerSendFailureAsync(
+        IServiceProvider scopeServiceProvider,
+        IPeerRegistry peerRegistry,
+        string meshId,
+        PeerNode peer)
+    {
+        try
+        {
+            var failureDetector = scopeServiceProvider.GetKeyedService<IFailureDetector>(meshId);
+            if (failureDetector is null)
             {
-                logger.LogDebug(removeEx, "Failed to evict unreachable peer {PeerId} during patch relay.", target.PeerId.Value);
+                if (peerRegistry is InMemoryPeerRegistry inMemoryRegistry)
+                {
+                    await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                {
+                    await peerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+
+                return;
             }
+
+            var status = await failureDetector.RecordSendFailureAsync(peer.Id, CancellationToken.None).ConfigureAwait(false);
+            if (status == PeerStatus.Dead)
+            {
+                await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+            else if (status == PeerStatus.Suspect)
+            {
+                if (peerRegistry is InMemoryPeerRegistry inMemoryRegistry)
+                {
+                    await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                {
+                    await peerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception reportEx)
+        {
+            logger.LogDebug(reportEx, "Failed to report relay send failure for peer {PeerId} in mesh {MeshId}.", peer.Id.Value, meshId);
         }
     }
 
@@ -765,5 +818,5 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
         }
     }
 
-    private readonly record struct RelayPeerTarget(string MeshId, PeerId PeerId);
+    private readonly record struct RelayPeerTarget(string MeshId, PeerNode Peer);
 }

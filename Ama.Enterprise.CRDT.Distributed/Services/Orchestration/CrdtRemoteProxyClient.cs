@@ -495,7 +495,7 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
                 await Task.WhenAll(sendTasks).ConfigureAwait(false);
             }
         }
-        catch (Exception ex)
+        catch (TimeoutException ex)
         {
             logger.LogWarning(ex, "Failed to push final snapshot for demoted document {DocumentId} ({TypeAlias}).", document.DocumentId, document.TypeAlias);
         }

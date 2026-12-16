@@ -29,6 +29,20 @@ public sealed class FailureDetectorOptions : IEquatable<FailureDetectorOptions>
     /// </summary>
     public bool EnableActiveHeartbeats { get; set; } = true;
 
+    /// <summary>
+    /// Gets or sets the number of consecutive outbound send failures before an active peer is marked as <see cref="PeerStatus.Suspect"/>.
+    /// Set to 0 to disable failure-count-based suspicion and rely only on heartbeat timeouts.
+    /// Defaults to 2.
+    /// </summary>
+    public int ConsecutiveSendFailuresForSuspect { get; set; } = 2;
+
+    /// <summary>
+    /// Gets or sets the number of consecutive outbound send failures before a peer is marked as <see cref="PeerStatus.Dead"/> and evicted.
+    /// Set to 0 to disable failure-count-based eviction and rely only on heartbeat timeouts.
+    /// Defaults to 5.
+    /// </summary>
+    public int ConsecutiveSendFailuresForDead { get; set; } = 5;
+
     /// <inheritdoc />
     public bool Equals(FailureDetectorOptions? other)
     {
@@ -38,13 +52,21 @@ public sealed class FailureDetectorOptions : IEquatable<FailureDetectorOptions>
         return HeartbeatInterval.Equals(other.HeartbeatInterval) &&
                SuspectThresholdMultiplier == other.SuspectThresholdMultiplier &&
                DeadThresholdMultiplier == other.DeadThresholdMultiplier &&
-               EnableActiveHeartbeats == other.EnableActiveHeartbeats;
+               EnableActiveHeartbeats == other.EnableActiveHeartbeats &&
+               ConsecutiveSendFailuresForSuspect == other.ConsecutiveSendFailuresForSuspect &&
+               ConsecutiveSendFailuresForDead == other.ConsecutiveSendFailuresForDead;
     }
 
     /// <inheritdoc />
     public override int GetHashCode()
     {
-        return HashCode.Combine(HeartbeatInterval, SuspectThresholdMultiplier, DeadThresholdMultiplier, EnableActiveHeartbeats);
+        return HashCode.Combine(
+            HeartbeatInterval,
+            SuspectThresholdMultiplier,
+            DeadThresholdMultiplier,
+            EnableActiveHeartbeats,
+            ConsecutiveSendFailuresForSuspect,
+            ConsecutiveSendFailuresForDead);
     }
 
     /// <inheritdoc />

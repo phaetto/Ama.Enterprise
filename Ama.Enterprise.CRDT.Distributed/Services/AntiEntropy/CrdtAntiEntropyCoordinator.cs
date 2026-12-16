@@ -234,7 +234,15 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 ? await versionVectorManager.GetShardsSnapshotAsync(announcementShards, cancellationToken).ConfigureAwait(false)
                 : new ShardVersionVectorMap();
 
-            var syncMsg = new CrdtStateSyncMessage(replicaContext.ReplicaId, registryState, IsTopologyAnnouncementOnly: true);
+            var clusterTracker = serviceProvider.GetService<IClusterStateTracker>();
+            var isTargetUnmapped = clusterTracker != null &&
+                string.IsNullOrWhiteSpace(clusterTracker.GetReplicaIdByPeerId(targetPeerId.Value.ToString()));
+
+            var syncMsg = new CrdtStateSyncMessage(
+                replicaContext.ReplicaId,
+                registryState,
+                IsTopologyAnnouncementOnly: true,
+                RequestIdentityReply: isTargetUnmapped);
             var payload = serializer.SerializeToBytes(syncMsg);
 
             var wrapper = new CrdtMessageWrapper(
@@ -488,9 +496,22 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
     /// <inheritdoc />
     public bool TryClaimTopologyAnnouncementReply(PeerId senderPeerId, bool isIncomingTopologyAnnouncement)
     {
+        return TryClaimTopologyAnnouncementReply(senderPeerId, isIncomingTopologyAnnouncement, bypassEchoSuppression: false);
+    }
+
+    /// <inheritdoc />
+    public bool TryClaimTopologyAnnouncementReply(PeerId senderPeerId, bool isIncomingTopologyAnnouncement, bool bypassEchoSuppression)
+    {
         if (senderPeerId.Value == Guid.Empty)
         {
             return false;
+        }
+
+        if (bypassEchoSuppression)
+        {
+            lastOutboundIdentityTicks.TryRemove(senderPeerId, out _);
+            pendingReplyDispatches.AddOrUpdate(senderPeerId, 1, static (_, count) => count + 1);
+            return true;
         }
 
         var nowTicks = Environment.TickCount64;
@@ -634,11 +655,16 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 
             var globalState = await versionVectorManager.GetShardsSnapshotAsync(localShards, cancellationToken).ConfigureAwait(false);
 
+            var clusterTracker = serviceProvider.GetService<IClusterStateTracker>();
+            var isTargetUnmapped = clusterTracker != null &&
+                string.IsNullOrWhiteSpace(clusterTracker.GetReplicaIdByPeerId(targetPeerId.Value.ToString()));
+
             var syncMsg = new CrdtStateSyncMessage(
                 replicaContext.ReplicaId,
                 globalState,
                 IsTopologyAnnouncementOnly: false,
-                IsPartialShardSelection: isPartialSelection);
+                IsPartialShardSelection: isPartialSelection,
+                RequestIdentityReply: isTargetUnmapped);
             var payload = serializer.SerializeToBytes(syncMsg);
 
             var wrapper = new CrdtMessageWrapper(

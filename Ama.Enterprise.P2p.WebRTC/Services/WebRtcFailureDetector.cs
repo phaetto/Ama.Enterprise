@@ -73,4 +73,21 @@ public sealed class WebRtcFailureDetector : IFailureDetector
 
         return PeerStatus.Active;
     }
+
+    /// <inheritdoc />
+    public Task<PeerStatus> RecordSendFailureAsync(PeerId peerId, CancellationToken cancellationToken)
+    {
+        return EvaluatePeerHealthAsync(peerId, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public Task RecordSendSuccessAsync(PeerId peerId, CancellationToken cancellationToken)
+    {
+        if (peerId.Value == Guid.Empty)
+        {
+            throw new ArgumentException("Peer ID cannot be empty.", nameof(peerId));
+        }
+
+        return Task.CompletedTask;
+    }
 }

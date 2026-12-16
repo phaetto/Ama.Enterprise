@@ -1,7 +1,6 @@
 namespace Ama.Enterprise.P2p.UnitTests.Services;
 
 using System;
-using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -14,7 +13,6 @@ using Ama.Enterprise.P2p.Models.Transports;
 using Ama.Enterprise.P2p.Services;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using Moq;
 using Shouldly;
 using Xunit;
@@ -105,14 +103,19 @@ public sealed class P2pHostedServiceEpic2Tests
     }
 
     [Fact]
-    public async Task DirectMessageSender_WhenTransportThrowsWithCanceledTimeoutToken_StillEvictsDeadPeerAndSkipsDeadEntries()
+    public async Task DirectMessageSender_WhenTransportFailsRepeatedly_TransitionsActiveToSuspectToDeadAndIgnoresCallerCancellation()
     {
         var transportMock = new Mock<ITransport>();
         transportMock.Setup(t => t.CanHandle(It.IsAny<PeerEndpoint>())).Returns(true);
         transportMock
             .Setup(t => t.SendAsync(It.IsAny<PeerEndpoint>(), It.IsAny<IMeshMessage>(), It.IsAny<CancellationToken>()))
-            .Returns<PeerEndpoint, IMeshMessage, CancellationToken>((_, _, _) =>
+            .Returns<PeerEndpoint, IMeshMessage, CancellationToken>((_, _, ct) =>
             {
+                if (ct.IsCancellationRequested)
+                {
+                    return Task.FromException(new OperationCanceledException(ct));
+                }
+
                 using var expiredCts = new CancellationTokenSource();
                 expiredCts.Cancel();
                 return Task.FromException(new OperationCanceledException(expiredCts.Token));
@@ -121,7 +124,13 @@ public sealed class P2pHostedServiceEpic2Tests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddCrdt();
-        services.AddP2pMesh(MeshId);
+        services.AddP2pMesh(MeshId)
+            .ConfigureFailureDetector(fd =>
+            {
+                fd.HeartbeatInterval = TimeSpan.FromSeconds(60);
+                fd.ConsecutiveSendFailuresForSuspect = 2;
+                fd.ConsecutiveSendFailuresForDead = 3;
+            });
         services.AddKeyedSingleton<ITransport>(MeshId, transportMock.Object);
 
         await using var provider = services.BuildServiceProvider();
@@ -135,13 +144,39 @@ public sealed class P2pHostedServiceEpic2Tests
         await directSender.SendDirectAsync(deadPeer.Id, new byte[] { 1, 2, 3 }, CancellationToken.None);
         transportMock.Verify(t => t.SendAsync(It.IsAny<PeerEndpoint>(), It.IsAny<IMeshMessage>(), It.IsAny<CancellationToken>()), Times.Never);
 
-        // Sending to an Active peer whose transport times out must evict the peer using CancellationToken.None
         var failingActivePeer = new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("127.0.0.1", 19102));
         await registry.AddOrUpdatePeerAsync(MeshId, failingActivePeer, PeerStatus.Active, CancellationToken.None);
 
+        // Caller-initiated cancellation must NEVER penalize or evict a healthy peer
+        for (int i = 0; i < 4; i++)
+        {
+            using var callerCts = new CancellationTokenSource();
+            callerCts.Cancel();
+            await Should.ThrowAsync<OperationCanceledException>(async () =>
+                await directSender.SendDirectAsync(failingActivePeer.Id, new byte[] { 4, 5, 6 }, callerCts.Token));
+        }
+
+        (await registry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None))
+            .Select(p => p.Id)
+            .ShouldContain(failingActivePeer.Id);
+
+        // Failure #1 is absorbed as transient - peer remains Active (no reconfiguration storm)
         await Should.ThrowAsync<OperationCanceledException>(async () =>
             await directSender.SendDirectAsync(failingActivePeer.Id, new byte[] { 4, 5, 6 }, CancellationToken.None));
+        (await registry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None))
+            .Select(p => p.Id)
+            .ShouldContain(failingActivePeer.Id);
 
+        // Failure #2 transitions peer to Suspect without evicting it yet
+        await Should.ThrowAsync<OperationCanceledException>(async () =>
+            await directSender.SendDirectAsync(failingActivePeer.Id, new byte[] { 4, 5, 6 }, CancellationToken.None));
+        (await registry.GetPeersByStatusAsync(MeshId, PeerStatus.Suspect, CancellationToken.None))
+            .Select(p => p.Id)
+            .ShouldContain(failingActivePeer.Id);
+
+        // Failure #3 confirms Dead and evicts the peer using CancellationToken.None despite the expired timeout token
+        await Should.ThrowAsync<OperationCanceledException>(async () =>
+            await directSender.SendDirectAsync(failingActivePeer.Id, new byte[] { 4, 5, 6 }, CancellationToken.None));
         var remainingPeers = await registry.GetAllPeersAsync(MeshId, CancellationToken.None);
         remainingPeers.Select(p => p.Id).ShouldNotContain(failingActivePeer.Id);
     }

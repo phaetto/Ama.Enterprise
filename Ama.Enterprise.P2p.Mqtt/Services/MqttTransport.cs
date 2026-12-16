@@ -22,7 +22,6 @@ public sealed class MqttTransport : ITransport, IDisposable
     private readonly IMqttClientManager clientManager;
     private readonly IMeshWireEncoder wireEncoder;
     private readonly ILogger<MqttTransport> logger;
-    private readonly IPeerRegistry? peerRegistry;
     private readonly IOptionsMonitor<MqttTransportOptions>? optionsMonitor;
 
     private readonly Meter meter;
@@ -40,7 +39,6 @@ public sealed class MqttTransport : ITransport, IDisposable
         IMeshWireEncoder wireEncoder,
         ILogger<MqttTransport> logger,
         IMeterFactory? meterFactory = null,
-        IPeerRegistry? peerRegistry = null,
         IOptionsMonitor<MqttTransportOptions>? optionsMonitor = null)
     {
         ArgumentNullException.ThrowIfNull(meshId);
@@ -52,7 +50,6 @@ public sealed class MqttTransport : ITransport, IDisposable
         this.clientManager = clientManager;
         this.wireEncoder = wireEncoder;
         this.logger = logger;
-        this.peerRegistry = peerRegistry;
         this.optionsMonitor = optionsMonitor;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.MqttTransport") ?? new Meter("Ama.Enterprise.P2p.MqttTransport");
@@ -105,10 +102,20 @@ public sealed class MqttTransport : ITransport, IDisposable
         {
             await clientManager.PublishAsync(mqttEndpoint.ClientId, payload, cts.Token).ConfigureAwait(false);
         }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "[{MeshId}] MQTT transport publish to client {ClientId} timed out after {TimeoutMs}ms.", meshId, mqttEndpoint.ClientId, effectiveTimeout.TotalMilliseconds);
+            throw new TimeoutException(
+                $"[{meshId}] MQTT transport publish to client {mqttEndpoint.ClientId} timed out after {effectiveTimeout.TotalMilliseconds:F0}ms.",
+                ex);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "[{MeshId}] MQTT transport failure when publishing to client {ClientId}. Evicting peer from registry.", meshId, mqttEndpoint.ClientId);
-            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
+            logger.LogWarning(ex, "[{MeshId}] MQTT transport failure when publishing to client {ClientId}.", meshId, mqttEndpoint.ClientId);
             throw;
         }
     }
@@ -119,23 +126,5 @@ public sealed class MqttTransport : ITransport, IDisposable
         if (isDisposed) return;
         meter.Dispose();
         isDisposed = true;
-    }
-
-    private async Task RemoveDeadPeerAsync(PeerEndpoint endpoint)
-    {
-        if (peerRegistry is null)
-        {
-            return;
-        }
-
-        var allPeers = await peerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
-        foreach (var peer in allPeers)
-        {
-            if (peer.Id.Value != Guid.Empty && Equals(peer.Endpoint, endpoint))
-            {
-                logger.LogInformation("[{MeshId}] Automatically removing unreachable MQTT peer {PeerId}.", meshId, peer.Id);
-                await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
-            }
-        }
     }
 }

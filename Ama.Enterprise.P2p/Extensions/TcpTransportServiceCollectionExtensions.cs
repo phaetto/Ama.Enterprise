@@ -52,7 +52,6 @@ public static class TcpTransportServiceCollectionExtensions
             new TcpTransport(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredKeyedService<IMeshWireEncoder>(key),
-                sp.GetRequiredService<IPeerRegistry>(),
                 sp.GetRequiredService<ILogger<TcpTransport>>(),
                 sp.GetService<System.Diagnostics.Metrics.IMeterFactory>(),
                 sp.GetRequiredService<IOptionsMonitor<TcpTransportOptions>>()));

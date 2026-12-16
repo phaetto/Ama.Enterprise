@@ -134,6 +134,25 @@ public interface ICrdtAntiEntropyCoordinator
     bool TryClaimTopologyAnnouncementReply(PeerId senderPeerId, bool isIncomingTopologyAnnouncement);
 
     /// <summary>
+    /// Determines whether the local replica should send a bidirectional topology announcement reply to <paramref name="senderPeerId"/>,
+    /// optionally bypassing recent outbound echo suppression when the remote peer explicitly reports that it lacks our identity mapping.
+    /// </summary>
+    /// <param name="senderPeerId">The network peer identifier that sent an inbound state sync.</param>
+    /// <param name="isIncomingTopologyAnnouncement">Indicates whether the inbound state sync was an explicit join topology announcement.</param>
+    /// <param name="bypassEchoSuppression">When <see langword="true"/>, bypasses recent outbound identity echo suppression to heal asymmetric peer mappings.</param>
+    /// <returns><see langword="true"/> if a reply announcement should be dispatched; otherwise, <see langword="false"/>.</returns>
+    /// <example>
+    /// <code>
+    /// if (antiEntropy.TryClaimTopologyAnnouncementReply(senderId, syncMsg.IsTopologyAnnouncementOnly, bypassEchoSuppression: true))
+    /// {
+    ///     await antiEntropy.DispatchTopologyAnnouncementAsync(orchestrator, senderId, cancellationToken);
+    /// }
+    /// </code>
+    /// </example>
+    bool TryClaimTopologyAnnouncementReply(PeerId senderPeerId, bool isIncomingTopologyAnnouncement, bool bypassEchoSuppression)
+        => TryClaimTopologyAnnouncementReply(senderPeerId, isIncomingTopologyAnnouncement);
+
+    /// <summary>
     /// Clears any recorded identity announcement state for a peer that has disconnected or been marked dead.
     /// </summary>
     /// <param name="peerId">The departed or dead network peer identifier.</param>

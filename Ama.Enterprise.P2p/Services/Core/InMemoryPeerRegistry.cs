@@ -138,6 +138,49 @@ public sealed class InMemoryPeerRegistry(
         return Task.FromResult<IEnumerable<PeerNode>>(result);
     }
 
+    /// <summary>
+    /// Atomically updates the status of an already-registered peer without resurrecting peers that have already been removed.
+    /// </summary>
+    /// <param name="meshId">The identifier of the mesh.</param>
+    /// <param name="peerId">The unique identifier of the peer.</param>
+    /// <param name="newStatus">The new status to apply.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns><see langword="true"/> if the peer existed and its status changed; otherwise, <see langword="false"/>.</returns>
+    public async ValueTask<bool> TryUpdatePeerStatusAsync(string meshId, PeerId peerId, PeerStatus newStatus, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(meshId) || peerId.Value == Guid.Empty)
+        {
+            return false;
+        }
+
+        meshId = stringPool.GetOrAdd(meshId);
+        var key = new PeerRegistryKey(meshId, peerId);
+
+        while (peers.TryGetValue(key, out var existing))
+        {
+            if (existing.Status == newStatus)
+            {
+                return false;
+            }
+
+            if (existing.Status == PeerStatus.Dead && newStatus == PeerStatus.Suspect)
+            {
+                return false;
+            }
+
+            var updated = existing with { Status = newStatus };
+            if (peers.TryUpdate(key, updated, existing))
+            {
+                Interlocked.Increment(ref topologyVersion);
+                logger.LogInformation("[{MeshId}] Peer {PeerId} status changed from {OldStatus} to {NewStatus}", meshId, peerId.Value, existing.Status, newStatus);
+                await NotifyObserversAsync(observer => observer.OnPeerStatusChangedAsync(meshId, peerId, newStatus, cancellationToken)).ConfigureAwait(false);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     internal async ValueTask TryRecoverSuspectPeerAsync(string meshId, PeerId peerId, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(meshId) || peerId.Value == Guid.Empty)

@@ -1,14 +1,26 @@
 namespace Ama.Enterprise.P2p.Services.Core;
 
+using System.Threading;
+using System.Threading.Tasks;
 using Ama.Enterprise.P2p.Models.Core;
 
 /// <summary>
-/// Responsible for analyzing the health of peers and marking them as suspect or dead if they fail to respond.
+/// Analyzes peer health and decides when a peer should be marked as active, suspect, or dead.
 /// </summary>
+/// <example>
+/// <code>
+/// await failureDetector.RecordHeartbeatAsync(peerId, cancellationToken);
+/// var status = await failureDetector.EvaluatePeerHealthAsync(peerId, cancellationToken);
+/// if (status == PeerStatus.Dead)
+/// {
+///     await peerRegistry.RemovePeerAsync(meshId, peerId, cancellationToken);
+/// }
+/// </code>
+/// </example>
 public interface IFailureDetector
 {
     /// <summary>
-    /// Records a successful interaction or heartbeat from a peer, resetting its failure suspicion.
+    /// Records a successful inbound interaction or heartbeat from a peer, resetting its failure suspicion.
     /// </summary>
     /// <param name="peerId">The unique identifier of the peer.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
@@ -22,4 +34,26 @@ public interface IFailureDetector
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>A task that represents the asynchronous operation. The task result contains the calculated peer status.</returns>
     Task<PeerStatus> EvaluatePeerHealthAsync(PeerId peerId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Records a failed outbound send attempt to a peer and returns the resulting health status.
+    /// </summary>
+    /// <param name="peerId">The unique identifier of the peer.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>A task whose result is the updated <see cref="PeerStatus"/> for the peer.</returns>
+    Task<PeerStatus> RecordSendFailureAsync(PeerId peerId, CancellationToken cancellationToken)
+    {
+        return EvaluatePeerHealthAsync(peerId, cancellationToken);
+    }
+
+    /// <summary>
+    /// Records a successful outbound send attempt to a peer, clearing transient pre-suspect send failure counts.
+    /// </summary>
+    /// <param name="peerId">The unique identifier of the peer.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>A task that represents the asynchronous record operation.</returns>
+    Task RecordSendSuccessAsync(PeerId peerId, CancellationToken cancellationToken)
+    {
+        return Task.CompletedTask;
+    }
 }

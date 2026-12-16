@@ -94,7 +94,9 @@ public sealed class GossipAlgorithm : IP2pAlgorithm, IDisposable
             var state = new ProtocolState(
                 serviceProvider.GetRequiredKeyedService<ITransportRouter>(meshId),
                 serviceProvider.GetRequiredKeyedService<IPeerSelector>(meshId),
-                serviceProvider.GetRequiredKeyedService<IApplicationPayloadDispatcher>(meshId)
+                serviceProvider.GetRequiredKeyedService<IApplicationPayloadDispatcher>(meshId),
+                serviceProvider.GetService<IPeerRegistry>(),
+                serviceProvider.GetKeyedService<IFailureDetector>(meshId)
             );
 
             state.LoopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -308,16 +310,64 @@ public sealed class GossipAlgorithm : IP2pAlgorithm, IDisposable
                     {
                         messagesSentCounter.Add(1, tags);
                         await state.TransportRouter.SendAsync(currentPeer.Endpoint, currentMessage, cancellationToken).ConfigureAwait(false);
+                        if (state.FailureDetector is not null)
+                        {
+                            await state.FailureDetector.RecordSendSuccessAsync(currentPeer.Id, CancellationToken.None).ConfigureAwait(false);
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
                     }
                     catch (Exception ex)
                     {
-                        logger.LogWarning(ex, "[{MeshId}] Failed to send algorithm envelope {MessageId} to peer.", meshId, currentMessage.MessageId);
+                        logger.LogWarning(ex, "[{MeshId}] Failed to send algorithm envelope {MessageId} to peer {PeerId}.", meshId, currentMessage.MessageId, currentPeer.Id.Value);
+                        await ReportPeerSendFailureAsync(meshId, state, currentPeer).ConfigureAwait(false);
+                        break;
                     }
                 }
             }, cancellationToken));
         }
 
         await Task.WhenAll(sendTasks).ConfigureAwait(false);
+    }
+
+    private async Task ReportPeerSendFailureAsync(string meshId, ProtocolState state, PeerNode peer)
+    {
+        if (state.PeerRegistry is null || state.FailureDetector is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var status = await state.FailureDetector.RecordSendFailureAsync(peer.Id, CancellationToken.None).ConfigureAwait(false);
+            if (status == PeerStatus.Dead)
+            {
+                if (state.FailureDetector is TimeBasedFailureDetector timeBasedDetector)
+                {
+                    timeBasedDetector.ForgetPeer(peer.Id);
+                }
+
+                logger.LogInformation("[{MeshId}] Peer {PeerId} confirmed Dead by failure detector after gossip send failures. Removing from registry.", meshId, peer.Id.Value);
+                await state.PeerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+            else if (status == PeerStatus.Suspect)
+            {
+                if (state.PeerRegistry is InMemoryPeerRegistry inMemoryRegistry)
+                {
+                    await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                {
+                    await state.PeerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception reportEx)
+        {
+            logger.LogDebug(reportEx, "[{MeshId}] Failed to report gossip send failure for peer {PeerId}.", meshId, peer.Id.Value);
+        }
     }
 
     private static void EnqueueOutboundMessage(ProtocolState state, GossipMessage message, int maxQueueSize)
@@ -401,6 +451,8 @@ public sealed class GossipAlgorithm : IP2pAlgorithm, IDisposable
         public ITransportRouter TransportRouter { get; }
         public IPeerSelector PeerSelector { get; }
         public IApplicationPayloadDispatcher Dispatcher { get; }
+        public IPeerRegistry? PeerRegistry { get; }
+        public IFailureDetector? FailureDetector { get; }
 
         public ConcurrentDictionary<Guid, DateTimeOffset> SeenMessages { get; } = new();
         public ConcurrentQueue<Guid> SeenMessageOrder { get; } = new();
@@ -409,11 +461,18 @@ public sealed class GossipAlgorithm : IP2pAlgorithm, IDisposable
         public CancellationTokenSource? LoopCts { get; set; }
         public Task? BackgroundLoopTask { get; set; }
 
-        public ProtocolState(ITransportRouter transportRouter, IPeerSelector peerSelector, IApplicationPayloadDispatcher dispatcher)
+        public ProtocolState(
+            ITransportRouter transportRouter,
+            IPeerSelector peerSelector,
+            IApplicationPayloadDispatcher dispatcher,
+            IPeerRegistry? peerRegistry,
+            IFailureDetector? failureDetector)
         {
             TransportRouter = transportRouter;
             PeerSelector = peerSelector;
             Dispatcher = dispatcher;
+            PeerRegistry = peerRegistry;
+            FailureDetector = failureDetector;
         }
 
         public void Dispose()

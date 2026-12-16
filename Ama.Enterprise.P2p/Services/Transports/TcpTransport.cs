@@ -6,7 +6,6 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
 using System.IO;
-using System.Linq;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
@@ -25,7 +24,6 @@ public sealed class TcpTransport : ITransport, IDisposable
 
     private readonly string meshId;
     private readonly IMeshWireEncoder wireEncoder;
-    private readonly IPeerRegistry peerRegistry;
     private readonly ILogger<TcpTransport> logger;
     private readonly IOptionsMonitor<TcpTransportOptions>? optionsMonitor;
 
@@ -39,30 +37,27 @@ public sealed class TcpTransport : ITransport, IDisposable
     public TcpTransport(
         string meshId,
         IMeshWireEncoder wireEncoder,
-        IPeerRegistry peerRegistry,
         ILogger<TcpTransport> logger,
         IMeterFactory? meterFactory = null,
         IOptionsMonitor<TcpTransportOptions>? optionsMonitor = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
         ArgumentNullException.ThrowIfNull(wireEncoder);
-        ArgumentNullException.ThrowIfNull(peerRegistry);
         ArgumentNullException.ThrowIfNull(logger);
 
         this.meshId = meshId;
         this.wireEncoder = wireEncoder;
-        this.peerRegistry = peerRegistry;
         this.logger = logger;
         this.optionsMonitor = optionsMonitor;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.TcpTransport") ?? new Meter("Ama.Enterprise.P2p.TcpTransport");
         this.messagesSentCounter = this.meter.CreateCounter<long>(
-            "p2p.transport.tcp.messages_sent", 
-            "messages", 
+            "p2p.transport.tcp.messages_sent",
+            "messages",
             "Total messages sent via TCP transport");
         this.payloadBytesHistogram = this.meter.CreateHistogram<long>(
-            "p2p.transport.tcp.payload_bytes", 
-            "bytes", 
+            "p2p.transport.tcp.payload_bytes",
+            "bytes",
             "Size of outbound TCP payload in bytes");
     }
 
@@ -105,6 +100,8 @@ public sealed class TcpTransport : ITransport, IDisposable
         var configuredTimeout = optionsMonitor?.Get(meshId).SendTimeout ?? DefaultSendTimeout;
         var effectiveTimeout = configuredTimeout > TimeSpan.Zero ? configuredTimeout : DefaultSendTimeout;
 
+        var payload = wireEncoder.Encode(message);
+
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(effectiveTimeout);
 
@@ -113,41 +110,105 @@ public sealed class TcpTransport : ITransport, IDisposable
         {
             await endpointLock.WaitAsync(cts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
-            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
-            throw;
+            throw new TimeoutException(
+                $"[{meshId}] Timed out after {effectiveTimeout.TotalMilliseconds:F0}ms waiting to send via TCP to {tcpEndpoint.Host}:{tcpEndpoint.Port}.",
+                ex);
         }
 
+        byte[] frameBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent(4 + payload.Length);
         try
         {
-            if (!activeConnections.TryGetValue(tcpEndpoint, out var connection))
+            BinaryPrimitives.WriteInt32LittleEndian(frameBuffer.AsSpan(0, 4), payload.Length);
+            payload.AsSpan().CopyTo(frameBuffer.AsSpan(4, payload.Length));
+
+            var maxAttempts = activeConnections.ContainsKey(tcpEndpoint) ? 2 : 1;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                var client = new TcpClient
+                var reusedConnection = activeConnections.TryGetValue(tcpEndpoint, out var connection);
+                try
                 {
-                    NoDelay = true
-                };
-                client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-                
-                await client.ConnectAsync(tcpEndpoint.Host, tcpEndpoint.Port, cts.Token).ConfigureAwait(false);
-                
-                connection = new ConnectionState(client);
-                activeConnections[tcpEndpoint] = connection;
-            }
+                    if (!reusedConnection || connection is null)
+                    {
+                        var client = new TcpClient
+                        {
+                            NoDelay = true
+                        };
+                        client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
 
-            var payload = wireEncoder.Encode(message);
+                        try
+                        {
+                            await client.ConnectAsync(tcpEndpoint.Host, tcpEndpoint.Port, cts.Token).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            client.Dispose();
+                            throw;
+                        }
 
-            byte[] frameBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent(4 + payload.Length);
-            try
-            {
-                BinaryPrimitives.WriteInt32LittleEndian(frameBuffer.AsSpan(0, 4), payload.Length);
-                payload.AsSpan().CopyTo(frameBuffer.AsSpan(4, payload.Length));
+                        connection = new ConnectionState(client);
+                        activeConnections[tcpEndpoint] = connection;
+                    }
 
-                await connection.Stream.WriteAsync(frameBuffer.AsMemory(0, 4 + payload.Length), cts.Token).ConfigureAwait(false);
-            }
-            finally
-            {
-                System.Buffers.ArrayPool<byte>.Shared.Return(frameBuffer);
+                    await connection.Stream.WriteAsync(frameBuffer.AsMemory(0, 4 + payload.Length), cts.Token).ConfigureAwait(false);
+                    break;
+                }
+                catch (Exception ex) when (ex is SocketException or IOException or ObjectDisposedException &&
+                                           reusedConnection &&
+                                           attempt < maxAttempts &&
+                                           !cts.Token.IsCancellationRequested)
+                {
+                    if (activeConnections.TryRemove(tcpEndpoint, out var staleConnection))
+                    {
+                        staleConnection.Dispose();
+                    }
+
+                    logger.LogDebug(
+                        ex,
+                        "[{MeshId}] Stale cached TCP connection to {Host}:{Port} failed. Retrying once with a fresh connection.",
+                        meshId,
+                        tcpEndpoint.Host,
+                        tcpEndpoint.Port);
+                }
+                catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    if (activeConnections.TryRemove(tcpEndpoint, out var timedOutConnection))
+                    {
+                        timedOutConnection.Dispose();
+                    }
+
+                    logger.LogWarning(
+                        ex,
+                        "[{MeshId}] TCP transport send to {Host}:{Port} timed out after {TimeoutMs}ms.",
+                        meshId,
+                        tcpEndpoint.Host,
+                        tcpEndpoint.Port,
+                        effectiveTimeout.TotalMilliseconds);
+
+                    throw new TimeoutException(
+                        $"[{meshId}] TCP transport send to {tcpEndpoint.Host}:{tcpEndpoint.Port} timed out after {effectiveTimeout.TotalMilliseconds:F0}ms.",
+                        ex);
+                }
+                catch (OperationCanceledException)
+                {
+                    if (activeConnections.TryRemove(tcpEndpoint, out var canceledConnection))
+                    {
+                        canceledConnection.Dispose();
+                    }
+
+                    throw;
+                }
+                catch (Exception ex) when (ex is SocketException or IOException or TimeoutException or ObjectDisposedException)
+                {
+                    if (activeConnections.TryRemove(tcpEndpoint, out var brokenConnection))
+                    {
+                        brokenConnection.Dispose();
+                    }
+
+                    logger.LogWarning(ex, "[{MeshId}] TCP transport failure when communicating with {Host}:{Port}.", meshId, tcpEndpoint.Host, tcpEndpoint.Port);
+                    throw;
+                }
             }
 
             var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
@@ -156,19 +217,9 @@ public sealed class TcpTransport : ITransport, IDisposable
 
             logger.LogTrace("[{MeshId}] Successfully dispatched {Bytes} bytes via TCP to {Host}:{Port}", meshId, payload.Length, tcpEndpoint.Host, tcpEndpoint.Port);
         }
-        catch (Exception ex) when (ex is SocketException or IOException or TimeoutException or OperationCanceledException or ObjectDisposedException)
-        {
-            if (activeConnections.TryRemove(tcpEndpoint, out var brokenConnection))
-            {
-                brokenConnection.Dispose();
-            }
-
-            logger.LogWarning(ex, "[{MeshId}] TCP transport failure when communicating with {Host}:{Port}. Removing dead peer structurally.", meshId, tcpEndpoint.Host, tcpEndpoint.Port);
-            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
-            throw;
-        }
         finally
         {
+            System.Buffers.ArrayPool<byte>.Shared.Return(frameBuffer);
             endpointLock.Release();
         }
     }
@@ -189,19 +240,6 @@ public sealed class TcpTransport : ITransport, IDisposable
         endpointLocks.Clear();
 
         meter.Dispose();
-    }
-
-    private async Task RemoveDeadPeerAsync(PeerEndpoint endpoint)
-    {
-        var allPeers = await peerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
-        foreach (var peer in allPeers)
-        {
-            if (peer.Id.Value != Guid.Empty && Equals(peer.Endpoint, endpoint))
-            {
-                logger.LogInformation("[{MeshId}] Automatically removing unreachable TCP peer {PeerId}.", meshId, peer.Id);
-                await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
-            }
-        }
     }
 
     private sealed class ConnectionState : IDisposable

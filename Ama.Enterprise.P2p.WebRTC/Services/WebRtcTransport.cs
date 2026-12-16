@@ -22,7 +22,6 @@ public sealed class WebRtcTransport : ITransport, IDisposable
     private readonly IWebRtcConnectionManager connectionManager;
     private readonly IMeshWireEncoder wireEncoder;
     private readonly ILogger<WebRtcTransport> logger;
-    private readonly IPeerRegistry? peerRegistry;
     private readonly IOptionsMonitor<WebRtcOptions>? optionsMonitor;
     
     private readonly Meter meter;
@@ -35,7 +34,6 @@ public sealed class WebRtcTransport : ITransport, IDisposable
         IMeshWireEncoder wireEncoder,
         ILogger<WebRtcTransport> logger,
         IMeterFactory? meterFactory = null,
-        IPeerRegistry? peerRegistry = null,
         IOptionsMonitor<WebRtcOptions>? optionsMonitor = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
@@ -47,7 +45,6 @@ public sealed class WebRtcTransport : ITransport, IDisposable
         this.connectionManager = connectionManager;
         this.wireEncoder = wireEncoder;
         this.logger = logger;
-        this.peerRegistry = peerRegistry;
         this.optionsMonitor = optionsMonitor;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.WebRtcTransport") ?? new Meter("Ama.Enterprise.P2p.WebRtcTransport");
@@ -98,10 +95,20 @@ public sealed class WebRtcTransport : ITransport, IDisposable
         {
             await connectionManager.SendMessageAsync(webrtcEndpoint.ConnectionId, payload, cts.Token).ConfigureAwait(false);
         }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "[{MeshId}] WebRTC transport send over connection {ConnectionId} timed out after {TimeoutMs}ms.", meshId, webrtcEndpoint.ConnectionId, effectiveTimeout.TotalMilliseconds);
+            throw new TimeoutException(
+                $"[{meshId}] WebRTC transport send over connection {webrtcEndpoint.ConnectionId} timed out after {effectiveTimeout.TotalMilliseconds:F0}ms.",
+                ex);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "[{MeshId}] WebRTC transport failure when sending over connection {ConnectionId}. Evicting peer from registry.", meshId, webrtcEndpoint.ConnectionId);
-            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
+            logger.LogWarning(ex, "[{MeshId}] WebRTC transport failure when sending over connection {ConnectionId}.", meshId, webrtcEndpoint.ConnectionId);
             throw;
         }
     }
@@ -110,23 +117,5 @@ public sealed class WebRtcTransport : ITransport, IDisposable
     public void Dispose()
     {
         meter.Dispose();
-    }
-
-    private async Task RemoveDeadPeerAsync(PeerEndpoint endpoint)
-    {
-        if (peerRegistry is null)
-        {
-            return;
-        }
-
-        var allPeers = await peerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
-        foreach (var peer in allPeers)
-        {
-            if (peer.Id.Value != Guid.Empty && Equals(peer.Endpoint, endpoint))
-            {
-                logger.LogInformation("[{MeshId}] Automatically removing unreachable WebRTC peer {PeerId}.", meshId, peer.Id);
-                await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
-            }
-        }
     }
 }

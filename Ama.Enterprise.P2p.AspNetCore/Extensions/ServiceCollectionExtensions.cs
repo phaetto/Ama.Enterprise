@@ -119,8 +119,8 @@ public static class ServiceCollectionExtensions
                 sp.GetRequiredService<IOptionsMonitor<AspNetCoreTransportOptions>>(),
                 sp.GetRequiredService<IHttpClientFactory>(),
                 sp.GetRequiredKeyedService<IMeshWireEncoder>(key),
-                sp.GetRequiredService<IPeerRegistry>(),
-                sp.GetRequiredService<ILogger<AspNetCoreTransport>>()));
+                sp.GetRequiredService<ILogger<AspNetCoreTransport>>(),
+                sp.GetService<System.Diagnostics.Metrics.IMeterFactory>()));
 
         builder.Services.AddKeyedSingleton<ITransportListener>(builder.MeshId, (sp, key) =>
             new AspNetCoreTransportListener(

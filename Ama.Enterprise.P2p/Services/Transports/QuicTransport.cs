@@ -6,7 +6,6 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
 using System.IO;
-using System.Linq;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -24,10 +23,11 @@ using Microsoft.Extensions.Options;
 /// </summary>
 public sealed class QuicTransport : ITransport, IDisposable
 {
+    private static readonly TimeSpan DefaultSendTimeout = TimeSpan.FromSeconds(5);
+
     private readonly string meshId;
     private readonly IOptionsMonitor<QuicTransportOptions> optionsMonitor;
     private readonly IMeshWireEncoder wireEncoder;
-    private readonly IPeerRegistry peerRegistry;
     private readonly ILogger<QuicTransport> logger;
 
     private readonly Meter meter;
@@ -41,30 +41,27 @@ public sealed class QuicTransport : ITransport, IDisposable
         string meshId,
         IOptionsMonitor<QuicTransportOptions> optionsMonitor,
         IMeshWireEncoder wireEncoder,
-        IPeerRegistry peerRegistry,
         ILogger<QuicTransport> logger,
         IMeterFactory? meterFactory = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
         ArgumentNullException.ThrowIfNull(optionsMonitor);
         ArgumentNullException.ThrowIfNull(wireEncoder);
-        ArgumentNullException.ThrowIfNull(peerRegistry);
         ArgumentNullException.ThrowIfNull(logger);
 
         this.meshId = meshId;
         this.optionsMonitor = optionsMonitor;
         this.wireEncoder = wireEncoder;
-        this.peerRegistry = peerRegistry;
         this.logger = logger;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.QuicTransport") ?? new Meter("Ama.Enterprise.P2p.QuicTransport");
         this.messagesSentCounter = this.meter.CreateCounter<long>(
-            "p2p.transport.quic.messages_sent", 
-            "messages", 
+            "p2p.transport.quic.messages_sent",
+            "messages",
             "Total messages sent via QUIC transport");
         this.payloadBytesHistogram = this.meter.CreateHistogram<long>(
-            "p2p.transport.quic.payload_bytes", 
-            "bytes", 
+            "p2p.transport.quic.payload_bytes",
+            "bytes",
             "Size of outbound QUIC payload in bytes");
     }
 
@@ -111,62 +108,89 @@ public sealed class QuicTransport : ITransport, IDisposable
         cancellationToken.ThrowIfCancellationRequested();
 
         var options = optionsMonitor.Get(meshId);
-        var effectiveTimeout = options.SendTimeout > TimeSpan.Zero ? options.SendTimeout : TimeSpan.FromSeconds(5);
+        var effectiveTimeout = options.SendTimeout > TimeSpan.Zero ? options.SendTimeout : DefaultSendTimeout;
+
+        var payload = wireEncoder.Encode(message);
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(effectiveTimeout);
 
-        var endpointLock = endpointLocks.GetOrAdd(quicEndpoint, _ => new SemaphoreSlim(1, 1));
+        byte[] lengthBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent(4);
         try
         {
-            await endpointLock.WaitAsync(cts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
-            throw;
-        }
+            BinaryPrimitives.WriteInt32LittleEndian(lengthBuffer.AsSpan(0, 4), payload.Length);
 
-        try
-        {
-            if (!activeConnections.TryGetValue(quicEndpoint, out var connection))
+            var maxAttempts = activeConnections.ContainsKey(quicEndpoint) ? 2 : 1;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                var clientOptions = new QuicClientConnectionOptions
+                QuicConnectionLease lease;
+                try
                 {
-                    RemoteEndPoint = new DnsEndPoint(quicEndpoint.Host, quicEndpoint.Port),
-                    DefaultStreamErrorCode = 0x01,
-                    DefaultCloseErrorCode = 0x02,
-                    MaxInboundUnidirectionalStreams = 100,
-                    MaxInboundBidirectionalStreams = 10,
-                    ClientAuthenticationOptions = new SslClientAuthenticationOptions
-                    {
-                        ApplicationProtocols = new List<SslApplicationProtocol> { new SslApplicationProtocol(options.AlpnProtocol) },
-                        RemoteCertificateValidationCallback = options.RemoteCertificateValidationCallback
-                    }
-                };
+                    lease = await GetOrConnectAsync(quicEndpoint, options, effectiveTimeout, cts.Token, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "[{MeshId}] QUIC connect to {Host}:{Port} timed out after {TimeoutMs}ms.",
+                        meshId,
+                        quicEndpoint.Host,
+                        quicEndpoint.Port,
+                        effectiveTimeout.TotalMilliseconds);
 
-                connection = await QuicConnection.ConnectAsync(clientOptions, cts.Token).ConfigureAwait(false);
-                activeConnections[quicEndpoint] = connection;
-            }
+                    throw new TimeoutException(
+                        $"[{meshId}] QUIC connect to {quicEndpoint.Host}:{quicEndpoint.Port} timed out after {effectiveTimeout.TotalMilliseconds:F0}ms.",
+                        ex);
+                }
 
-            var payload = wireEncoder.Encode(message);
-            
-            byte[] lengthBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent(4);
-            try
-            {
-                BinaryPrimitives.WriteInt32LittleEndian(lengthBuffer.AsSpan(0, 4), payload.Length);
+                try
+                {
+                    // QUIC opens an independent unidirectional stream per payload without holding the connection lock,
+                    // preserving native stream multiplexing and preventing head-of-line blocking.
+                    await using var stream = await lease.Connection.OpenOutboundStreamAsync(QuicStreamType.Unidirectional, cts.Token).ConfigureAwait(false);
 
-                // QUIC takes advantage of opening a distinct unidirectional stream per payload 
-                // circumventing TCP head-of-line blocking inherently.
-                await using var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Unidirectional, cts.Token).ConfigureAwait(false);
+                    await stream.WriteAsync(lengthBuffer.AsMemory(0, 4), cts.Token).ConfigureAwait(false);
+                    await stream.WriteAsync(payload, cts.Token).ConfigureAwait(false);
+                    stream.CompleteWrites();
+                    break;
+                }
+                catch (Exception ex) when (ex is QuicException or SocketException or IOException or ObjectDisposedException &&
+                                           lease.Reused &&
+                                           attempt < maxAttempts &&
+                                           !cts.Token.IsCancellationRequested)
+                {
+                    await RemoveAndDisposeConnectionAsync(quicEndpoint, lease.Connection).ConfigureAwait(false);
+                    logger.LogDebug(
+                        ex,
+                        "[{MeshId}] Stale cached QUIC connection to {Host}:{Port} failed. Retrying once with a fresh connection.",
+                        meshId,
+                        quicEndpoint.Host,
+                        quicEndpoint.Port);
+                }
+                catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "[{MeshId}] QUIC transport send to {Host}:{Port} timed out after {TimeoutMs}ms.",
+                        meshId,
+                        quicEndpoint.Host,
+                        quicEndpoint.Port,
+                        effectiveTimeout.TotalMilliseconds);
 
-                await stream.WriteAsync(lengthBuffer.AsMemory(0, 4), cts.Token).ConfigureAwait(false);
-                await stream.WriteAsync(payload, cts.Token).ConfigureAwait(false);
-                stream.CompleteWrites(); // Signal EOF for this explicit payload stream
-            }
-            finally
-            {
-                System.Buffers.ArrayPool<byte>.Shared.Return(lengthBuffer);
+                    throw new TimeoutException(
+                        $"[{meshId}] QUIC transport send to {quicEndpoint.Host}:{quicEndpoint.Port} timed out after {effectiveTimeout.TotalMilliseconds:F0}ms.",
+                        ex);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is QuicException or SocketException or IOException or TimeoutException or ObjectDisposedException)
+                {
+                    await RemoveAndDisposeConnectionAsync(quicEndpoint, lease.Connection).ConfigureAwait(false);
+                    logger.LogWarning(ex, "[{MeshId}] QUIC transport failure when communicating with {Host}:{Port}.", meshId, quicEndpoint.Host, quicEndpoint.Port);
+                    throw;
+                }
             }
 
             var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
@@ -175,20 +199,9 @@ public sealed class QuicTransport : ITransport, IDisposable
 
             logger.LogTrace("[{MeshId}] Successfully dispatched {Bytes} bytes via multiplexed QUIC to {Host}:{Port}", meshId, payload.Length, quicEndpoint.Host, quicEndpoint.Port);
         }
-        catch (Exception ex) when (ex is QuicException or SocketException or IOException or TimeoutException or OperationCanceledException or ObjectDisposedException)
-        {
-            if (activeConnections.TryRemove(quicEndpoint, out var brokenConnection))
-            {
-                await brokenConnection.DisposeAsync().ConfigureAwait(false);
-            }
-
-            logger.LogWarning(ex, "[{MeshId}] QUIC transport failure when communicating with {Host}:{Port}. Removing dead peer structurally.", meshId, quicEndpoint.Host, quicEndpoint.Port);
-            await RemoveDeadPeerAsync(endpoint).ConfigureAwait(false);
-            throw;
-        }
         finally
         {
-            endpointLock.Release();
+            System.Buffers.ArrayPool<byte>.Shared.Return(lengthBuffer);
         }
     }
 
@@ -210,16 +223,74 @@ public sealed class QuicTransport : ITransport, IDisposable
         meter.Dispose();
     }
 
-    private async Task RemoveDeadPeerAsync(PeerEndpoint endpoint)
+    private async Task<QuicConnectionLease> GetOrConnectAsync(
+        QuicPeerEndpoint quicEndpoint,
+        QuicTransportOptions options,
+        TimeSpan effectiveTimeout,
+        CancellationToken effectiveToken,
+        CancellationToken callerToken)
     {
-        var allPeers = await peerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
-        foreach (var peer in allPeers)
+        if (activeConnections.TryGetValue(quicEndpoint, out var existing))
         {
-            if (peer.Id.Value != Guid.Empty && Equals(peer.Endpoint, endpoint))
+            return new QuicConnectionLease(existing, true);
+        }
+
+        var endpointLock = endpointLocks.GetOrAdd(quicEndpoint, _ => new SemaphoreSlim(1, 1));
+        try
+        {
+            await endpointLock.WaitAsync(effectiveToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!callerToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"[{meshId}] Timed out after {effectiveTimeout.TotalMilliseconds:F0}ms waiting to connect via QUIC to {quicEndpoint.Host}:{quicEndpoint.Port}.",
+                ex);
+        }
+
+        try
+        {
+            if (activeConnections.TryGetValue(quicEndpoint, out existing))
             {
-                logger.LogInformation("[{MeshId}] Automatically removing unreachable QUIC peer {PeerId}.", meshId, peer.Id);
-                await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
+                return new QuicConnectionLease(existing, true);
+            }
+
+            var clientOptions = new QuicClientConnectionOptions
+            {
+                RemoteEndPoint = new DnsEndPoint(quicEndpoint.Host, quicEndpoint.Port),
+                DefaultStreamErrorCode = 0x01,
+                DefaultCloseErrorCode = 0x02,
+                MaxInboundUnidirectionalStreams = 100,
+                MaxInboundBidirectionalStreams = 10,
+                ClientAuthenticationOptions = new SslClientAuthenticationOptions
+                {
+                    ApplicationProtocols = new List<SslApplicationProtocol> { new SslApplicationProtocol(options.AlpnProtocol) },
+                    RemoteCertificateValidationCallback = options.RemoteCertificateValidationCallback
+                }
+            };
+
+            var connection = await QuicConnection.ConnectAsync(clientOptions, effectiveToken).ConfigureAwait(false);
+            activeConnections[quicEndpoint] = connection;
+            return new QuicConnectionLease(connection, false);
+        }
+        finally
+        {
+            endpointLock.Release();
+        }
+    }
+
+    private async Task RemoveAndDisposeConnectionAsync(QuicPeerEndpoint quicEndpoint, QuicConnection brokenConnection)
+    {
+        if (activeConnections.TryRemove(KeyValuePair.Create(quicEndpoint, brokenConnection)))
+        {
+            try
+            {
+                await brokenConnection.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
             }
         }
     }
+
+    private readonly record struct QuicConnectionLease(QuicConnection Connection, bool Reused);
 }

@@ -13,7 +13,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Implementation of <see cref="IDirectMessageSender"/> providing targeted point-to-point delivery with active-peer preference and automatic dead-peer eviction on send failure.
+/// Implementation of <see cref="IDirectMessageSender"/> providing targeted point-to-point delivery with active-peer preference and failure-detector-backed health reporting.
 /// </summary>
 public sealed class DirectMessageSender : IDirectMessageSender, IDisposable
 {
@@ -162,25 +162,79 @@ public sealed class DirectMessageSender : IDirectMessageSender, IDisposable
         try
         {
             await router.SendAsync(peer.Endpoint, message, cancellationToken).ConfigureAwait(false);
+
+            var failureDetector = serviceProvider.GetKeyedService<IFailureDetector>(meshId);
+            if (failureDetector is not null)
+            {
+                await failureDetector.RecordSendSuccessAsync(peer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (TimeoutException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
             logger.LogWarning(
                 ex,
-                "[{MeshId}] Direct point-to-point delivery to peer {TargetPeerId} failed. Evicting unreachable peer from registry.",
+                "[{MeshId}] Direct point-to-point delivery to peer {TargetPeerId} failed. Reporting send failure to failure detector.",
                 meshId,
                 peer.Id.Value);
 
-            try
+            await ReportSendFailureAsync(registry, meshId, peer).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async Task ReportSendFailureAsync(IPeerRegistry registry, string meshId, PeerNode peer)
+    {
+        try
+        {
+            var failureDetector = serviceProvider.GetKeyedService<IFailureDetector>(meshId);
+            if (failureDetector is null)
             {
-                await registry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception removeEx)
-            {
-                logger.LogDebug(removeEx, "[{MeshId}] Failed to remove unreachable peer {TargetPeerId} after direct send error.", meshId, peer.Id.Value);
+                if (registry is InMemoryPeerRegistry inMemoryRegistry)
+                {
+                    await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                {
+                    await registry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+
+                return;
             }
 
-            throw;
+            var status = await failureDetector.RecordSendFailureAsync(peer.Id, CancellationToken.None).ConfigureAwait(false);
+            if (status == PeerStatus.Dead)
+            {
+                if (failureDetector is TimeBasedFailureDetector timeBasedDetector)
+                {
+                    timeBasedDetector.ForgetPeer(peer.Id);
+                }
+
+                logger.LogInformation("[{MeshId}] Peer {TargetPeerId} confirmed Dead by failure detector. Removing from registry.", meshId, peer.Id.Value);
+                await registry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+            else if (status == PeerStatus.Suspect)
+            {
+                if (registry is InMemoryPeerRegistry inMemoryRegistry)
+                {
+                    await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                {
+                    await registry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception reportEx)
+        {
+            logger.LogDebug(reportEx, "[{MeshId}] Failed to report direct send error for peer {TargetPeerId}.", meshId, peer.Id.Value);
         }
     }
 }

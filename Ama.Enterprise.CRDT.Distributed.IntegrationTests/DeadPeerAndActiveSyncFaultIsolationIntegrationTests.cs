@@ -167,36 +167,57 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         node3State.Entries.ShouldContainKeyAndValue("K1", "DeliveredDespiteHangingPeer");
         healthyDeliveryMs.ShouldBeLessThan(220, "Parallel dispatch should deliver to healthy peers without head-of-line blocking on the hanging peer.");
 
-        // Wait for CrdtPatchBroadcaster's 250ms per-peer timeout to finish and evict Dead Peer 2
+        // Wait for CrdtPatchBroadcaster's 250ms per-peer timeout to finish; Failure #1 is absorbed as transient (no topology storm!)
         await FlushPatchObserversAsync(node1);
+        var activeAfterFirstFailure = (await node1.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None)).ToList();
+        activeAfterFirstFailure.Select(p => p.Id).ShouldContain(node2.PeerId);
 
-        // Assert 1 - Dead Peer 2 is removed from IPeerRegistry and unmapped from ClusterStateTracker,
-        // while preserving Replica-2's historical DVV state in ClusterStateTracker for GMVV safety!
-        var activePeersOnNode1 = (await node1.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None)).ToList();
-        activePeersOnNode1.Select(p => p.Id).ShouldNotContain(node2.PeerId);
-        activePeersOnNode1.Select(p => p.Id).ShouldContain(node3.PeerId);
-
-        node1.ClusterTracker.GetPeerIdByReplicaId("Replica-2").ShouldBeNull();
-        node1.ClusterTracker.GetReplicaIdByPeerId(node2.PeerId.Value.ToString()).ShouldBeNull();
-        node1.ClusterTracker.TryGetPeerState("Replica-2").ShouldNotBeNull();
-
-        var callsBeforeSecondWrite = Volatile.Read(ref deadPeerCalls);
-        callsBeforeSecondWrite.ShouldBeGreaterThanOrEqualTo(1);
-
-        // Act 2 - Subsequent Active Sync write must NOT call dead Peer 2 again
+        // Act 2 - Second consecutive write timeout transitions Dead Peer 2 to Suspect (isolating Active Sync without a shard rebalance storm)
         await node1.Orchestrator.ApplyIntentAsync<FaultIsolationDocState>(
             "doc-1",
-            new MapSetIntent("K2", "SecondWriteFast"),
+            new MapSetIntent("K2", "SecondWriteMarksSuspect"),
             nameof(FaultIsolationDocState.Entries),
             IntentDeliveryMode.Acknowledged,
             CancellationToken.None);
         await FlushPatchObserversAsync(node1);
         await node3.Orchestrator.FlushAsync(CancellationToken.None);
 
-        // Assert 2 - Dead Peer 2 was not called again, and Healthy Peer 3 received K2
-        Volatile.Read(ref deadPeerCalls).ShouldBe(callsBeforeSecondWrite);
+        // Assert 1 - Dead Peer 2 is now Suspect (excluded from Active Sync) while ClusterTracker retains its mapping & DVV
+        var activePeersOnNode1 = (await node1.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None)).ToList();
+        activePeersOnNode1.Select(p => p.Id).ShouldNotContain(node2.PeerId);
+        activePeersOnNode1.Select(p => p.Id).ShouldContain(node3.PeerId);
+        var suspectPeersOnNode1 = (await node1.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Suspect, CancellationToken.None)).ToList();
+        suspectPeersOnNode1.Select(p => p.Id).ShouldContain(node2.PeerId);
+        node1.ClusterTracker.GetPeerIdByReplicaId("Replica-2").ShouldBe(node2.PeerId.Value.ToString());
+        node1.ClusterTracker.TryGetPeerState("Replica-2").ShouldNotBeNull();
+
+        var callsBeforeThirdWrite = Volatile.Read(ref deadPeerCalls);
+        callsBeforeThirdWrite.ShouldBe(2);
+
+        // Act 3 - Subsequent Active Sync write must NOT call Suspect Peer 2 again
+        await node1.Orchestrator.ApplyIntentAsync<FaultIsolationDocState>(
+            "doc-1",
+            new MapSetIntent("K3", "ThirdWriteFast"),
+            nameof(FaultIsolationDocState.Entries),
+            IntentDeliveryMode.Acknowledged,
+            CancellationToken.None);
+        await FlushPatchObserversAsync(node1);
+        await node3.Orchestrator.FlushAsync(CancellationToken.None);
+
+        // Assert 2 - Suspect Peer 2 was not called again, and Healthy Peer 3 received K3
+        Volatile.Read(ref deadPeerCalls).ShouldBe(callsBeforeThirdWrite);
         var updatedNode3State = await node3.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("doc-1", CancellationToken.None);
-        updatedNode3State.Entries.ShouldContainKeyAndValue("K2", "SecondWriteFast");
+        updatedNode3State.Entries.ShouldContainKeyAndValue("K3", "ThirdWriteFast");
+
+        // Act 4 - Once failure detector confirms death (3rd consecutive failure), Peer 2 is evicted and unmapped while preserving DVV for GMVV
+        var detector = node1.ServiceProvider.GetRequiredKeyedService<IFailureDetector>(MeshId);
+        (await detector.RecordSendFailureAsync(node2.PeerId, CancellationToken.None)).ShouldBe(PeerStatus.Dead);
+        await node1.PeerRegistry.RemovePeerAsync(MeshId, node2.PeerId, CancellationToken.None);
+
+        (await node1.PeerRegistry.GetAllPeersAsync(MeshId, CancellationToken.None)).Select(p => p.Id).ShouldNotContain(node2.PeerId);
+        node1.ClusterTracker.GetPeerIdByReplicaId("Replica-2").ShouldBeNull();
+        node1.ClusterTracker.GetReplicaIdByPeerId(node2.PeerId.Value.ToString()).ShouldBeNull();
+        node1.ClusterTracker.TryGetPeerState("Replica-2").ShouldNotBeNull();
     }
 
     [IntegrationFact]
@@ -313,35 +334,69 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         var healthyElapsedMs = sw.ElapsedMilliseconds;
         healthyElapsedMs.ShouldBeLessThan(180, "Healthy peer delivery should not wait for the 200ms timeout on the hanging peer.");
 
-        // Wait for the 200ms timeout + eviction on Dead Peer 2 to complete
+        // Failure #1 is absorbed as transient - peer remains Active
         await FlushPatchObserversAsync(node1);
         await node3.Orchestrator.FlushAsync(CancellationToken.None);
+        (await node1.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None))
+            .Select(p => p.Id)
+            .ShouldContain(node2.PeerId);
 
-        // Assert 1 - Dead Peer 2 was evicted from IPeerRegistry and unmapped in ClusterTracker even though cancellationToken was canceled!
-        var remainingPeers = (await node1.PeerRegistry.GetAllPeersAsync(MeshId, CancellationToken.None)).ToList();
-        remainingPeers.Select(p => p.Id).ShouldNotContain(node2.PeerId);
-        remainingPeers.Select(p => p.Id).ShouldContain(node3.PeerId);
-        node1.ClusterTracker.GetPeerIdByReplicaId("RealSender-Replica-2").ShouldBeNull();
-
-        var node3Data = await node3.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("timeout-cancel-doc", CancellationToken.None);
-        node3Data.Entries.ShouldContainKeyAndValue("TimeoutKey", "HealthyPeerNotBlocked");
-
-        var callsAfterFirstWrite = Volatile.Read(ref deadTransportCalls);
-        callsAfterFirstWrite.ShouldBe(1);
-
-        // Act 2 - Second Active Sync write must skip evicted Dead Peer 2 completely
+        // Act 2 - Failure #2 transitions hanging Peer 2 to Suspect so Active Sync stops blocking on it
         await node1.Orchestrator.ApplyIntentAsync<FaultIsolationDocState>(
             "timeout-cancel-doc",
-            new MapSetIntent("SecondKey", "NoDeadPeerRetry"),
+            new MapSetIntent("SecondKey", "MarksHangingPeerSuspect"),
             nameof(FaultIsolationDocState.Entries),
             IntentDeliveryMode.Acknowledged,
             CancellationToken.None);
         await FlushPatchObserversAsync(node1);
         await node3.Orchestrator.FlushAsync(CancellationToken.None);
 
-        Volatile.Read(ref deadTransportCalls).ShouldBe(1);
+        (await node1.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None))
+            .Select(p => p.Id)
+            .ShouldNotContain(node2.PeerId);
+        (await node1.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Suspect, CancellationToken.None))
+            .Select(p => p.Id)
+            .ShouldContain(node2.PeerId);
+
+        var node3Data = await node3.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("timeout-cancel-doc", CancellationToken.None);
+        node3Data.Entries.ShouldContainKeyAndValue("TimeoutKey", "HealthyPeerNotBlocked");
+        node3Data.Entries.ShouldContainKeyAndValue("SecondKey", "MarksHangingPeerSuspect");
+
+        var callsAfterSuspect = Volatile.Read(ref deadTransportCalls);
+        callsAfterSuspect.ShouldBe(2);
+
+        // Act 3 - Third Active Sync write must skip Suspect Peer 2 completely
+        await node1.Orchestrator.ApplyIntentAsync<FaultIsolationDocState>(
+            "timeout-cancel-doc",
+            new MapSetIntent("ThirdKey", "NoSuspectPeerRetry"),
+            nameof(FaultIsolationDocState.Entries),
+            IntentDeliveryMode.Acknowledged,
+            CancellationToken.None);
+        await FlushPatchObserversAsync(node1);
+        await node3.Orchestrator.FlushAsync(CancellationToken.None);
+
+        Volatile.Read(ref deadTransportCalls).ShouldBe(2);
         var updatedNode3Data = await node3.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("timeout-cancel-doc", CancellationToken.None);
-        updatedNode3Data.Entries.ShouldContainKeyAndValue("SecondKey", "NoDeadPeerRetry");
+        updatedNode3Data.Entries.ShouldContainKeyAndValue("ThirdKey", "NoSuspectPeerRetry");
+
+        // Act 4 - Direct probe through real DirectMessageSender fails (Failure #3 -> Dead) and evicts Peer 2 via CancellationToken.None
+        var directSender = node1.ServiceProvider.GetRequiredService<IDirectMessageSender>();
+        transportMock
+            .Setup(t => t.SendAsync(It.Is<PeerEndpoint>(e => e.Equals(deadEndpoint)), It.IsAny<IMeshMessage>(), It.IsAny<CancellationToken>()))
+            .Returns<PeerEndpoint, IMeshMessage, CancellationToken>((_, _, _) =>
+            {
+                using var expiredCts = new CancellationTokenSource();
+                expiredCts.Cancel();
+                return Task.FromException(new OperationCanceledException(expiredCts.Token));
+            });
+
+        await Should.ThrowAsync<OperationCanceledException>(async () =>
+            await directSender.SendDirectAsync(node2.PeerId, new byte[] { 1, 2, 3 }, CancellationToken.None));
+
+        var remainingPeers = (await node1.PeerRegistry.GetAllPeersAsync(MeshId, CancellationToken.None)).ToList();
+        remainingPeers.Select(p => p.Id).ShouldNotContain(node2.PeerId);
+        remainingPeers.Select(p => p.Id).ShouldContain(node3.PeerId);
+        node1.ClusterTracker.GetPeerIdByReplicaId("RealSender-Replica-2").ShouldBeNull();
     }
 
     [IntegrationFact]
@@ -489,6 +544,18 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         services.AddDistributedDocumentType<FaultIsolationDocState>(DocTypeAlias);
         services.AddDistributedCrdtReplica(replicaId, MeshId);
 
+        services.Configure<FailureDetectorOptions>(MeshId, fd =>
+        {
+            fd.HeartbeatInterval = TimeSpan.FromSeconds(60);
+            fd.ConsecutiveSendFailuresForSuspect = 2;
+            fd.ConsecutiveSendFailuresForDead = 3;
+        });
+        services.AddKeyedSingleton<IFailureDetector>(MeshId, (sp, key) =>
+            new TimeBasedFailureDetector(
+                (string)key!,
+                sp.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<FailureDetectorOptions>>(),
+                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<TimeBasedFailureDetector>>()));
+
         services.AddSingleton(senderMock.Object);
         services.AddSingleton(gossipMock.Object);
         services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
@@ -550,6 +617,18 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
 
         services.AddDistributedDocumentType<FaultIsolationDocState>(DocTypeAlias);
         services.AddDistributedCrdtReplica(replicaId, MeshId);
+
+        services.Configure<FailureDetectorOptions>(MeshId, fd =>
+        {
+            fd.HeartbeatInterval = TimeSpan.FromSeconds(60);
+            fd.ConsecutiveSendFailuresForSuspect = 2;
+            fd.ConsecutiveSendFailuresForDead = 3;
+        });
+        services.AddKeyedSingleton<IFailureDetector>(MeshId, (sp, key) =>
+            new TimeBasedFailureDetector(
+                (string)key!,
+                sp.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<FailureDetectorOptions>>(),
+                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<TimeBasedFailureDetector>>()));
 
         services.AddKeyedSingleton<ITransport>(MeshId, (_, _) => transport);
         services.AddKeyedSingleton<TransportRouter>(MeshId, (sp, key) => new TransportRouter(sp.GetKeyedServices<ITransport>(key)));

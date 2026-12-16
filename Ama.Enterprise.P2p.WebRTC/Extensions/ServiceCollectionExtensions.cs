@@ -97,7 +97,6 @@ public static class ServiceCollectionExtensions
                 sp.GetRequiredKeyedService<IMeshWireEncoder>(key),
                 sp.GetRequiredService<ILogger<WebRtcTransport>>(),
                 sp.GetService<System.Diagnostics.Metrics.IMeterFactory>(),
-                sp.GetRequiredService<IPeerRegistry>(),
                 sp.GetRequiredService<IOptionsMonitor<WebRtcOptions>>()));
 
         builder.Services.AddKeyedSingleton<ITransportListener>(builder.MeshId, (sp, key) =>

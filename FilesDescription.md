@@ -19,7 +19,7 @@
 | `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/ClusterTopologyObserverIntegrationTests.cs` | Wired `TopologyTestMeshFabric` transport registration after pre-join writes in `ShardedStabilizationSync_WhenDeferredByInboundBacklog_RequeuesPendingPeersAndSyncsOnceBacklogClears` and restricted `GossipMock.BroadcastAsync` in `TopologyTestMeshFabric` to active peers registered in `IPeerRegistry` so disconnected nodes do not receive pre-join gossip patches. |
 | `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/ConcurrencyIntegrationTests.cs` | Updated `MultiShardConcurrencyProvider` to return `Constants.SystemRegistryDocumentId` for `CrdtRegistryState` and `system-document-registry` operations so registry creations do not increment `stress-shard-0`'s version vector. |
 | `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/ConsistentHashShardDistributionManagerIntegrationTests.cs` | Added test verifying hot-path epoch caching avoids redundant `IPeerRegistry` scans and invalidates immediately when topology epochs change. |
-| `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/DeadPeerAndActiveSyncFaultIsolationIntegrationTests.cs` | Added real `DirectMessageSender` + `OperationCanceledException` timeout eviction test and live TCP `Suspect -> Active` heartbeat recovery mapping test. |
+| `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/DeadPeerAndActiveSyncFaultIsolationIntegrationTests.cs` | Updated fault isolation integration tests to verify transient failure absorption, `Suspect` isolation of hanging peers, and failure-detector-confirmed eviction. |
 | `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/DistributedCrdtOptionsPresetsTests.cs` | Added preset invariant and validator boundary assertions for `ActiveSyncMaxBatchSize`. |
 | `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/DocumentOrchestratorIntegrationTests.cs` | Added integration tests verifying fixed-window active sync throttling under sustained writes and immediate flushing when `ActiveSyncMaxBatchSize` is reached. |
 | `$/Ama.Enterprise.CRDT.Distributed.IntegrationTests/DocumentResidencyModeIntegrationTests.cs` | Added `EstimateMemoryFootprint_ShouldNeverUnpackOrTouchLruCache_AndShouldReflectCurrentInMemoryForm` verifying estimation never unpacks or touches the LRU cache and measures only the current in-memory form. |
@@ -109,7 +109,7 @@
 | `$/Ama.Enterprise.CRDT.Distributed/Models/CrdtShutdownFlushMode.cs` | Enum defining `JournalOnly`, `JournalAndCheckpoints`, and `FullSyncAndCheckpoint` shutdown persistence strategies. |
 | `$/Ama.Enterprise.CRDT.Distributed/Models/CrdtSnapshotDataDto.cs` | DTO representing a serialized snapshot payload, avoiding tuple usage across generic bounds. |
 | `$/Ama.Enterprise.CRDT.Distributed/Models/CrdtSnapshotMessage.cs` | Added optional `ShardDocumentIds` property to carry the sender's expected shard snapshot batch document keys. |
-| `$/Ama.Enterprise.CRDT.Distributed/Models/CrdtStateSyncMessage.cs` | Converted `CrdtStateSyncMessage` to a `sealed record` implementing `IExtensibleDistributedPayload` and `IEquatable<CrdtStateSyncMessage>`. |
+| `$/Ama.Enterprise.CRDT.Distributed/Models/CrdtStateSyncMessage.cs` | Added optional `RequestIdentityReply` flag so unmapped peers can explicitly request an identity reply on asymmetric reconnect or Suspect-to-Active recovery. |
 | `$/Ama.Enterprise.CRDT.Distributed/Models/DistributedCrdtOptions.cs` | Added `ActiveSyncMaxBatchSize` (default `250`) and updated `ActiveSyncDebounceMilliseconds` XmlDocs for fixed-window throttling. |
 | `$/Ama.Enterprise.CRDT.Distributed/Models/DistributedCrdtOptionsValidator.cs` | Added non-negative validation for `ActiveSyncMaxBatchSize`. |
 | `$/Ama.Enterprise.CRDT.Distributed/Models/DistributedCrdtP2pJsonContext.cs` | Added `[JsonSerializable]` attributes for `CrdtMapReduceRequestDto` and `CrdtMapReduceResponseDto`. |
@@ -124,9 +124,9 @@
 | `$/Ama.Enterprise.CRDT.Distributed/Models/ScopeAccessContext.cs` | Readonly record struct carrying `ScopeId`, `PeerNetworkId`, `MeshId`, and `MessageType` for `IScopeAccessPolicy` evaluations. |
 | `$/Ama.Enterprise.CRDT.Distributed/Models/SerializedDocumentCheckpointDto.cs` | Readonly record struct representing a pre-serialized CRDT document checkpoint payload for batch persistence. |
 | `$/Ama.Enterprise.CRDT.Distributed/Models/TrackedClusterPeerStateDto.cs` | Readonly record struct representing a tracked remote CRDT replica's active network peer ID (if connected) and shard version vector state for GMVV calculation. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/AntiEntropy/CrdtAntiEntropyCoordinator.cs` | Consumed paired unsolicited outbound identity announcement timestamps on incoming `CrdtSync` and distinguished reply dispatches so rapid `Suspect -> Active` status flaps within the echo-suppression window still receive immediate bidirectional replies without ping-pong loops. |
+| `$/Ama.Enterprise.CRDT.Distributed/Services/AntiEntropy/CrdtAntiEntropyCoordinator.cs` | Set `RequestIdentityReply` on outbound `CrdtStateSyncMessage` when the target peer has no local `ClusterTracker` mapping and implemented echo-suppression bypass for asymmetric identity replies. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/AntiEntropy/CrdtAntiEntropyService.cs` | Updated background loop to skip busy cycles and dynamically scale the delay interval based on estimated pending sync operations and channel queue depth. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/AntiEntropy/ICrdtAntiEntropyCoordinator.cs` | Added outbound peer identity announcement tracking methods to coordinate loop-free bidirectional topology announcement replies. |
+| `$/Ama.Enterprise.CRDT.Distributed/Services/AntiEntropy/ICrdtAntiEntropyCoordinator.cs` | Added `TryClaimTopologyAnnouncementReply` overload with `bypassEchoSuppression` to heal asymmetric peer mappings without echo loops. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/AntiEntropy/IShardVersionVectorManager.cs` | Exposed `SyncRoot` to synchronize external `ReplicaContext.ShardVersionVectors` mutations from `CrdtPatcher` and `CrdtApplicator` with `ShardVersionVectorManager` snapshots. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/AntiEntropy/ShardVersionVectorManager.cs` | Synchronized `CloneDvv` inside `MergeDvvIntoShard` and `RecordDocumentSnapshotMerge` under `SyncRoot`. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Commands/DocumentCommandPipeline.cs` | Implemented `IsCurrentThreadProcessingTarget(IDocumentCommandTarget)` delegating to the unified command stripe pool. |
@@ -185,10 +185,10 @@
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Observers/OrchestratorRegistryStateObserver.cs` | Observer implementation for `IDocumentStateObserver<CrdtRegistryState>` that triggers orchestrator topology re-evaluation when the system registry state changes. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Orchestration/CrdtRemoteProxyClient.cs` | Serialized demoted document snapshots once per document and dispatched snapshot transfers to target peers in parallel. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/Orchestration/ICrdtRemoteProxyClient.cs` | Interface for outbound P2P RPC forwarding of document reads, operation intents, patches, and demoted shard snapshots. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtP2pPayloadHandler.cs` | Parallelized multi-mesh patch relaying with per-peer timeout isolation and unreachable peer eviction. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtPatchBroadcaster.cs` | Parallelized outbound Active Sync direct patch dispatches with per-peer timeout isolation and automatic dead-peer eviction so hanging peers never stall healthy peers. |
+| `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtP2pPayloadHandler.cs` | Replaced direct peer removal on multi-mesh patch relay failure with `IFailureDetector`-backed suspicion/eviction reporting without double-counting `DirectMessageSender` failures. |
+| `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtPatchBroadcaster.cs` | Replaced direct peer removal on active sync failure with `IFailureDetector`-backed suspicion/eviction reporting without double-counting `DirectMessageSender` failures. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtRpcPayloadProcessor.cs` | Flushed target document and `IDocumentPatchObserver` instances before returning `CrdtIntentRes` for acknowledged remote intent RPCs so generated patches are dispatched to secondary shard replicas before acknowledging the write. |
-| `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtStateSyncPayloadProcessor.cs` | Cleared paired outbound identity announcement timestamps when `CrdtSync` responses send direct snapshots or patches instead of recording reply payloads as new unsolicited announcements. |
+| `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtStateSyncPayloadProcessor.cs` | Honored `CrdtStateSyncMessage.RequestIdentityReply` so already-converged peers reply with their replica identity when the sender lost its local mapping. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/CrdtTopologyObserver.cs` | Dispatched immediate join syncs for every newly joined peer and `Suspect -> Active` recovery, and re-queued backlog-deferred stabilized shard sync peers with a bounded max wait. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/ICrdtRpcPayloadProcessor.cs` | Interface for processing incoming P2P RPC request and response payloads for remote document reads, intent forwarding, and Map/Reduce batches. |
 | `$/Ama.Enterprise.CRDT.Distributed/Services/P2p/ICrdtStateSyncPayloadProcessor.cs` | Interface for processing incoming anti-entropy `CrdtSync` messages, evaluating causal journal requirements, and dispatching missing operations or snapshots. |
@@ -288,14 +288,14 @@
 | `$/Ama.Enterprise.P2p.AspNetCore/Ama.Enterprise.P2p.AspNetCore.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Extensions/AspNetCoreDiscoveryServiceCollectionExtensions.cs` | Injected `IPeerRegistry` into `AspNetCorePeerDiscovery` for bidirectional inbound peer registration. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Extensions/EndpointRouteBuilderExtensions.cs` | Refactored ASP.NET Core endpoint routing to use `RequestDelegate` handlers extracting routing context, resolving AOT serialization and trimming warnings. |
-| `$/Ama.Enterprise.P2p.AspNetCore/Extensions/ServiceCollectionExtensions.cs` | Removed implicit `IsEnabled` assignments mapping abstract generic pipeline dependencies. |
+| `$/Ama.Enterprise.P2p.AspNetCore/Extensions/ServiceCollectionExtensions.cs` | Removed `IPeerRegistry` injection from `AspNetCoreTransport` DI registration. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreHandshakeOptions.cs` | Added optional `AdvertisedAddress` and `AdvertisedHost` properties for advertising public HTTP/HTTPS handshake URLs. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreHostingMode.cs` | Determines whether the ASP.NET Core P2P transport relies on the host application's HTTP pipeline routed via MapP2pMeshEndpoints() or spins up an isolated Standalone Kestrel web server decoupled internally. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreJsonContext.cs` | Generates isolated interoperability processing structured models. Appended Kestrel bounds resolving AOT serialization bounds. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCorePeerEndpoint.cs` | Identifies and bridges standard inbound external mapping boundaries and routed ports. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/AspNetCoreTransportOptions.cs` | Added configurable `SendTimeout` (default 5 seconds) for outbound HTTP transport requests. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Models/HttpPayloadProcessResult.cs` | Enumeration identifying deterministic HTTP processing outcomes. Consolidated from removed Http.Core package. |
-| `$/Ama.Enterprise.P2p.AspNetCore/Services/AspNetCoreTransport.cs` | Applied configurable `SendTimeout` and used `CancellationToken.None` when evicting unreachable peers from `IPeerRegistry`. |
+| `$/Ama.Enterprise.P2p.AspNetCore/Services/AspNetCoreTransport.cs` | Removed `IPeerRegistry` and `RemoveDeadPeerAsync`, and distinguished HTTP timeouts (`TimeoutException`) from caller cancellations. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/AspNetCoreTransportListener.cs` | Refactored standalone listener initialization formatting standard library path constraints guaranteeing distinct execution spaces. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/Discovery/AspNetCorePeerHandshaker.cs` | Migrated to `HandshakeAddress` supporting full HTTP/HTTPS URLs and bare `host:port` targets, disposed `HttpClient`, used zero-copy `MemoryStream.TryGetBuffer` span deserialization with `RequestAborted`, and authenticated inbound peers before returning `200 OK`. |
 | `$/Ama.Enterprise.P2p.AspNetCore/Services/HttpInboundDispatcher.cs` | Used `MemoryStream.TryGetBuffer` to pass a `ReadOnlySpan<byte>` to `IMeshWireEncoder.Decode` without allocating a duplicate byte array. |
@@ -321,7 +321,7 @@
 | `$/Ama.Enterprise.P2p.Mqtt.IntegrationTests/Services/MqttTransportIntegrationTests.cs` | Integration tests verifying end-to-end MQTT transport functionality evaluating isolated inbound subscriptions. |
 | `$/Ama.Enterprise.P2p.Mqtt/Ama.Enterprise.P2p.Mqtt.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
 | `$/Ama.Enterprise.P2p.Mqtt/Extensions/MqttDiscoveryServiceCollectionExtensions.cs` | Updated `AddMqttPeerDiscovery` to inject keyed `IPeerHandshakeCoordinator` and pooled mesh IDs via `CrdtStringPool.Shared`. |
-| `$/Ama.Enterprise.P2p.Mqtt/Extensions/ServiceCollectionExtensions.cs` | Injected `IPeerRegistry` and `IOptionsMonitor<MqttTransportOptions>` into `MqttTransport`. |
+| `$/Ama.Enterprise.P2p.Mqtt/Extensions/ServiceCollectionExtensions.cs` | Removed `IPeerRegistry` injection from `MqttTransport` DI registration. |
 | `$/Ama.Enterprise.P2p.Mqtt/Models/MqttDiscoveryJsonContext.cs` | JSON serialization context for Phase 1 and Phase 2 generic discovery primitives in MQTT. |
 | `$/Ama.Enterprise.P2p.Mqtt/Models/MqttDiscoveryMessage.cs` | Replaced `IpAddress` and `HandshakePort` with opaque `HandshakeAddress` string. |
 | `$/Ama.Enterprise.P2p.Mqtt/Models/MqttDiscoveryOptions.cs` | Configuration options for tuning active MQTT peer discovery broadcast intervals and topic suffixes. Now decoupled from the generic MQTT transports, providing isolated broker connection settings for discovery architectures. |
@@ -335,7 +335,7 @@
 | `$/Ama.Enterprise.P2p.Mqtt/Services/Discovery/MqttPeerHandshaker.cs` | Migrated to `mqtt://{targetId}` `HandshakeAddress` locators, removed local IP probing, and authenticated inbound peers before replying. |
 | `$/Ama.Enterprise.P2p.Mqtt/Services/IMqttClientManager.cs` | Interface establishing lifecycle controls for individual MQTT client subscriptions and active payloads publications. |
 | `$/Ama.Enterprise.P2p.Mqtt/Services/MqttClientManager.cs` | Updated to isolate topic subscriptions and client connection IDs by injecting the `meshId`, preventing cross-mesh broker collisions. |
-| `$/Ama.Enterprise.P2p.Mqtt/Services/MqttTransport.cs` | Added configurable `SendTimeout` and automatic dead-peer eviction via `CancellationToken.None` on publish failures. |
+| `$/Ama.Enterprise.P2p.Mqtt/Services/MqttTransport.cs` | Removed `IPeerRegistry` and `RemoveDeadPeerAsync`, and distinguished publish timeouts (`TimeoutException`) from caller cancellations. |
 | `$/Ama.Enterprise.P2p.Mqtt/Services/MqttTransportListener.cs` | Extracted the deserialization bridging directly via generic decoders handling incoming payloads. |
 | `$/Ama.Enterprise.P2p.Telemetry.Cli/Ama.Enterprise.P2p.Telemetry.Cli.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
 | `$/Ama.Enterprise.P2p.Telemetry.Cli/Program.cs` | Refactored internal architecture replacing `Spectre.Console` bounds with `Terminal.Gui` structural mappings. Addressed UI framerate stuttering by shifting string building and data sorting to background threads avoiding blocking UI capabilities, while standardizing single-assignment `IList<string>` data sources circumventing layout recalculation storms present in `ObservableCollection`. Enforced standard coding practices removing prefixed fields, introducing null guard checks, and utilizing interfaces. |
@@ -365,10 +365,10 @@
 | `$/Ama.Enterprise.P2p.UnitTests/Services/Core/MessageDispatcherTests.cs` | No description provided. |
 | `$/Ama.Enterprise.P2p.UnitTests/Services/Core/PeerHandshakeCoordinatorTests.cs` | Unit tests covering `PeerHandshakeCoordinator` handshake orchestration, self/empty ID rejection, authentication checks, heartbeat recording, and optional peer registration. |
 | `$/Ama.Enterprise.P2p.UnitTests/Services/Core/RandomPeerSelectorTests.cs` | No description provided. |
-| `$/Ama.Enterprise.P2p.UnitTests/Services/Core/TimeBasedFailureDetectorTests.cs` | No description provided. |
+| `$/Ama.Enterprise.P2p.UnitTests/Services/Core/TimeBasedFailureDetectorTests.cs` | Added unit tests covering transient send failure absorption, `RecordSendSuccessAsync` reset, and `Active -> Suspect -> Dead` failure escalation. |
 | `$/Ama.Enterprise.P2p.UnitTests/Services/Discovery/DnsPeerDiscoveryTests.cs` | Migrated `DnsPeerDiscovery` unit tests to `PeerHandshakeCoordinator` and `HandshakeAddress`, and added IPv6 literal target coverage. |
 | `$/Ama.Enterprise.P2p.UnitTests/Services/Discovery/StaticPeerDiscoveryTests.cs` | Unit tests covering `StaticPeerDiscoveryOptions`, concurrent target polling, self-address skipping, failure/timeout isolation, and DI registration. |
-| `$/Ama.Enterprise.P2p.UnitTests/Services/P2pHostedServiceEpic2Tests.cs` | Unit tests covering `MaxDiscoveryInterval` defaults, immediate discovery backoff wake-up on peer departure, `DirectMessageSender` eviction under canceled timeout tokens, idle P2P heartbeats, and graceful `Goodbye` eviction. |
+| `$/Ama.Enterprise.P2p.UnitTests/Services/P2pHostedServiceEpic2Tests.cs` | Updated `DirectMessageSender` test to verify caller cancellation isolation and gradual `Active -> Suspect -> Dead` eviction via `IFailureDetector`. |
 | `$/Ama.Enterprise.P2p.WebRTC.AspNetCore.IntegrationTests/Ama.Enterprise.P2p.WebRTC.AspNetCore.IntegrationTests.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
 | `$/Ama.Enterprise.P2p.WebRTC.AspNetCore.IntegrationTests/Services/WebRtcSignalingIntegrationTests.cs` | Extended integration coverage to assess strict ASP.NET Core WSS (Secure WebSockets) Standalone and Integrated HTTPS WebRTC out-of-band signaling negotiation tracking local X.509 definitions and avoiding handshake drops. |
 | `$/Ama.Enterprise.P2p.WebRTC.AspNetCore/Ama.Enterprise.P2p.WebRTC.AspNetCore.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
@@ -400,7 +400,7 @@
 | `$/Ama.Enterprise.P2p.WebRTC.IntegrationTests/Ama.Enterprise.P2p.WebRTC.IntegrationTests.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
 | `$/Ama.Enterprise.P2p.WebRTC.IntegrationTests/Services/WebRtcTransportIntegrationTests.cs` | Updated `TestMessage` implementing the newly enforced `ProtocolVersion` satisfying `IMeshMessage`. |
 | `$/Ama.Enterprise.P2p.WebRTC/Ama.Enterprise.P2p.WebRTC.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
-| `$/Ama.Enterprise.P2p.WebRTC/Extensions/ServiceCollectionExtensions.cs` | Injected `IPeerRegistry` and `IOptionsMonitor<WebRtcOptions>` into `WebRtcTransport`. |
+| `$/Ama.Enterprise.P2p.WebRTC/Extensions/ServiceCollectionExtensions.cs` | Removed `IPeerRegistry` injection from `WebRtcTransport` DI registration. |
 | `$/Ama.Enterprise.P2p.WebRTC/Models/WebRtcHandshakeMessage.cs` | In-band signaling structure notifying local identity topologies through initialized WebRTC channels. |
 | `$/Ama.Enterprise.P2p.WebRTC/Models/WebRtcInvitationAnswer.cs` | DTO representing a WebRTC invitation answer containing the connection identifier and the SDP answer string. |
 | `$/Ama.Enterprise.P2p.WebRTC/Models/WebRtcInvitationOffer.cs` | DTO representing a WebRTC invitation offer containing the connection identifier and the SDP offer string. |
@@ -410,8 +410,8 @@
 | `$/Ama.Enterprise.P2p.WebRTC/Services/IWebRtcConnectionManager.cs` | Interface isolating abstract signaling scopes exposing Data Channel inbound references. Updated to expose `IsConnectionActive` querying native state tracking. |
 | `$/Ama.Enterprise.P2p.WebRTC/Services/IWebRtcInvitationService.cs` | Generic mechanism exchanging SDP structures. Updated to use DTOs instead of tuples for SDP exchange. |
 | `$/Ama.Enterprise.P2p.WebRTC/Services/WebRtcConnectionManager.cs` | Implements the management of WebRTC connections and out-of-band signaling. Exposes local real-time `IsConnectionActive` boolean checks based on the internal managed active states. |
-| `$/Ama.Enterprise.P2p.WebRTC/Services/WebRtcFailureDetector.cs` | A dedicated implementation of `IFailureDetector` for WebRTC bypassing standard protocol heartbeats and evaluating exact local connection data channel presence. |
-| `$/Ama.Enterprise.P2p.WebRTC/Services/WebRtcTransport.cs` | Added configurable `SendTimeout` and automatic dead-peer eviction via `CancellationToken.None` on Data Channel send failures. |
+| `$/Ama.Enterprise.P2p.WebRTC/Services/WebRtcFailureDetector.cs` | Implemented `RecordSendFailureAsync` (evaluating live Data Channel state) and `RecordSendSuccessAsync`. |
+| `$/Ama.Enterprise.P2p.WebRTC/Services/WebRtcTransport.cs` | Removed `IPeerRegistry` and `RemoveDeadPeerAsync`, and distinguished Data Channel timeouts (`TimeoutException`) from caller cancellations. |
 | `$/Ama.Enterprise.P2p.WebRTC/Services/WebRtcTransportListener.cs` | Transformed evaluation pipeline mapping directly generic structural decryption. |
 | `$/Ama.Enterprise.P2p/Ama.Enterprise.P2p.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
 | `$/Ama.Enterprise.P2p/Constants.cs` | Global constants for the P2P module, including protocol versions and payload size limits. |
@@ -422,13 +422,13 @@
 | `$/Ama.Enterprise.P2p/Extensions/P2pMeshBuilder.cs` | Pooled `MeshId` on `P2pMeshBuilder` initialization via `CrdtStringPool.Shared`. |
 | `$/Ama.Enterprise.P2p/Extensions/P2pMeshRegistrationTracker.cs` | Pooled `meshId` and composite registration keys via `CrdtStringPool.Shared`. |
 | `$/Ama.Enterprise.P2p/Extensions/PushPullGossipNetworkServiceCollectionExtensions.cs` | Pooled `meshId` via `CrdtStringPool.Shared`. |
-| `$/Ama.Enterprise.P2p/Extensions/QuicTransportServiceCollectionExtensions.cs` | Pooled `meshId`, registration keys, and endpoint host strings via `CrdtStringPool.Shared`. |
+| `$/Ama.Enterprise.P2p/Extensions/QuicTransportServiceCollectionExtensions.cs` | Removed `IPeerRegistry` injection from `QuicTransport` DI registration. |
 | `$/Ama.Enterprise.P2p/Extensions/ServiceCollectionExtensions.cs` | Registered `P2pHostedService` as both `IHostedService` and `IPeerTopologyObserver`, and exposed `TransportRouter` for outbound activity timestamp tracking. |
 | `$/Ama.Enterprise.P2p/Extensions/SessionAuthenticationServiceCollectionExtensions.cs` | Pooled `meshId` and keyed service identifiers via `CrdtStringPool.Shared`. |
 | `$/Ama.Enterprise.P2p/Extensions/StaticDiscoveryServiceCollectionExtensions.cs` | Extension methods registering protocol-agnostic `StaticPeerDiscovery` and `StaticPeerDiscoveryOptions` per mesh. |
-| `$/Ama.Enterprise.P2p/Extensions/TcpTransportServiceCollectionExtensions.cs` | Injected `IOptionsMonitor<TcpTransportOptions>` into `TcpTransport`. |
+| `$/Ama.Enterprise.P2p/Extensions/TcpTransportServiceCollectionExtensions.cs` | Removed `IPeerRegistry` injection from `TcpTransport` DI registration. |
 | `$/Ama.Enterprise.P2p/Extensions/UdpDiscoveryServiceCollectionExtensions.cs` | Updated `AddUdpPeerDiscovery` to inject keyed `IPeerHandshakeCoordinator`. |
-| `$/Ama.Enterprise.P2p/Extensions/UdpTransportServiceCollectionExtensions.cs` | Injected `IOptionsMonitor<UdpTransportOptions>` into `UdpTransport`. |
+| `$/Ama.Enterprise.P2p/Extensions/UdpTransportServiceCollectionExtensions.cs` | Removed `IPeerRegistry` injection from `UdpTransport` DI registration. |
 | `$/Ama.Enterprise.P2p/Extensions/WireEncoderServiceCollectionExtensions.cs` | Pooled `meshId` and registration keys via `CrdtStringPool.Shared`. |
 | `$/Ama.Enterprise.P2p/Extensions/ZeroTrustRoutingServiceCollectionExtensions.cs` | Pooled `meshId` and keyed service identifiers via `CrdtStringPool.Shared`. |
 | `$/Ama.Enterprise.P2p/Models/Algorithms/GossipMessage.cs` | No description provided. |
@@ -436,7 +436,7 @@
 | `$/Ama.Enterprise.P2p/Models/Algorithms/GossipOptions.cs` | Added `SeenMessageRetention`, `MaxSeenMessages`, and `MaxOutboundQueueSize` to bound gossip memory usage. |
 | `$/Ama.Enterprise.P2p/Models/Algorithms/PushPullGossipOptions.cs` | Added `MessageCacheRetention`, `MaxCachedMessages`, and `MaxOutboundQueueSize` to bound push-pull gossip memory usage. |
 | `$/Ama.Enterprise.P2p/Models/Core/CertificateAuthenticatorOptions.cs` | Added `RevocationMode` property allowing configuration of X509 certificate revocation checks (e.g., NoCheck for air-gapped environments). |
-| `$/Ama.Enterprise.P2p/Models/Core/FailureDetectorOptions.cs` | Added `EnableActiveHeartbeats` option (default `true`) to control lightweight idle peer heartbeats. |
+| `$/Ama.Enterprise.P2p/Models/Core/FailureDetectorOptions.cs` | Added `ConsecutiveSendFailuresForSuspect` (default 2) and `ConsecutiveSendFailuresForDead` (default 5) thresholds. |
 | `$/Ama.Enterprise.P2p/Models/Core/HandshakeAddress.cs` | Readonly record struct representing a normalized control-plane handshake address with URI, bare `host:port`, IPv6, and wildcard fallback host support. |
 | `$/Ama.Enterprise.P2p/Models/Core/IExtensibleDistributedPayload.cs` | Added `[JsonIgnore]` attribute to the `BinaryExtensionData` property explicitly avoiding System.Text.Json serializing empty or unmapped internal binary structures, correctly encapsulating STJ from MessagePack behaviors. |
 | `$/Ama.Enterprise.P2p/Models/Core/IMeshMessage.cs` | Added required standardized `SenderId` bounding origin payloads decoupled traversing generic algorithms. |
@@ -466,15 +466,15 @@
 | `$/Ama.Enterprise.P2p/Models/Transports/UdpPeerEndpoint.cs` | Represents a UDP network address endpoint. |
 | `$/Ama.Enterprise.P2p/Models/Transports/UdpTransportOptions.cs` | Added configurable `SendTimeout` (default 5 seconds) for outbound UDP datagram sends. |
 | `$/Ama.Enterprise.P2p/README.md` | Documented decoupled `HandshakeAddress` two-phase discovery and added a `StaticPeerDiscovery` + `AspNetCorePeerHandshaker` configuration example. |
-| `$/Ama.Enterprise.P2p/Services/Algorithms/GossipAlgorithm.cs` | Ignored `Heartbeat` and `Goodbye` control frames in `ProcessMessageAsync`. |
-| `$/Ama.Enterprise.P2p/Services/Algorithms/PushPullGossipAlgorithm.cs` | Ignored `Heartbeat` and `Goodbye` control frames in `ProcessMessageAsync` so they are never cached in digests or relayed. |
+| `$/Ama.Enterprise.P2p/Services/Algorithms/GossipAlgorithm.cs` | Reported outbound gossip send failures/successes through `IFailureDetector` instead of relying on transport-level peer eviction. |
+| `$/Ama.Enterprise.P2p/Services/Algorithms/PushPullGossipAlgorithm.cs` | Reported outbound push-pull send failures/successes through `IFailureDetector` instead of relying on transport-level peer eviction. |
 | `$/Ama.Enterprise.P2p/Services/Core/ApplicationPayloadDispatcher.cs` | Composite orchestrator dispatching to abstract domain observers. |
 | `$/Ama.Enterprise.P2p/Services/Core/CertificatePeerAuthenticator.cs` | Updated certificate chain validation to respect the configured `RevocationMode` from options, enabling offline support. |
-| `$/Ama.Enterprise.P2p/Services/Core/DirectMessageSender.cs` | Preferred `PeerStatus.Active` peers over `Suspect`, skipped `Dead` peers, and evicted unreachable peers by `PeerId` using `CancellationToken.None` on send failure. |
+| `$/Ama.Enterprise.P2p/Services/Core/DirectMessageSender.cs` | Replaced immediate peer removal with `IFailureDetector.RecordSendFailureAsync`/`RecordSendSuccessAsync` reporting and ignored caller-initiated cancellations. |
 | `$/Ama.Enterprise.P2p/Services/Core/IApplicationPayloadDispatcher.cs` | Dispatches targeted application payloads. |
 | `$/Ama.Enterprise.P2p/Services/Core/IApplicationPayloadHandler.cs` | Defines a domain-level consumer decoupling underlying distribution protocols. |
 | `$/Ama.Enterprise.P2p/Services/Core/IDirectMessageSender.cs` | Defines a targeted point-to-point payload delivery contract decoupling anti-entropy processes from gossip epidemic broadcasts honoring the Single Responsibility Principle. |
-| `$/Ama.Enterprise.P2p/Services/Core/IFailureDetector.cs` | No description provided. |
+| `$/Ama.Enterprise.P2p/Services/Core/IFailureDetector.cs` | Added `RecordSendFailureAsync` and `RecordSendSuccessAsync` with default implementations for gradual outbound failure suspicion and confirmation. |
 | `$/Ama.Enterprise.P2p/Services/Core/IInboundMessageQueue.cs` | Added `PendingCount` property to expose the number of unprocessed inbound network messages waiting in the queue. |
 | `$/Ama.Enterprise.P2p/Services/Core/IMeshRoutingPolicy.cs` | Interface for defining zero-trust routing policies that accept or reject messages based on session contexts. |
 | `$/Ama.Enterprise.P2p/Services/Core/IMeshWireEncoder.cs` | Updated `Decode` to accept `ReadOnlySpan<byte>` instead of `byte[]`. |
@@ -492,7 +492,7 @@
 | `$/Ama.Enterprise.P2p/Services/Core/ITransport.cs` | Generic interface defining the outbound network transport capabilities, augmented with endpoint routing capabilities. |
 | `$/Ama.Enterprise.P2p/Services/Core/ITransportListener.cs` | Generic interface defining the inbound network listener capabilities for receiving protocol messages. |
 | `$/Ama.Enterprise.P2p/Services/Core/ITransportRouter.cs` | Interface for routing outgoing messages to the appropriate transport based on the endpoint type. |
-| `$/Ama.Enterprise.P2p/Services/Core/InMemoryPeerRegistry.cs` | Incremented `TopologyVersion` lock-free whenever peers join, depart, or change `PeerStatus`. |
+| `$/Ama.Enterprise.P2p/Services/Core/InMemoryPeerRegistry.cs` | Added atomic `TryUpdatePeerStatusAsync` so peers are marked `Suspect` or `Active` without resurrecting already-removed peers. |
 | `$/Ama.Enterprise.P2p/Services/Core/InMemoryPeerSessionRegistry.cs` | Thread-safe singleton mapping dynamically extracted session contexts per Peer across partitioned boundaries. |
 | `$/Ama.Enterprise.P2p/Services/Core/InboundMessageQueue.cs` | Changed `InboundMessageQueue<TMessage>` from an unbounded channel to a bounded channel (capacity 8,192) to apply TCP backpressure during multi-node bursts. |
 | `$/Ama.Enterprise.P2p/Services/Core/MeshWireEncoder.cs` | Eliminated intermediate `byte[]` allocations for encryption keys, nonces, unencrypted payload slices, and decrypted buffers by using `ReadOnlySpan<byte>`, `stackalloc`, and `ArrayPool<byte>.Shared`. |
@@ -503,19 +503,19 @@
 | `$/Ama.Enterprise.P2p/Services/Core/PolicyEnforcingTransportRouter.cs` | Decorator implementation over the outbound transport router preventing malicious or unauthorized broadcasts to generic client sessions explicitly. |
 | `$/Ama.Enterprise.P2p/Services/Core/RandomPeerSelector.cs` | Implementation of IPeerSelector utilizing random distribution selection. |
 | `$/Ama.Enterprise.P2p/Services/Core/SessionPeerAuthenticator.cs` | Peer authenticator establishing and tracking zero-trust session-based boundaries via tokens instead of traditional mutual TLS certificates. |
-| `$/Ama.Enterprise.P2p/Services/Core/TimeBasedFailureDetector.cs` | Added `ForgetPeer` cleanup when peers are evicted so stale `PeerId` entries do not accumulate in `lastHeartbeats`. |
+| `$/Ama.Enterprise.P2p/Services/Core/TimeBasedFailureDetector.cs` | Tracked consecutive outbound send failures per peer to transition `Active -> Suspect -> Dead` without topology storms on transient transport errors. |
 | `$/Ama.Enterprise.P2p/Services/Core/TransportRouter.cs` | Tracked per-endpoint `Stopwatch` timestamps for outbound messages to suppress redundant active heartbeats on busy links. |
 | `$/Ama.Enterprise.P2p/Services/Discovery/DnsPeerDiscovery.cs` | Migrated to emit `HandshakeAddress` targets (preserving single-IP hostnames for TLS SNI while expanding multi-IP headless DNS records), deduplicate candidates, and delegate Phase 2 handshaking to `IPeerHandshakeCoordinator`. |
 | `$/Ama.Enterprise.P2p/Services/Discovery/IDnsSrvResolver.cs` | Interface defining the contract for resolving DNS SRV records, allowing abstraction over third-party DNS packages. |
 | `$/Ama.Enterprise.P2p/Services/Discovery/StaticPeerDiscovery.cs` | Protocol-agnostic `IPeerDiscovery` polling deduplicated `HandshakeAddress` targets concurrently with per-target timeout and failure isolation. |
 | `$/Ama.Enterprise.P2p/Services/Discovery/UdpPeerDiscovery.cs` | Migrated to advertise `HandshakeAddress`, apply `WithFallbackHost` on observed source IPs, and delegate Phase 2 handshaking to `IPeerHandshakeCoordinator`. |
 | `$/Ama.Enterprise.P2p/Services/Discovery/UdpPeerHandshaker.cs` | Migrated to `HandshakeAddress` (`LocalHandshakeAddress` and `HandshakeAsync`), added DNS resolution for host-based UDP targets, and authenticated inbound peers before responding. |
-| `$/Ama.Enterprise.P2p/Services/P2pHostedService.cs` | Implemented immediate discovery loop wake-up on peer departure, active lightweight `Heartbeat` transmissions for idle peers, and best-effort `Goodbye` disconnect broadcasts on graceful shutdown. |
-| `$/Ama.Enterprise.P2p/Services/Transports/QuicTransport.cs` | Replaced hardcoded 30s timeout with configurable `QuicTransportOptions.SendTimeout` (default 5s) and used `CancellationToken.None` when evicting dead peers. |
+| `$/Ama.Enterprise.P2p/Services/P2pHostedService.cs` | Reported lightweight heartbeat send failures/successes through `IFailureDetector` and used atomic `TryUpdatePeerStatusAsync` during health ticks. |
+| `$/Ama.Enterprise.P2p/Services/Transports/QuicTransport.cs` | Removed `IPeerRegistry` and `RemoveDeadPeerAsync`, unlocked QUIC stream multiplexing outside the connection-establishment lock, added stale connection retry, and threw `TimeoutException` on send timeouts. |
 | `$/Ama.Enterprise.P2p/Services/Transports/QuicTransportListener.cs` | Passed the rented buffer slice directly as `ReadOnlySpan<byte>` to `IMeshWireEncoder.Decode` and pooled the 4-byte length buffer. |
-| `$/Ama.Enterprise.P2p/Services/Transports/TcpTransport.cs` | Replaced hardcoded 30s timeout with configurable `TcpTransportOptions.SendTimeout` (default 5s) and used `CancellationToken.None` when evicting dead peers. |
+| `$/Ama.Enterprise.P2p/Services/Transports/TcpTransport.cs` | Removed `IPeerRegistry` and `RemoveDeadPeerAsync`, added one-shot fresh reconnect retry for stale pooled sockets, and distinguished internal timeouts (`TimeoutException`) from caller cancellations. |
 | `$/Ama.Enterprise.P2p/Services/Transports/TcpTransportListener.cs` | Passed the rented buffer slice directly as `ReadOnlySpan<byte>` to `IMeshWireEncoder.Decode` and pooled the 4-byte length buffer. |
-| `$/Ama.Enterprise.P2p/Services/Transports/UdpTransport.cs` | Applied configurable `UdpTransportOptions.SendTimeout` (default 5s) and used `CancellationToken.None` when evicting dead peers. |
+| `$/Ama.Enterprise.P2p/Services/Transports/UdpTransport.cs` | Removed `IPeerRegistry` and `RemoveDeadPeerAsync`, and distinguished send timeouts (`TimeoutException`) from caller cancellations. |
 | `$/Ama.Enterprise.P2p/Services/Transports/UdpTransportListener.cs` | Overhauled byte extraction evaluating mapped decryptions via injected structural `IMeshWireEncoder` dependencies. |
 | `$/Ama.Enterprise.Project.Analyzers.UnitTests/Ama.Enterprise.Project.Analyzers.UnitTests.csproj` | Scoped `<Features>runtime-async=on</Features>` to `net11.0` only. |
 | `$/Ama.Enterprise.Project.Analyzers.UnitTests/DirectSerializationUsageAnalyzerTests.cs` | Set `ReferenceAssemblies = ReferenceAssemblies.Net.Net80` on `CSharpAnalyzerTest` to resolve BCL types on .NET 10. |
