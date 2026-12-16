@@ -190,6 +190,34 @@ public interface ICrdtDocumentOrchestrator
     Task ReevaluateTopologyAsync(IntentDeliveryMode deliveryMode, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Ensures the consistent-hash shard ring ownership has been rebalanced for the current peer and cluster topology epoch.
+    /// If the ring epoch is already reconciled, completes as an O(1) no-op without scanning the document catalog.
+    /// </summary>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task representing the asynchronous ring epoch verification or rebalance operation.</returns>
+    /// <example>
+    /// <code>
+    /// await orchestrator.EnsureRingEpochRebalancedAsync(cancellationToken);
+    /// </code>
+    /// </example>
+    Task EnsureRingEpochRebalancedAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Ensures the consistent-hash shard ring ownership has been rebalanced for the current peer and cluster topology epoch using the specified delivery mode.
+    /// When <paramref name="deliveryMode"/> is <see cref="IntentDeliveryMode.FireAndForget"/> in sharded mode with a positive stabilization delay,
+    /// coalesces rapid topology transitions across the stabilization window before demoting shards.
+    /// </summary>
+    /// <param name="deliveryMode">The execution delivery mode (<see cref="IntentDeliveryMode.Acknowledged"/> or <see cref="IntentDeliveryMode.FireAndForget"/>).</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task representing the asynchronous ring epoch verification or rebalance operation.</returns>
+    /// <example>
+    /// <code>
+    /// await orchestrator.EnsureRingEpochRebalancedAsync(IntentDeliveryMode.Acknowledged, cancellationToken);
+    /// </code>
+    /// </example>
+    Task EnsureRingEpochRebalancedAsync(IntentDeliveryMode deliveryMode, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Serializes the current local state and dispatches it directly as a targeted snapshot following an unrecoverable journal truncation gap.
     /// </summary>
     Task ProvideSnapshotAsync(string documentId, string targetReplicaId, PeerId targetPeerId, CancellationToken cancellationToken = default);

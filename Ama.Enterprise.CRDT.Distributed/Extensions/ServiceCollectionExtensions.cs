@@ -110,6 +110,7 @@ public static class ServiceCollectionExtensions
         services.TryAddScoped<ICrdtRemoteProxyClient, CrdtRemoteProxyClient>();
         services.TryAddScoped<ICrdtMapReduceCoordinator, CrdtMapReduceCoordinator>();
         services.TryAddScoped<ICrdtAntiEntropyCoordinator, CrdtAntiEntropyCoordinator>();
+        services.TryAddScoped<ICrdtTopologyReconciler, CrdtTopologyReconciler>();
 
         services.AddScoped<ICrdtDocumentOrchestrator, CrdtDocumentOrchestrator>();
         services.AddScoped<IClusterStateTracker, ClusterStateTracker>();

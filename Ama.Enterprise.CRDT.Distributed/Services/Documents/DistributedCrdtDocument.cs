@@ -69,8 +69,21 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     private Timer? debounceTimer;
     private Task? inFlightDebounceBroadcast;
 
+    private long stateVersion = 1;
+    private long nonDeltaStateVersion = 1;
     private volatile bool isDirty;
     private volatile bool isDisposed;
+
+    /// <summary>
+    /// Gets a monotonically increasing version counter incremented whenever the in-memory document buffer stores a new state.
+    /// </summary>
+    public long StateVersion => Volatile.Read(ref stateVersion);
+
+    /// <summary>
+    /// Gets a monotonically increasing version counter incremented whenever the in-memory document buffer stores a full-document hydration,
+    /// snapshot merge, journal replay, reset, eviction, or non-delta registry mutation requiring a full catalog diff.
+    /// </summary>
+    public long NonDeltaStateVersion => Volatile.Read(ref nonDeltaStateVersion);
 
     /// <inheritdoc />
     public string ScopeReplicaId { get; }
@@ -252,7 +265,29 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     }
 
     /// <inheritdoc />
-    public async Task<bool> ApplyRemoteIntentAsync(IOperationIntent intent, string targetProperty, IAsyncCrdtPatcher patcher, IntentDeliveryMode deliveryMode = IntentDeliveryMode.Acknowledged, CancellationToken cancellationToken = default)
+    public Task<bool> ApplyRemoteIntentAsync(
+        IOperationIntent intent,
+        string targetProperty,
+        IAsyncCrdtPatcher patcher,
+        IntentDeliveryMode deliveryMode = IntentDeliveryMode.Acknowledged,
+        CancellationToken cancellationToken = default)
+    {
+        return ApplyRemoteIntentWithTriggerModeAsync(
+            intent,
+            targetProperty,
+            patcher,
+            deliveryMode,
+            RegistryObserverTriggerMode.Default,
+            cancellationToken);
+    }
+
+    internal async Task<bool> ApplyRemoteIntentWithTriggerModeAsync(
+        IOperationIntent intent,
+        string targetProperty,
+        IAsyncCrdtPatcher patcher,
+        IntentDeliveryMode deliveryMode,
+        RegistryObserverTriggerMode registryTriggerMode,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(intent);
 
@@ -277,6 +312,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             ffCmd.Intent = intent;
             ffCmd.TargetProperty = targetProperty;
             ffCmd.Patcher = localPatcher;
+            ffCmd.RegistryTriggerMode = registryTriggerMode;
 
             await commandPipeline.EnqueueFireAndForgetAsync(ffCmd, cancellationToken).ConfigureAwait(false);
             return true;
@@ -288,6 +324,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         cmd.Intent = intent;
         cmd.TargetProperty = targetProperty;
         cmd.Patcher = localPatcher;
+        cmd.RegistryTriggerMode = registryTriggerMode;
         cmd.CancellationToken = cancellationToken;
 
         try
@@ -308,7 +345,16 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     }
 
     /// <inheritdoc />
-    public async Task ApplyPatchAsync(CrdtPatch patch, IntentDeliveryMode deliveryMode, CancellationToken cancellationToken = default)
+    public Task ApplyPatchAsync(CrdtPatch patch, IntentDeliveryMode deliveryMode, CancellationToken cancellationToken = default)
+    {
+        return ApplyPatchWithTriggerModeAsync(patch, deliveryMode, RegistryObserverTriggerMode.Default, cancellationToken);
+    }
+
+    internal async Task ApplyPatchWithTriggerModeAsync(
+        CrdtPatch patch,
+        IntentDeliveryMode deliveryMode,
+        RegistryObserverTriggerMode registryTriggerMode,
+        CancellationToken cancellationToken = default)
     {
         if (isDisposed) return;
 
@@ -318,6 +364,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             ffCmd.Target = this;
             ffCmd.Type = DocumentCommandType.ApplyPatch;
             ffCmd.Patch = patch;
+            ffCmd.RegistryTriggerMode = registryTriggerMode;
 
             await commandPipeline.EnqueueFireAndForgetAsync(ffCmd, cancellationToken).ConfigureAwait(false);
             return;
@@ -327,6 +374,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         cmd.Target = this;
         cmd.Type = DocumentCommandType.ApplyPatch;
         cmd.Patch = patch;
+        cmd.RegistryTriggerMode = registryTriggerMode;
         cmd.CancellationToken = cancellationToken;
 
         try
@@ -447,11 +495,28 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     }
 
     /// <inheritdoc />
-    public async Task MergeSnapshotAsync(
+    public Task MergeSnapshotAsync(
         byte[] snapshotData,
         ShardVersionVectorMap globalState,
         IReadOnlyList<string>? expectedShardDocumentIds,
         IntentDeliveryMode deliveryMode = IntentDeliveryMode.Acknowledged,
+        CancellationToken cancellationToken = default)
+    {
+        return MergeSnapshotWithTriggerModeAsync(
+            snapshotData,
+            globalState,
+            expectedShardDocumentIds,
+            deliveryMode,
+            RegistryObserverTriggerMode.Default,
+            cancellationToken);
+    }
+
+    internal async Task MergeSnapshotWithTriggerModeAsync(
+        byte[] snapshotData,
+        ShardVersionVectorMap globalState,
+        IReadOnlyList<string>? expectedShardDocumentIds,
+        IntentDeliveryMode deliveryMode,
+        RegistryObserverTriggerMode registryTriggerMode,
         CancellationToken cancellationToken = default)
     {
         if (snapshotData == null || snapshotData.Length == 0 || isDisposed) return;
@@ -465,6 +530,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             ffCmd.SnapshotData = snapshotData;
             ffCmd.GlobalState = globalState;
             ffCmd.ExpectedShardDocumentIds = expectedShardDocumentIds;
+            ffCmd.RegistryTriggerMode = registryTriggerMode;
 
             await commandPipeline.EnqueueFireAndForgetAsync(ffCmd, cancellationToken).ConfigureAwait(false);
             return;
@@ -476,6 +542,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         cmd.SnapshotData = snapshotData;
         cmd.GlobalState = globalState;
         cmd.ExpectedShardDocumentIds = expectedShardDocumentIds;
+        cmd.RegistryTriggerMode = registryTriggerMode;
         cmd.CancellationToken = cancellationToken;
 
         try
@@ -834,13 +901,19 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         });
     }
 
-    private async Task NotifyStateChangedAsync(CancellationToken cancellationToken)
+    private async Task NotifyStateChangedAsync(CancellationToken cancellationToken, bool skipOrchestratorRegistryObserver = false)
     {
         for (int i = 0; i < stateObservers.Length; i++)
         {
+            var observer = stateObservers[i];
+            if (skipOrchestratorRegistryObserver && observer is OrchestratorRegistryStateObserver)
+            {
+                continue;
+            }
+
             try
             {
-                await stateObservers[i].OnStateChangedAsync(DocumentId, cancellationToken).ConfigureAwait(false);
+                await observer.OnStateChangedAsync(DocumentId, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -909,6 +982,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     if (!isDirty)
                     {
                         documentBuffer.StoreSerializedBytes(rawStoredBytes);
+                        Interlocked.Increment(ref stateVersion);
+                        Interlocked.Increment(ref nonDeltaStateVersion);
                         if (loadedFromMigratedShard || loadedFromSeedStorage)
                         {
                             isDirty = true;
@@ -946,6 +1021,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                         {
                             MergeDocumentMetadataIntoShardVersionVector(currentDoc, forceMergeForSingleDocumentShard: true);
                             documentBuffer.StoreFullDocument(currentDoc);
+                            Interlocked.Increment(ref stateVersion);
+                            Interlocked.Increment(ref nonDeltaStateVersion);
                             isDirty = true;
                         }
                     }
@@ -994,6 +1071,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     if (!isDirty)
                     {
                         documentBuffer.StoreFullDocument(storedDoc.Value);
+                        Interlocked.Increment(ref stateVersion);
+                        Interlocked.Increment(ref nonDeltaStateVersion);
                         if ((localStoredDoc != null && orphanedDoc != null) || loadedFromMigratedShard || loadedFromSeedStorage)
                         {
                             isDirty = true;
@@ -1024,6 +1103,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                         {
                             MergeDocumentMetadataIntoShardVersionVector(currentDoc, forceMergeForSingleDocumentShard: true);
                             documentBuffer.StoreFullDocument(currentDoc);
+                            Interlocked.Increment(ref stateVersion);
+                            Interlocked.Increment(ref nonDeltaStateVersion);
                             isDirty = true;
                         }
                     }
@@ -1121,6 +1202,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         {
             var propertySelector = GetOrAddPropertySelector(cmd.TargetProperty);
             CrdtPatch generatedPatch;
+            List<string>? registryDeltaKeys = null;
 
             if (cmd.Patcher is ICrdtPatcher syncPatcher)
             {
@@ -1137,10 +1219,17 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     generatedPatch = new CrdtPatch([operation]);
                     cmd.Patch = generatedPatch;
 
+                    if (typeof(TState) == typeof(CrdtRegistryState) &&
+                        !TryExtractRegistryDeltaKeysForIntent(cmd.Intent, cmd.TargetProperty, generatedPatch, out registryDeltaKeys))
+                    {
+                        Interlocked.Increment(ref nonDeltaStateVersion);
+                    }
+
                     lock (versionVectorManager.SyncRoot)
                     {
                         var result = syncApplicator.ApplyPatch(docState, generatedPatch);
                         documentBuffer.StoreFullDocument(result.Document);
+                        Interlocked.Increment(ref stateVersion);
                     }
                     isDirty = true;
                 }
@@ -1178,10 +1267,17 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
 
                     using (EnterDocumentLock())
                     {
+                        if (typeof(TState) == typeof(CrdtRegistryState) &&
+                            !TryExtractRegistryDeltaKeysForIntent(cmd.Intent, cmd.TargetProperty, generatedPatch, out registryDeltaKeys))
+                        {
+                            Interlocked.Increment(ref nonDeltaStateVersion);
+                        }
+
                         lock (versionVectorManager.SyncRoot)
                         {
                             var result = syncApplicator.ApplyPatch(docState, generatedPatch);
                             documentBuffer.StoreFullDocument(result.Document);
+                            Interlocked.Increment(ref stateVersion);
                         }
                         isDirty = true;
                     }
@@ -1206,18 +1302,11 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             telemetry.RecordDocumentPatchApplied(DocumentId);
             telemetry.RecordDocumentIntentApplied(DocumentId);
 
-            if (typeof(TState) == typeof(CrdtRegistryState) &&
-                stateObservers.Length == 1 &&
-                stateObservers[0] is OrchestratorRegistryStateObserver &&
-                cmd.Intent is MapSetIntent { Key: string registryKey } &&
-                serviceProvider.GetService<ICrdtDocumentOrchestrator>() is CrdtDocumentOrchestrator concreteOrchestrator)
-            {
-                await concreteOrchestrator.EnqueueRegistryEntryEvaluationAsync(registryKey, cmd.CancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                await NotifyStateChangedAsync(cmd.CancellationToken).ConfigureAwait(false);
-            }
+            await HandlePostMutationNotificationsAsync(
+                registryDeltaKeys,
+                cmd.RegistryTriggerMode,
+                cmd.IsFireAndForget,
+                cmd.CancellationToken).ConfigureAwait(false);
 
             await TriggerActiveSyncBroadcastAsync(generatedPatch, cmd.CancellationToken).ConfigureAwait(false);
         }
@@ -1234,6 +1323,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         try
         {
             CrdtPatch patchToApply;
+            List<string>? registryDeltaKeys = null;
             using (EnterDocumentLock())
             {
                 var currentDoc = documentBuffer.UnpackFullDocument();
@@ -1242,8 +1332,15 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     patchToApply = NormalizePatchShardId(cmd.Patch!.Value);
                     cmd.Patch = patchToApply;
 
+                    if (typeof(TState) == typeof(CrdtRegistryState) &&
+                        !TryExtractRegistryDeltaKeysFromPatch(patchToApply, out registryDeltaKeys))
+                    {
+                        Interlocked.Increment(ref nonDeltaStateVersion);
+                    }
+
                     var result = syncApplicator.ApplyPatch(currentDoc, patchToApply);
                     documentBuffer.StoreFullDocument(result.Document);
+                    Interlocked.Increment(ref stateVersion);
                 }
                 isDirty = true;
             }
@@ -1263,10 +1360,11 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             }
 
             telemetry.RecordDocumentPatchApplied(DocumentId);
-            if (!await TryNotifyRegistryDeltaForPatchAsync(patchToApply, cmd.CancellationToken).ConfigureAwait(false))
-            {
-                await NotifyStateChangedAsync(cmd.CancellationToken).ConfigureAwait(false);
-            }
+            await HandlePostMutationNotificationsAsync(
+                registryDeltaKeys,
+                cmd.RegistryTriggerMode,
+                cmd.IsFireAndForget,
+                cmd.CancellationToken).ConfigureAwait(false);
             await TriggerActiveSyncBroadcastAsync(patchToApply, cmd.CancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -1470,14 +1568,23 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 }
             }
 
+            List<string>? registryDeltaKeys = null;
             using (EnterDocumentLock())
             {
                 var currentDoc = documentBuffer.UnpackFullDocument();
                 lock (versionVectorManager.SyncRoot)
                 {
                     patchToApply = NormalizePatchShardId(patchToApply);
+
+                    if (typeof(TState) == typeof(CrdtRegistryState) &&
+                        !TryExtractRegistryDeltaKeysFromPatch(patchToApply, out registryDeltaKeys))
+                    {
+                        Interlocked.Increment(ref nonDeltaStateVersion);
+                    }
+
                     var result = syncApplicator.ApplyPatch(currentDoc, patchToApply);
                     documentBuffer.StoreFullDocument(result.Document);
+                    Interlocked.Increment(ref stateVersion);
                 }
                 isDirty = true;
             }
@@ -1494,10 +1601,11 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             }
 
             telemetry.RecordDocumentPatchApplied(DocumentId);
-            if (!await TryNotifyRegistryDeltaForPatchAsync(patchToApply, cmd.CancellationToken).ConfigureAwait(false))
-            {
-                await NotifyStateChangedAsync(cmd.CancellationToken).ConfigureAwait(false);
-            }
+            await HandlePostMutationNotificationsAsync(
+                registryDeltaKeys,
+                cmd.RegistryTriggerMode,
+                cmd.IsFireAndForget,
+                cmd.CancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1506,51 +1614,140 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         }
     }
 
-    private async ValueTask<bool> TryNotifyRegistryDeltaForPatchAsync(CrdtPatch patch, CancellationToken cancellationToken)
+    private async Task HandlePostMutationNotificationsAsync(
+        IReadOnlyList<string>? registryDeltaKeys,
+        RegistryObserverTriggerMode triggerMode,
+        bool isFireAndForgetCommand,
+        CancellationToken cancellationToken)
     {
-        if (typeof(TState) != typeof(CrdtRegistryState) ||
-            stateObservers.Length != 1 ||
-            stateObservers[0] is not OrchestratorRegistryStateObserver ||
-            serviceProvider.GetService<ICrdtDocumentOrchestrator>() is not CrdtDocumentOrchestrator concreteOrchestrator)
+        if (typeof(TState) != typeof(CrdtRegistryState))
         {
-            return false;
+            await NotifyStateChangedAsync(cancellationToken, skipOrchestratorRegistryObserver: false).ConfigureAwait(false);
+            return;
         }
 
+        var concreteOrchestrator = serviceProvider.GetService<ICrdtDocumentOrchestrator>() as CrdtDocumentOrchestrator;
+
+        switch (triggerMode)
+        {
+            case RegistryObserverTriggerMode.SuppressAll:
+                if (isFireAndForgetCommand && registryDeltaKeys is { Count: > 0 } && concreteOrchestrator is not null)
+                {
+                    concreteOrchestrator.TryMarkCatalogSynchronized();
+                }
+
+                await NotifyStateChangedAsync(cancellationToken, skipOrchestratorRegistryObserver: true).ConfigureAwait(false);
+                return;
+
+            case RegistryObserverTriggerMode.QueueKeysOnly:
+                if (registryDeltaKeys is { Count: > 0 } && concreteOrchestrator is not null)
+                {
+                    concreteOrchestrator.QueueRegistryDeltaKeys(registryDeltaKeys);
+                }
+
+                await NotifyStateChangedAsync(cancellationToken, skipOrchestratorRegistryObserver: true).ConfigureAwait(false);
+                return;
+
+            default:
+                if (registryDeltaKeys is { Count: > 0 } && concreteOrchestrator is not null)
+                {
+                    await concreteOrchestrator.EnqueueRegistryEntriesEvaluationAsync(registryDeltaKeys, cancellationToken).ConfigureAwait(false);
+                    await NotifyStateChangedAsync(cancellationToken, skipOrchestratorRegistryObserver: true).ConfigureAwait(false);
+                }
+                else
+                {
+                    await NotifyStateChangedAsync(cancellationToken, skipOrchestratorRegistryObserver: false).ConfigureAwait(false);
+                }
+
+                return;
+        }
+    }
+
+    private static bool TryExtractRegistryDeltaKeysForIntent(
+        IOperationIntent? intent,
+        string? targetProperty,
+        CrdtPatch generatedPatch,
+        out List<string>? deltaKeys)
+    {
+        if (string.Equals(targetProperty, nameof(CrdtRegistryState.Documents), StringComparison.Ordinal) &&
+            intent is MapSetIntent { Key: string registryKey } mapSet &&
+            !string.IsNullOrWhiteSpace(registryKey))
+        {
+            deltaKeys = new List<string>(2) { registryKey };
+            if (mapSet.Value is CrdtRegistryEntry entry)
+            {
+                var compositeKey = CrdtRegistryEntry.GetRegistryKey(entry.TypeAlias, entry.DocumentId);
+                if (!string.Equals(compositeKey, registryKey, StringComparison.Ordinal))
+                {
+                    deltaKeys.Add(compositeKey);
+                }
+            }
+
+            return true;
+        }
+
+        return TryExtractRegistryDeltaKeysFromPatch(generatedPatch, out deltaKeys);
+    }
+
+    private static bool TryExtractRegistryDeltaKeysFromPatch(CrdtPatch patch, out List<string>? deltaKeys)
+    {
+        deltaKeys = null;
         var ops = patch.Operations;
         if (ops == null || ops.Count == 0)
         {
             return false;
         }
 
-        var enqueuedAny = false;
         for (int i = 0; i < ops.Count; i++)
         {
             var val = ops[i].Value;
-            if (val is KeyValuePair<object, object?> { Value: CrdtRegistryEntry entryFromObj })
+            if (val is KeyValuePair<object, object?> kvpObj && kvpObj.Value is CrdtRegistryEntry entryFromObj)
             {
+                deltaKeys ??= new List<string>(ops.Count);
                 var compositeKey = CrdtRegistryEntry.GetRegistryKey(entryFromObj.TypeAlias, entryFromObj.DocumentId);
-                await concreteOrchestrator.EnqueueRegistryEntryEvaluationAsync(compositeKey, cancellationToken).ConfigureAwait(false);
-                enqueuedAny = true;
+                if (kvpObj.Key is string keyStr && !string.IsNullOrWhiteSpace(keyStr))
+                {
+                    deltaKeys.Add(keyStr);
+                    if (!string.Equals(compositeKey, keyStr, StringComparison.Ordinal))
+                    {
+                        deltaKeys.Add(compositeKey);
+                    }
+                }
+                else
+                {
+                    deltaKeys.Add(compositeKey);
+                }
             }
             else if (val is KeyValuePair<string, CrdtRegistryEntry> kvpTyped && kvpTyped.Value != null)
             {
+                deltaKeys ??= new List<string>(ops.Count);
                 var compositeKey = CrdtRegistryEntry.GetRegistryKey(kvpTyped.Value.TypeAlias, kvpTyped.Value.DocumentId);
-                await concreteOrchestrator.EnqueueRegistryEntryEvaluationAsync(compositeKey, cancellationToken).ConfigureAwait(false);
-                enqueuedAny = true;
+                if (!string.IsNullOrWhiteSpace(kvpTyped.Key))
+                {
+                    deltaKeys.Add(kvpTyped.Key);
+                    if (!string.Equals(compositeKey, kvpTyped.Key, StringComparison.Ordinal))
+                    {
+                        deltaKeys.Add(compositeKey);
+                    }
+                }
+                else
+                {
+                    deltaKeys.Add(compositeKey);
+                }
             }
             else if (val is CrdtRegistryEntry directEntry)
             {
-                var compositeKey = CrdtRegistryEntry.GetRegistryKey(directEntry.TypeAlias, directEntry.DocumentId);
-                await concreteOrchestrator.EnqueueRegistryEntryEvaluationAsync(compositeKey, cancellationToken).ConfigureAwait(false);
-                enqueuedAny = true;
+                deltaKeys ??= new List<string>(ops.Count);
+                deltaKeys.Add(CrdtRegistryEntry.GetRegistryKey(directEntry.TypeAlias, directEntry.DocumentId));
             }
             else
             {
+                deltaKeys = null;
                 return false;
             }
         }
 
-        return enqueuedAny;
+        return deltaKeys is { Count: > 0 };
     }
 
     private CrdtOperation NormalizeGeneratedOperationShardAndClock(CrdtOperation operation)
@@ -1661,6 +1858,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     var patchToApply = NormalizePatchShardId(cmd.Patch!.Value);
                     var result = syncApplicator.ApplyPatch(currentDoc, patchToApply);
                     documentBuffer.StoreFullDocument(result.Document);
+                    Interlocked.Increment(ref stateVersion);
+                    Interlocked.Increment(ref nonDeltaStateVersion);
                 }
                 isDirty = true;
             }
@@ -1728,6 +1927,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     using (EnterDocumentLock())
                     {
                         documentBuffer.StoreFullDocument(currentDoc);
+                        Interlocked.Increment(ref stateVersion);
+                        Interlocked.Increment(ref nonDeltaStateVersion);
                         isDirty = true;
                     }
                 }
@@ -1780,7 +1981,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             telemetry.RecordDocumentSnapshotMerged(DocumentId);
             if (stateChanged)
             {
-                await NotifyStateChangedAsync(cmd.CancellationToken).ConfigureAwait(false);
+                var skipOrchestratorRegistryObserver = cmd.RegistryTriggerMode != RegistryObserverTriggerMode.Default;
+                await NotifyStateChangedAsync(cmd.CancellationToken, skipOrchestratorRegistryObserver).ConfigureAwait(false);
                 logger.LogInformation("Merged full state snapshot for document {DocumentId}.", DocumentId);
             }
             else
@@ -2056,6 +2258,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 var currentDoc = documentBuffer.UnpackFullDocument();
                 metadataManager.EvictReplica(currentDoc, cmd.ReplicaIdToEvict!);
                 documentBuffer.StoreFullDocument(currentDoc);
+                Interlocked.Increment(ref stateVersion);
+                Interlocked.Increment(ref nonDeltaStateVersion);
                 isDirty = true;
             }
 
@@ -2082,6 +2286,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 var metadata = metadataManager.Initialize(freshInitialState);
                 var resetDoc = new CrdtDocument<TState>(freshInitialState, metadata);
                 documentBuffer.StoreFullDocument(resetDoc);
+                Interlocked.Increment(ref stateVersion);
+                Interlocked.Increment(ref nonDeltaStateVersion);
                 isDirty = true;
             }
 

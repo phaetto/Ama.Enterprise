@@ -323,12 +323,31 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
             var expectedShardDocIds = resMsg.ShardDocumentIds as IReadOnlyList<string>
                 ?? (resMsg.ShardDocumentIds is { Count: > 0 } ? new List<string>(resMsg.ShardDocumentIds) : null);
 
-            await targetDoc.MergeSnapshotAsync(resMsg.SnapshotData, resMsg.GlobalState, expectedShardDocIds, IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
-            snapshotsMergedCounter.Add(1, new KeyValuePair<string, object?>("replica_id", scope.ReplicaId));
-
-            if (string.Equals(targetDoc.DocumentId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
+            var isRegistryDocument = string.Equals(targetDoc.DocumentId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal);
+            if (isRegistryDocument &&
+                targetDoc is DistributedCrdtDocument<CrdtRegistryState> concreteRegistryDoc &&
+                scope.Orchestrator is CrdtDocumentOrchestrator concreteOrchestrator)
             {
-                await scope.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+                await concreteRegistryDoc.MergeSnapshotWithTriggerModeAsync(
+                    resMsg.SnapshotData,
+                    resMsg.GlobalState,
+                    expectedShardDocIds,
+                    IntentDeliveryMode.Acknowledged,
+                    RegistryObserverTriggerMode.SuppressAll,
+                    cancellationToken).ConfigureAwait(false);
+                snapshotsMergedCounter.Add(1, new KeyValuePair<string, object?>("replica_id", scope.ReplicaId));
+
+                await concreteOrchestrator.ReconcileRegistryCatalogAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await targetDoc.MergeSnapshotAsync(resMsg.SnapshotData, resMsg.GlobalState, expectedShardDocIds, IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+                snapshotsMergedCounter.Add(1, new KeyValuePair<string, object?>("replica_id", scope.ReplicaId));
+
+                if (isRegistryDocument)
+                {
+                    await scope.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+                }
             }
         }
         catch (Exception ex)

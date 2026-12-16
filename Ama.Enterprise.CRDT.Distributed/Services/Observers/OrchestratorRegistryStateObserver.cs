@@ -8,7 +8,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// Observes state changes on the system registry document and triggers orchestrator topology re-evaluation to promote or clean up documents.
+/// Observes full-state hydration, snapshot merges, or non-delta state changes on the system registry document
+/// and triggers catalog-only reconciliation without running ring demotions.
 /// </summary>
 public sealed class OrchestratorRegistryStateObserver : IDocumentStateObserver<CrdtRegistryState>
 {
@@ -34,11 +35,21 @@ public sealed class OrchestratorRegistryStateObserver : IDocumentStateObserver<C
         try
         {
             var orchestrator = serviceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
+            if (orchestrator.InitializationStage == OrchestratorInitializationStage.Initializing)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (orchestrator is CrdtDocumentOrchestrator concreteOrchestrator)
+            {
+                return concreteOrchestrator.ReconcileRegistryCatalogAsync(IntentDeliveryMode.FireAndForget, cancellationToken);
+            }
+
             return orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.FireAndForget, cancellationToken);
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Failed to trigger orchestrator topology re-evaluation after registry state change on {DocumentId}.", documentId);
+            logger.LogError(ex, "Failed to trigger orchestrator registry catalog reconciliation after registry state change on {DocumentId}.", documentId);
             return Task.CompletedTask;
         }
     }

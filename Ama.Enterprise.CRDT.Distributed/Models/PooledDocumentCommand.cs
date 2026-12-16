@@ -86,6 +86,21 @@ public enum DocumentCommandType
     ReevaluateTopology,
 
     /// <summary>
+    /// Reconciles queued delta entries from the system document registry in O(k) without scanning unrelated shards.
+    /// </summary>
+    ReconcileRegistryDelta,
+
+    /// <summary>
+    /// Reconciles the full system document registry catalog for promotions and tombstones without triggering ring demotions.
+    /// </summary>
+    ReconcileRegistryCatalog,
+
+    /// <summary>
+    /// Evaluates epoch-guarded consistent-hash ring shard ownership to promote newly local shards and demote unowned shards.
+    /// </summary>
+    RebalanceShardRing,
+
+    /// <summary>
     /// Executes a high-priority reactive soft journal trim across the active scope shards.
     /// </summary>
     TrimJournal,
@@ -202,6 +217,11 @@ public sealed class PooledDocumentCommand : IValueTaskSource
     public bool IsFireAndForget { get; set; }
 
     /// <summary>
+    /// Gets or sets how system registry mutations notify the orchestrator reconciliation pipeline.
+    /// </summary>
+    internal RegistryObserverTriggerMode RegistryTriggerMode { get; set; }
+
+    /// <summary>
     /// Gets or sets the cancellation token for the command.
     /// </summary>
     public CancellationToken CancellationToken { get; set; }
@@ -229,6 +249,9 @@ public sealed class PooledDocumentCommand : IValueTaskSource
             DocumentCommandType.CreateDocument => CrdtCommandPriority.High,
             DocumentCommandType.DeleteDocument => CrdtCommandPriority.High,
             DocumentCommandType.ReevaluateTopology => CrdtCommandPriority.High,
+            DocumentCommandType.ReconcileRegistryDelta => CrdtCommandPriority.High,
+            DocumentCommandType.ReconcileRegistryCatalog => CrdtCommandPriority.High,
+            DocumentCommandType.RebalanceShardRing => CrdtCommandPriority.High,
             DocumentCommandType.TrimJournal => CrdtCommandPriority.High,
             DocumentCommandType.GetSnapshotData => CrdtCommandPriority.High,
             DocumentCommandType.Checkpoint => CrdtCommandPriority.High,
@@ -291,6 +314,7 @@ public sealed class PooledDocumentCommand : IValueTaskSource
         ReplicaIdToEvict = null;
         OldReplicaId = null;
         IsFireAndForget = false;
+        RegistryTriggerMode = RegistryObserverTriggerMode.Default;
         CancellationToken = default;
 
         ResultSnapshotData = null;

@@ -170,7 +170,7 @@ public static class Program
         services.AddDistributedCrdtQuery<FleetState, PurgeOfflineDevicesCommand, PurgeOfflineDevicesSummaryDto, PurgeOfflineDevicesMapReduce>("fleet-purge-offline");
 
         // Register Showcase file-based CRDT storage overriding memory fallbacks for all documents
-        // services.AddDistributedCrdtStorage<ShowCaseCrdtStorage>();
+        //services.AddDistributedCrdtStorage<ShowCaseCrdtStorage>();
 
         // Register the background multi-document orchestration and route inbound intents from the network
         services.AddDistributedCrdtReplica(replicaId, "internal");
@@ -190,6 +190,7 @@ public static class Program
                 options.ListenPort = currentPort;
                 options.ListenHost = "127.0.0.1";
                 options.MaxMessageSize = int.MaxValue;
+                options.SendTimeout = TimeSpan.FromSeconds(60);
             })
             .AddUdpPeerDiscovery(options =>
             {
@@ -205,6 +206,8 @@ public static class Program
             .ConfigureFailureDetector(options =>
             {
                 options.HeartbeatInterval = TimeSpan.FromSeconds(30);
+                options.ConsecutiveSendFailuresForSuspect = 1;
+                options.ConsecutiveSendFailuresForDead = 1;
             });
 
           // TODO: HAS MEM LEAK

@@ -40,6 +40,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
     private readonly IDocumentFactoryRegistry documentFactoryRegistry;
     private readonly IDocumentCommandStripePool stripePool;
     private readonly bool ownsFallbackStripePool;
+    private readonly ICrdtTopologyReconciler topologyReconciler;
     private readonly string scopeReplicaId;
     private DistributedCrdtScopeManager? scopeManager;
     private readonly ICrdtOrchestratorObserver[] orchestratorObservers;
@@ -53,8 +54,17 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
     private readonly SemaphoreSlim initializeLock = new(1, 1);
     private readonly TaskCompletionSource initializationGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private int syncPending;
-    private int pendingFullSyncRequired;
+    private const long MaxRingStabilizationDeferralMultiplier = 5L;
+
+    private readonly Lock ringStabilizationLock = new();
+    private readonly CancellationTokenSource disposeCts = new();
+    private CancellationTokenSource? ringStabilizationCts;
+    private long ringStabilizationFirstQueuedTicks;
+
+    private int deltaSyncPending;
+    private int catalogSyncPending;
+    private int ringRebalancePending;
+    private int inFlightDirectPromotions;
     private readonly ConcurrentQueue<string> pendingRegistryDeltaKeys = new();
     private int scopePendingCommandCount;
     private int disposed;
@@ -118,7 +128,8 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         IDistributedCrdtTelemetry telemetry,
         IDocumentFactoryRegistry? documentFactoryRegistry = null,
         ICrdtStringPool? stringPool = null,
-        IDocumentCommandStripePool? stripePool = null)
+        IDocumentCommandStripePool? stripePool = null,
+        ICrdtTopologyReconciler? topologyReconciler = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -157,49 +168,92 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         }
 
         this.stripePool = resolvedStripePool;
+
+        var resolvedTopologyReconciler = topologyReconciler ?? this.serviceProvider.GetService<ICrdtTopologyReconciler>();
+        if (resolvedTopologyReconciler is null)
+        {
+            var loggerFactory = this.serviceProvider.GetService<ILoggerFactory>();
+            var reconcilerLogger = loggerFactory?.CreateLogger<CrdtTopologyReconciler>()
+                ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<CrdtTopologyReconciler>.Instance;
+            resolvedTopologyReconciler = new CrdtTopologyReconciler(
+                this.serviceProvider,
+                this.storage,
+                this.distributionManager,
+                this.remoteProxyClient,
+                this.documentFactoryRegistry,
+                this.telemetry,
+                options,
+                reconcilerLogger,
+                this.serviceProvider.GetService<IClusterStateTracker>(),
+                this.serviceProvider.GetService<IShardVersionVectorManager>(),
+                this.stringPool);
+        }
+
+        this.topologyReconciler = resolvedTopologyReconciler;
     }
 
     /// <inheritdoc />
-    public async Task InitializeAsync(CancellationToken cancellationToken = default)
+    public Task InitializeAsync(CancellationToken cancellationToken = default)
     {
-        if (Volatile.Read(ref disposed) != 0)
+        if (Volatile.Read(ref disposed) != 0 ||
+            (InitializationStage == OrchestratorInitializationStage.Initialized && Registry != null))
         {
-            return;
+            return Task.CompletedTask;
         }
 
-        if (InitializationStage == OrchestratorInitializationStage.Initialized && Registry != null)
-        {
-            await ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        await initializeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (Volatile.Read(ref disposed) != 0)
-            {
-                return;
-            }
-
-            if (InitializationStage == OrchestratorInitializationStage.Initialized && Registry != null)
-            {
-                await ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
-            await ProcessInitializeInternalAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            initializeLock.Release();
-        }
+        return InitializeSlowAsync(cancellationToken);
     }
 
     /// <inheritdoc />
     public Task ReevaluateTopologyAsync(CancellationToken cancellationToken = default)
     {
-        Interlocked.Exchange(ref pendingFullSyncRequired, 1);
         return ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, cancellationToken);
+    }
+
+    /// <summary>
+    /// Queues extracted delta registry keys without scheduling an orchestrator command, allowing an acknowledged caller to await a single delta pass.
+    /// </summary>
+    internal void QueueRegistryDeltaKeys(IReadOnlyList<string> registryKeys)
+    {
+        ArgumentNullException.ThrowIfNull(registryKeys);
+
+        for (int i = 0; i < registryKeys.Count; i++)
+        {
+            var key = registryKeys[i];
+            if (!string.IsNullOrWhiteSpace(key))
+            {
+                pendingRegistryDeltaKeys.Enqueue(stringPool.GetOrAdd(key));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Enqueues a batch of delta registry entry keys and schedules a single coalesced delta reconciliation pass.
+    /// </summary>
+    internal Task EnqueueRegistryEntriesEvaluationAsync(IReadOnlyList<string> registryKeys, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(registryKeys);
+
+        var enqueuedAny = false;
+        for (int i = 0; i < registryKeys.Count; i++)
+        {
+            var key = registryKeys[i];
+            if (!string.IsNullOrWhiteSpace(key))
+            {
+                pendingRegistryDeltaKeys.Enqueue(stringPool.GetOrAdd(key));
+                enqueuedAny = true;
+            }
+        }
+
+        if (!enqueuedAny)
+        {
+            return Task.CompletedTask;
+        }
+
+        return ScheduleOrchestratorTopologyCommandFireAndForgetAsync(
+            DocumentCommandType.ReconcileRegistryDelta,
+            ref deltaSyncPending,
+            cancellationToken);
     }
 
     /// <summary>
@@ -214,41 +268,160 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         }
 
         pendingRegistryDeltaKeys.Enqueue(stringPool.GetOrAdd(registryKey));
-        return ScheduleReevaluateTopologyFireAndForgetAsync(cancellationToken);
+        return ScheduleOrchestratorTopologyCommandFireAndForgetAsync(
+            DocumentCommandType.ReconcileRegistryDelta,
+            ref deltaSyncPending,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Reconciles queued delta entries from the system registry in O(k) without scanning unrelated shards or running ring demotions.
+    /// </summary>
+    internal Task ReconcileRegistryDeltaAsync(IntentDeliveryMode deliveryMode, CancellationToken cancellationToken = default)
+    {
+        return ExecuteOrEnqueueTopologyCommandAsync(
+            DocumentCommandType.ReconcileRegistryDelta,
+            ref deltaSyncPending,
+            deliveryMode,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Reconciles the system registry catalog for promotions and tombstones without triggering ring demotions or outbound snapshot pushes.
+    /// </summary>
+    internal Task ReconcileRegistryCatalogAsync(IntentDeliveryMode deliveryMode, CancellationToken cancellationToken = default)
+    {
+        return ExecuteOrEnqueueTopologyCommandAsync(
+            DocumentCommandType.ReconcileRegistryCatalog,
+            ref catalogSyncPending,
+            deliveryMode,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Evaluates epoch-guarded consistent-hash ring shard ownership to promote newly owned shards and demote unowned shards.
+    /// </summary>
+    internal Task RebalanceShardRingAsync(IntentDeliveryMode deliveryMode, CancellationToken cancellationToken = default)
+    {
+        return ExecuteOrEnqueueTopologyCommandAsync(
+            DocumentCommandType.RebalanceShardRing,
+            ref ringRebalancePending,
+            deliveryMode,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Advances the reconciled catalog version stamp when no direct promotions or delta keys remain in flight.
+    /// </summary>
+    internal void TryMarkCatalogSynchronized()
+    {
+        if (Volatile.Read(ref inFlightDirectPromotions) != 0 || !pendingRegistryDeltaKeys.IsEmpty)
+        {
+            return;
+        }
+
+        var registry = Registry;
+        if (registry is not DistributedCrdtDocument<CrdtRegistryState> concreteRegistry)
+        {
+            return;
+        }
+
+        var observedVersion = concreteRegistry.StateVersion;
+        if (observedVersion <= 0 || Volatile.Read(ref inFlightDirectPromotions) != 0 || !pendingRegistryDeltaKeys.IsEmpty)
+        {
+            return;
+        }
+
+        topologyReconciler.TryMarkCatalogSynchronized(registry, pendingRegistryDeltaKeys, observedVersion);
     }
 
     /// <inheritdoc />
-    public async Task ReevaluateTopologyAsync(IntentDeliveryMode deliveryMode, CancellationToken cancellationToken = default)
+    public Task EnsureRingEpochRebalancedAsync(CancellationToken cancellationToken = default)
     {
-        Interlocked.Exchange(ref pendingFullSyncRequired, 1);
+        return EnsureRingEpochRebalancedAsync(IntentDeliveryMode.Acknowledged, cancellationToken);
+    }
 
-        if (InitializationStage != OrchestratorInitializationStage.Initialized)
+    /// <inheritdoc />
+    public Task EnsureRingEpochRebalancedAsync(IntentDeliveryMode deliveryMode, CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref disposed) != 0)
         {
-            if (deliveryMode == IntentDeliveryMode.FireAndForget)
-            {
-                Interlocked.Exchange(ref syncPending, 1);
-                return;
-            }
-
-            await WaitForOrchestratorInitializedAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        if (IsCurrentThreadOrchestratorProcessor && deliveryMode != IntentDeliveryMode.FireAndForget)
-        {
-            Interlocked.Exchange(ref syncPending, 0);
-            await ProcessSyncDocumentsInternalAsync(cancellationToken).ConfigureAwait(false);
-            return;
+            return Task.CompletedTask;
         }
 
         if (deliveryMode == IntentDeliveryMode.FireAndForget)
         {
-            await ScheduleReevaluateTopologyFireAndForgetAsync(cancellationToken).ConfigureAwait(false);
+            if (InitializationStage != OrchestratorInitializationStage.Initialized)
+            {
+                Interlocked.Exchange(ref ringRebalancePending, 1);
+                return Task.CompletedTask;
+            }
+
+            if (!topologyReconciler.IsRingRebalanceRequired(Registry))
+            {
+                CancelPendingRingStabilizationTimer();
+                return Task.CompletedTask;
+            }
+
+            if (options.EnableSharding && options.TopologyStabilizationDelayMilliseconds > 0)
+            {
+                ScheduleStabilizedRingRebalance();
+                return Task.CompletedTask;
+            }
+
+            CancelPendingRingStabilizationTimer();
+            return ScheduleOrchestratorTopologyCommandFireAndForgetAsync(
+                DocumentCommandType.RebalanceShardRing,
+                ref ringRebalancePending,
+                cancellationToken);
+        }
+
+        return ExecuteAcknowledgedEnsureRingRebalancedAsync(cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public Task ReevaluateTopologyAsync(IntentDeliveryMode deliveryMode, CancellationToken cancellationToken = default)
+    {
+        CancelPendingRingStabilizationTimer();
+        return ExecuteOrEnqueueTopologyCommandAsync(
+            DocumentCommandType.ReevaluateTopology,
+            ref ringRebalancePending,
+            deliveryMode,
+            cancellationToken);
+    }
+
+    private Task ExecuteOrEnqueueTopologyCommandAsync(
+        DocumentCommandType commandType,
+        ref int pendingFlag,
+        IntentDeliveryMode deliveryMode,
+        CancellationToken cancellationToken)
+    {
+        if (deliveryMode == IntentDeliveryMode.FireAndForget)
+        {
+            return ScheduleOrchestratorTopologyCommandFireAndForgetAsync(commandType, ref pendingFlag, cancellationToken);
+        }
+
+        return ExecuteAcknowledgedTopologyCommandAsync(commandType, cancellationToken);
+    }
+
+    private async Task ExecuteAcknowledgedTopologyCommandAsync(
+        DocumentCommandType commandType,
+        CancellationToken cancellationToken)
+    {
+        if (InitializationStage != OrchestratorInitializationStage.Initialized)
+        {
+            await WaitForOrchestratorInitializedAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (IsCurrentThreadOrchestratorProcessor)
+        {
+            await DispatchTopologyReconciliationByTypeAsync(commandType, cancellationToken).ConfigureAwait(false);
             return;
         }
 
         var cmd = stripePool.RentCommand();
         cmd.Target = this;
-        cmd.Type = DocumentCommandType.ReevaluateTopology;
+        cmd.Type = commandType;
         cmd.CancellationToken = cancellationToken;
 
         Interlocked.Increment(ref scopePendingCommandCount);
@@ -263,22 +436,32 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         }
     }
 
-    private async Task ScheduleReevaluateTopologyFireAndForgetAsync(CancellationToken cancellationToken)
+    private Task ScheduleOrchestratorTopologyCommandFireAndForgetAsync(
+        DocumentCommandType commandType,
+        ref int pendingFlag,
+        CancellationToken cancellationToken)
     {
         if (InitializationStage != OrchestratorInitializationStage.Initialized)
         {
-            Interlocked.Exchange(ref syncPending, 1);
-            return;
+            Interlocked.Exchange(ref pendingFlag, 1);
+            return Task.CompletedTask;
         }
 
-        if (Interlocked.Exchange(ref syncPending, 1) == 1)
+        if (Interlocked.Exchange(ref pendingFlag, 1) == 1)
         {
-            return;
+            return Task.CompletedTask;
         }
 
+        return EnqueueFireAndForgetTopologyCommandCoreAsync(commandType, cancellationToken);
+    }
+
+    private async Task EnqueueFireAndForgetTopologyCommandCoreAsync(
+        DocumentCommandType commandType,
+        CancellationToken cancellationToken)
+    {
         var ffCmd = stripePool.RentCommand();
         ffCmd.Target = this;
-        ffCmd.Type = DocumentCommandType.ReevaluateTopology;
+        ffCmd.Type = commandType;
         ffCmd.PriorityOverride = CrdtCommandPriority.Normal;
         ffCmd.IsFireAndForget = true;
         ffCmd.CancellationToken = CancellationToken.None;
@@ -292,9 +475,9 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         if (IsCurrentThreadOrchestratorProcessor)
         {
             Interlocked.Decrement(ref scopePendingCommandCount);
-            Interlocked.Exchange(ref syncPending, 0);
+            ResetPendingFlagForCommandType(commandType);
             stripePool.ReturnCommand(ffCmd);
-            await ProcessSyncDocumentsInternalAsync(cancellationToken).ConfigureAwait(false);
+            await DispatchTopologyReconciliationByTypeAsync(commandType, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -305,7 +488,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         catch
         {
             Interlocked.Decrement(ref scopePendingCommandCount);
-            Interlocked.Exchange(ref syncPending, 0);
+            ResetPendingFlagForCommandType(commandType);
             stripePool.ReturnCommand(ffCmd);
             throw;
         }
@@ -1005,12 +1188,38 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
         if (Registry != null && string.Equals(Registry.DocumentId, documentId, StringComparison.Ordinal) && Registry is IDistributedCrdtDocument<TState> registryTyped)
         {
-            var applied = await registryTyped.ApplyRemoteIntentAsync(intent, targetProperty, patcher, deliveryMode, cancellationToken).ConfigureAwait(false);
-            if (applied && deliveryMode == IntentDeliveryMode.Acknowledged)
+            if (deliveryMode == IntentDeliveryMode.Acknowledged && registryTyped is DistributedCrdtDocument<CrdtRegistryState> concreteRegistry)
             {
-                await ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+                var applied = await concreteRegistry.ApplyRemoteIntentWithTriggerModeAsync(
+                    intent,
+                    targetProperty,
+                    patcher,
+                    deliveryMode,
+                    RegistryObserverTriggerMode.QueueKeysOnly,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (applied)
+                {
+                    if (!pendingRegistryDeltaKeys.IsEmpty)
+                    {
+                        await ReconcileRegistryDeltaAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+                    }
+                    else if (topologyReconciler.IsCatalogDiffRequired(Registry))
+                    {
+                        await ReconcileRegistryCatalogAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                return applied;
             }
-            return applied;
+
+            var fallbackApplied = await registryTyped.ApplyRemoteIntentAsync(intent, targetProperty, patcher, deliveryMode, cancellationToken).ConfigureAwait(false);
+            if (fallbackApplied && deliveryMode == IntentDeliveryMode.Acknowledged)
+            {
+                await ReconcileRegistryCatalogAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+            }
+
+            return fallbackApplied;
         }
 
         var fastTypedDoc = TryGetLocalDocument<TState>(documentId);
@@ -1063,11 +1272,32 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
         if (Registry != null && string.Equals(Registry.DocumentId, documentId, StringComparison.Ordinal) && Registry is IDistributedCrdtDocument<TState> registryTyped)
         {
+            if (deliveryMode == IntentDeliveryMode.Acknowledged && registryTyped is DistributedCrdtDocument<CrdtRegistryState> concreteRegistry)
+            {
+                await concreteRegistry.ApplyPatchWithTriggerModeAsync(
+                    patch,
+                    deliveryMode,
+                    RegistryObserverTriggerMode.QueueKeysOnly,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (!pendingRegistryDeltaKeys.IsEmpty)
+                {
+                    await ReconcileRegistryDeltaAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+                }
+                else if (topologyReconciler.IsCatalogDiffRequired(Registry))
+                {
+                    await ReconcileRegistryCatalogAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+                }
+
+                return;
+            }
+
             await registryTyped.ApplyPatchAsync(patch, deliveryMode, cancellationToken).ConfigureAwait(false);
             if (deliveryMode == IntentDeliveryMode.Acknowledged)
             {
-                await ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+                await ReconcileRegistryCatalogAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
             }
+
             return;
         }
 
@@ -1119,6 +1349,72 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         var registry = Registry ?? throw new InvalidOperationException("Orchestrator registry is not initialized. Ensure InitializeAsync is called.");
         var registryKey = CrdtRegistryEntry.GetRegistryKey(typeAlias, documentId);
         var intent = new MapSetIntent(registryKey, new CrdtRegistryEntry(documentId, typeAlias, false));
+
+        if (Registry is DistributedCrdtDocument<CrdtRegistryState> concreteRegistry)
+        {
+            if (deliveryMode == IntentDeliveryMode.FireAndForget)
+            {
+                var promotedLocalDoc = await EnsureLocalDocumentRegisteredForFireAndForgetAsync(
+                    documentId,
+                    typeAlias,
+                    isBrandNewCreation: true,
+                    cancellationToken).ConfigureAwait(false);
+
+                var ffTriggerMode = promotedLocalDoc is not null
+                    ? RegistryObserverTriggerMode.SuppressAll
+                    : RegistryObserverTriggerMode.Default;
+
+                var ffApplied = await concreteRegistry.ApplyRemoteIntentWithTriggerModeAsync(
+                    intent,
+                    nameof(CrdtRegistryState.Documents),
+                    patcher,
+                    deliveryMode,
+                    ffTriggerMode,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (ffApplied)
+                {
+                    logger.LogDebug("Forwarded creation intent for document {DocumentId} ({TypeAlias}).", documentId, typeAlias);
+                }
+                else
+                {
+                    logger.LogWarning("Failed to forward creation intent for document {DocumentId} ({TypeAlias}).", documentId, typeAlias);
+                }
+
+                return;
+            }
+
+            Interlocked.Increment(ref inFlightDirectPromotions);
+            try
+            {
+                var applied = await concreteRegistry.ApplyRemoteIntentWithTriggerModeAsync(
+                    intent,
+                    nameof(CrdtRegistryState.Documents),
+                    patcher,
+                    deliveryMode,
+                    RegistryObserverTriggerMode.SuppressAll,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (applied)
+                {
+                    await PromoteSingleDocumentAsync(documentId, typeAlias, deliveryMode, cancellationToken).ConfigureAwait(false);
+                    logger.LogDebug("Forwarded creation intent for document {DocumentId} ({TypeAlias}).", documentId, typeAlias);
+                }
+                else
+                {
+                    logger.LogWarning("Failed to forward creation intent for document {DocumentId} ({TypeAlias}).", documentId, typeAlias);
+                }
+            }
+            finally
+            {
+                if (Interlocked.Decrement(ref inFlightDirectPromotions) == 0)
+                {
+                    TryMarkCatalogSynchronized();
+                }
+            }
+
+            return;
+        }
 
         if (Registry is IDistributedCrdtDocument<CrdtRegistryState> registryTyped)
         {
@@ -1265,11 +1561,45 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
         var commandPipeline = serviceProvider.GetRequiredService<IDocumentCommandPipeline>();
         await commandPipeline.FlushAsync(cancellationToken).ConfigureAwait(false);
+        if (ownsFallbackStripePool)
+        {
+            await stripePool.FlushScopeAsync(scopeReplicaId, cancellationToken).ConfigureAwait(false);
+        }
 
         if (InitializationStage == OrchestratorInitializationStage.Initialized && Volatile.Read(ref disposed) == 0)
         {
-            await ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
-            await commandPipeline.FlushAsync(cancellationToken).ConfigureAwait(false);
+            var reconciledAny = false;
+
+            if (topologyReconciler.IsRingRebalanceRequired(Registry))
+            {
+                await EnsureRingEpochRebalancedAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+                reconciledAny = true;
+            }
+            else
+            {
+                CancelPendingRingStabilizationTimer();
+
+                if (!pendingRegistryDeltaKeys.IsEmpty || Volatile.Read(ref deltaSyncPending) != 0)
+                {
+                    await ReconcileRegistryDeltaAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+                    reconciledAny = true;
+                }
+
+                if (Volatile.Read(ref catalogSyncPending) != 0 || topologyReconciler.IsCatalogDiffRequired(Registry))
+                {
+                    await ReconcileRegistryCatalogAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+                    reconciledAny = true;
+                }
+            }
+
+            if (reconciledAny)
+            {
+                await commandPipeline.FlushAsync(cancellationToken).ConfigureAwait(false);
+                if (ownsFallbackStripePool)
+                {
+                    await stripePool.FlushScopeAsync(scopeReplicaId, cancellationToken).ConfigureAwait(false);
+                }
+            }
         }
 
         foreach (var doc in activeDocuments.Values)
@@ -1343,9 +1673,11 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
                 case DocumentCommandType.CreateDocument:
                     await ProcessPromoteDocumentInternalAsync(cmd.DocumentId!, cmd.TypeAlias!, cmd.CancellationToken).ConfigureAwait(false);
                     break;
+                case DocumentCommandType.ReconcileRegistryDelta:
+                case DocumentCommandType.ReconcileRegistryCatalog:
+                case DocumentCommandType.RebalanceShardRing:
                 case DocumentCommandType.ReevaluateTopology:
-                    Interlocked.Exchange(ref syncPending, 0);
-                    await ProcessSyncDocumentsInternalAsync(cmd.CancellationToken).ConfigureAwait(false);
+                    await DispatchTopologyReconciliationByTypeAsync(cmd.Type, cmd.CancellationToken).ConfigureAwait(false);
                     break;
                 case DocumentCommandType.FlushBarrier:
                     break;
@@ -1369,6 +1701,16 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         }
 
         initializationGate.TrySetResult();
+        CancelPendingRingStabilizationTimer();
+
+        try
+        {
+            disposeCts.Cancel();
+            disposeCts.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
 
         if (ownsFallbackStripePool && stripePool is IDisposable disposableStripePool)
         {
@@ -1415,11 +1757,29 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         }
     }
 
+    private async Task InitializeSlowAsync(CancellationToken cancellationToken)
+    {
+        await initializeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (Volatile.Read(ref disposed) != 0 ||
+                (InitializationStage == OrchestratorInitializationStage.Initialized && Registry != null))
+            {
+                return;
+            }
+
+            await ProcessInitializeInternalAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            initializeLock.Release();
+        }
+    }
+
     private async Task ProcessInitializeInternalAsync(CancellationToken cancellationToken)
     {
         if (InitializationStage == OrchestratorInitializationStage.Initialized && Registry != null)
         {
-            await ProcessSyncDocumentsInternalAsync(cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -1449,16 +1809,48 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             var versionVectorManager = serviceProvider.GetRequiredService<IShardVersionVectorManager>();
             versionVectorManager.EnsureShardRegistered(Registry.ShardId);
 
-            Interlocked.Exchange(ref syncPending, 0);
-            Interlocked.Exchange(ref pendingFullSyncRequired, 1);
-            await ProcessSyncDocumentsInternalAsync(cancellationToken).ConfigureAwait(false);
+            CancelPendingRingStabilizationTimer();
+            Interlocked.Exchange(ref deltaSyncPending, 0);
+            Interlocked.Exchange(ref catalogSyncPending, 0);
+            Interlocked.Exchange(ref ringRebalancePending, 0);
+
+            var initialOutcome = await topologyReconciler.RebalanceShardRingAsync(
+                Registry,
+                pendingRegistryDeltaKeys,
+                activeDocuments,
+                shardIdCache,
+                forceRebalance: true,
+                cancellationToken).ConfigureAwait(false);
 
             Volatile.Write(ref initializationStage, (int)OrchestratorInitializationStage.Initialized);
             initializationGate.TrySetResult();
 
-            if (Interlocked.Exchange(ref syncPending, 0) != 0)
+            if (initialOutcome.TopologyChanged)
             {
-                await ScheduleReevaluateTopologyFireAndForgetAsync(CancellationToken.None).ConfigureAwait(false);
+                await NotifyTopologyChangedAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (Interlocked.Exchange(ref ringRebalancePending, 0) != 0 && topologyReconciler.IsRingRebalanceRequired(Registry))
+            {
+                await EnsureRingEpochRebalancedAsync(IntentDeliveryMode.FireAndForget, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            if (Volatile.Read(ref ringRebalancePending) == 0)
+            {
+                if (Interlocked.Exchange(ref catalogSyncPending, 0) != 0 || topologyReconciler.IsCatalogDiffRequired(Registry))
+                {
+                    await ScheduleOrchestratorTopologyCommandFireAndForgetAsync(
+                        DocumentCommandType.ReconcileRegistryCatalog,
+                        ref catalogSyncPending,
+                        CancellationToken.None).ConfigureAwait(false);
+                }
+                else if (Interlocked.Exchange(ref deltaSyncPending, 0) != 0 || !pendingRegistryDeltaKeys.IsEmpty)
+                {
+                    await ScheduleOrchestratorTopologyCommandFireAndForgetAsync(
+                        DocumentCommandType.ReconcileRegistryDelta,
+                        ref deltaSyncPending,
+                        CancellationToken.None).ConfigureAwait(false);
+                }
             }
         }
         catch
@@ -1581,7 +1973,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             {
                 Interlocked.Decrement(ref scopePendingCommandCount);
                 stripePool.ReturnCommand(ffCmd);
-                _ = ReevaluateTopologyAsync(IntentDeliveryMode.FireAndForget, CancellationToken.None);
+                _ = ReconcileRegistryCatalogAsync(IntentDeliveryMode.FireAndForget, CancellationToken.None);
                 return;
             }
 
@@ -1618,357 +2010,92 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         }
     }
 
-    private async Task ProcessSyncDocumentsInternalAsync(CancellationToken cancellationToken)
+    private void ResetPendingFlagForCommandType(DocumentCommandType commandType)
     {
+        switch (commandType)
+        {
+            case DocumentCommandType.ReconcileRegistryDelta:
+                Interlocked.Exchange(ref deltaSyncPending, 0);
+                break;
+            case DocumentCommandType.ReconcileRegistryCatalog:
+                Interlocked.Exchange(ref catalogSyncPending, 0);
+                break;
+            case DocumentCommandType.RebalanceShardRing:
+            case DocumentCommandType.ReevaluateTopology:
+                Interlocked.Exchange(ref ringRebalancePending, 0);
+                break;
+        }
+    }
+
+    private async Task DispatchTopologyReconciliationByTypeAsync(DocumentCommandType commandType, CancellationToken cancellationToken)
+    {
+        ResetPendingFlagForCommandType(commandType);
+
         try
         {
             var registry = Registry ?? throw new InvalidOperationException("Orchestrator registry is not initialized. Ensure InitializeAsync is called.");
-            var registryMap = registry.ReadData().Documents;
-            bool changed = false;
+            CrdtTopologyReconcileOutcomeDto outcome;
 
-            var versionVectorManager = serviceProvider.GetRequiredService<IShardVersionVectorManager>();
-            versionVectorManager.EnsureShardRegistered(registry.ShardId);
-
-            var requiresFullScan = Interlocked.Exchange(ref pendingFullSyncRequired, 0) != 0;
-            if (!requiresFullScan)
+            switch (commandType)
             {
-                await ProcessDeltaRegistryEntriesInternalAsync(registry, registryMap, versionVectorManager, cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
-            while (pendingRegistryDeltaKeys.TryDequeue(out _))
-            {
-            }
-
-            var demotedDocs = new List<IDistributedCrdtDocument>();
-            var shardLocalityCache = new Dictionary<string, bool>(StringComparer.Ordinal);
-
-            async ValueTask<bool> IsShardLocalCachedAsync(string targetShardId)
-            {
-                if (shardLocalityCache.TryGetValue(targetShardId, out var isLocal))
-                {
-                    return isLocal;
-                }
-
-                isLocal = await distributionManager.IsShardLocalAsync(targetShardId, cancellationToken).ConfigureAwait(false);
-                shardLocalityCache[targetShardId] = isLocal;
-                return isLocal;
-            }
-
-            var toDelete = new List<string>();
-            var toDemote = new List<string>();
-
-            foreach (var kvp in registryMap)
-            {
-                var entry = kvp.Value;
-                var compositeKey = CrdtRegistryEntry.GetRegistryKey(entry.TypeAlias, entry.DocumentId);
-
-                if (!entry.IsDeleted)
-                {
-                    if (!activeDocuments.ContainsKey(compositeKey))
+                case DocumentCommandType.ReconcileRegistryDelta:
+                    outcome = await topologyReconciler.ReconcileRegistryDeltaAsync(
+                        registry,
+                        pendingRegistryDeltaKeys,
+                        activeDocuments,
+                        shardIdCache,
+                        cancellationToken).ConfigureAwait(false);
+                    TryMarkCatalogSynchronized();
+                    break;
+                case DocumentCommandType.ReconcileRegistryCatalog:
+                    outcome = await topologyReconciler.ReconcileRegistryCatalogDiffAsync(
+                        registry,
+                        pendingRegistryDeltaKeys,
+                        activeDocuments,
+                        shardIdCache,
+                        forceScan: false,
+                        cancellationToken).ConfigureAwait(false);
+                    break;
+                case DocumentCommandType.RebalanceShardRing:
+                    if (!topologyReconciler.IsRingRebalanceRequired(registry))
                     {
-                        var factory = ResolveDocumentFactory(entry.TypeAlias);
-                        if (factory != null)
-                        {
-                            if (!shardIdCache.TryGetValue(compositeKey, out var shardId))
-                            {
-                                shardId = stringPool.GetOrAdd(factory.GetShardId(serviceProvider, entry.DocumentId));
-                                shardIdCache.TryAdd(compositeKey, shardId);
-                            }
-
-                            if (await IsShardLocalCachedAsync(shardId).ConfigureAwait(false))
-                            {
-                                var doc = factory.CreateDocument(serviceProvider, entry.DocumentId);
-                                await doc.InitializeAsync(cancellationToken).ConfigureAwait(false);
-
-                                if (activeDocuments.TryAdd(compositeKey, doc))
-                                {
-                                    changed = true;
-                                    telemetry.RecordOrchestratorDocumentCreated(entry.DocumentId);
-                                    logger.LogDebug("Mapped new active CRDT document: {DocumentId} ({TypeAlias})", entry.DocumentId, entry.TypeAlias);
-
-                                    versionVectorManager.EnsureShardRegistered(doc.ShardId);
-                                }
-                                else
-                                {
-                                    try
-                                    {
-                                        if (doc is IDisposable d) d.Dispose();
-                                    }
-                                    catch (ObjectDisposedException) { }
-                                }
-                            }
-                        }
-                        else
-                        {
-                            logger.LogWarning("Cannot find document factory for type alias: {TypeAlias}", entry.TypeAlias);
-                        }
-                    }
-                    else if (activeDocuments.TryGetValue(compositeKey, out var activeDoc))
-                    {
-                        if (!await IsShardLocalCachedAsync(activeDoc.ShardId).ConfigureAwait(false))
-                        {
-                            if (activeDocuments.TryRemove(compositeKey, out var removedDoc))
-                            {
-                                demotedDocs.Add(removedDoc);
-                                changed = true;
-                                logger.LogDebug("Removed CRDT document footprint: {DocumentId} ({TypeAlias})", entry.DocumentId, entry.TypeAlias);
-                            }
-                        }
-                    }
-                }
-                else if (activeDocuments.ContainsKey(compositeKey) || activeDocuments.ContainsKey(entry.DocumentId))
-                {
-                    toDelete.Add(compositeKey);
-                    if (!string.Equals(compositeKey, entry.DocumentId, StringComparison.Ordinal))
-                    {
-                        toDelete.Add(entry.DocumentId);
-                    }
-                }
-            }
-
-            foreach (var active in activeDocuments)
-            {
-                if (TryFindRegistryEntry(registryMap, active.Value.DocumentId, active.Value.TypeAlias, out var entry))
-                {
-                    if (entry != null && entry.IsDeleted)
-                    {
-                        toDelete.Add(active.Key);
-                    }
-                }
-                else if (!await IsShardLocalCachedAsync(active.Value.ShardId).ConfigureAwait(false))
-                {
-                    toDemote.Add(active.Key);
-                }
-            }
-
-            foreach (var compositeKey in toDemote)
-            {
-                if (activeDocuments.TryRemove(compositeKey, out var doc))
-                {
-                    demotedDocs.Add(doc);
-                    changed = true;
-                    logger.LogDebug("Removed CRDT document footprint: {DocumentId} ({TypeAlias})", doc.DocumentId, doc.TypeAlias);
-                }
-            }
-
-            if (demotedDocs.Count > 0)
-            {
-                await DemoteActiveDocumentsSafelyAsync(demotedDocs, cancellationToken).ConfigureAwait(false);
-            }
-
-            PruneStaleShardsFromVersionVectorManager(registry, versionVectorManager);
-
-            foreach (var compositeKey in toDelete)
-            {
-                shardIdCache.TryRemove(compositeKey, out _);
-
-                if (activeDocuments.TryRemove(compositeKey, out var doc))
-                {
-                    shardIdCache.TryRemove(doc.DocumentId, out _);
-                    var shardId = doc.ShardId;
-                    try
-                    {
-                        if (doc is IDisposable d) d.Dispose();
-                    }
-                    catch (ObjectDisposedException) { }
-
-                    await storage.DeleteDocumentAsync(shardId, compositeKey, cancellationToken).ConfigureAwait(false);
-                    if (!string.Equals(compositeKey, doc.DocumentId, StringComparison.Ordinal))
-                    {
-                        await storage.DeleteDocumentAsync(shardId, doc.DocumentId, cancellationToken).ConfigureAwait(false);
+                        outcome = new CrdtTopologyReconcileOutcomeDto(
+                            false,
+                            0,
+                            0,
+                            0,
+                            topologyReconciler.CaptureCurrentEpoch(registry));
+                        break;
                     }
 
-                    bool shardStillInUse = string.Equals(registry.ShardId, shardId, StringComparison.Ordinal);
-                    if (!shardStillInUse)
-                    {
-                        foreach (var remainingDoc in activeDocuments.Values)
-                        {
-                            if (string.Equals(remainingDoc.ShardId, shardId, StringComparison.Ordinal))
-                            {
-                                shardStillInUse = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (!shardStillInUse)
-                    {
-                        versionVectorManager.RemoveShard(shardId);
-                    }
-
-                    changed = true;
-                    telemetry.RecordOrchestratorDocumentDeleted(doc.DocumentId);
-                    logger.LogDebug("Deleted active CRDT document: {DocumentId} ({TypeAlias})", doc.DocumentId, doc.TypeAlias);
-                }
+                    outcome = await topologyReconciler.RebalanceShardRingAsync(
+                        registry,
+                        pendingRegistryDeltaKeys,
+                        activeDocuments,
+                        shardIdCache,
+                        forceRebalance: false,
+                        cancellationToken).ConfigureAwait(false);
+                    break;
+                default:
+                    outcome = await topologyReconciler.RebalanceShardRingAsync(
+                        registry,
+                        pendingRegistryDeltaKeys,
+                        activeDocuments,
+                        shardIdCache,
+                        forceRebalance: false,
+                        cancellationToken).ConfigureAwait(false);
+                    break;
             }
 
-            if (changed)
+            if (outcome.TopologyChanged)
             {
                 await NotifyTopologyChangedAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Failed to synchronize documents.");
+            logger.LogError(ex, "Failed to reconcile orchestrator document topology for command {CommandType}.", commandType);
             throw;
-        }
-    }
-
-    private async Task ProcessDeltaRegistryEntriesInternalAsync(
-        IDistributedCrdtDocument<CrdtRegistryState> registry,
-        IDictionary<string, CrdtRegistryEntry> registryMap,
-        IShardVersionVectorManager versionVectorManager,
-        CancellationToken cancellationToken)
-    {
-        var changed = false;
-        HashSet<string>? processedKeys = null;
-        Dictionary<string, bool>? shardLocalityCache = null;
-        List<string>? toDelete = null;
-
-        async ValueTask<bool> IsShardLocalCachedAsync(string targetShardId)
-        {
-            shardLocalityCache ??= new Dictionary<string, bool>(StringComparer.Ordinal);
-            if (shardLocalityCache.TryGetValue(targetShardId, out var isLocal))
-            {
-                return isLocal;
-            }
-
-            isLocal = await distributionManager.IsShardLocalAsync(targetShardId, cancellationToken).ConfigureAwait(false);
-            shardLocalityCache[targetShardId] = isLocal;
-            return isLocal;
-        }
-
-        while (pendingRegistryDeltaKeys.TryDequeue(out var deltaKey))
-        {
-            processedKeys ??= new HashSet<string>(StringComparer.Ordinal);
-            if (!processedKeys.Add(deltaKey))
-            {
-                continue;
-            }
-
-            if (!registryMap.TryGetValue(deltaKey, out var entry) &&
-                !TryFindRegistryEntry(registryMap, deltaKey, null, out entry))
-            {
-                continue;
-            }
-
-            if (entry == null)
-            {
-                continue;
-            }
-
-            var compositeKey = CrdtRegistryEntry.GetRegistryKey(entry.TypeAlias, entry.DocumentId);
-            if (!entry.IsDeleted)
-            {
-                if (!activeDocuments.ContainsKey(compositeKey))
-                {
-                    var factory = ResolveDocumentFactory(entry.TypeAlias);
-                    if (factory != null)
-                    {
-                        if (!shardIdCache.TryGetValue(compositeKey, out var shardId))
-                        {
-                            shardId = stringPool.GetOrAdd(factory.GetShardId(serviceProvider, entry.DocumentId));
-                            shardIdCache.TryAdd(compositeKey, shardId);
-                        }
-
-                        if (await IsShardLocalCachedAsync(shardId).ConfigureAwait(false))
-                        {
-                            var doc = factory.CreateDocument(serviceProvider, entry.DocumentId);
-                            await doc.InitializeAsync(cancellationToken).ConfigureAwait(false);
-
-                            if (activeDocuments.TryAdd(compositeKey, doc))
-                            {
-                                changed = true;
-                                telemetry.RecordOrchestratorDocumentCreated(entry.DocumentId);
-                                logger.LogDebug("Mapped new active CRDT document: {DocumentId} ({TypeAlias})", entry.DocumentId, entry.TypeAlias);
-
-                                versionVectorManager.EnsureShardRegistered(doc.ShardId);
-                            }
-                            else
-                            {
-                                try
-                                {
-                                    if (doc is IDisposable d) d.Dispose();
-                                }
-                                catch (ObjectDisposedException) { }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        logger.LogWarning("Cannot find document factory for type alias: {TypeAlias}", entry.TypeAlias);
-                    }
-                }
-            }
-            else
-            {
-                if (activeDocuments.ContainsKey(compositeKey))
-                {
-                    toDelete ??= new List<string>();
-                    toDelete.Add(compositeKey);
-                }
-
-                if (!string.Equals(compositeKey, entry.DocumentId, StringComparison.Ordinal) &&
-                    activeDocuments.ContainsKey(entry.DocumentId))
-                {
-                    toDelete ??= new List<string>();
-                    toDelete.Add(entry.DocumentId);
-                }
-            }
-        }
-
-        if (toDelete != null)
-        {
-            for (int i = 0; i < toDelete.Count; i++)
-            {
-                var compositeKey = toDelete[i];
-                shardIdCache.TryRemove(compositeKey, out _);
-
-                if (activeDocuments.TryRemove(compositeKey, out var doc))
-                {
-                    shardIdCache.TryRemove(doc.DocumentId, out _);
-                    var shardId = doc.ShardId;
-                    try
-                    {
-                        if (doc is IDisposable d) d.Dispose();
-                    }
-                    catch (ObjectDisposedException) { }
-
-                    await storage.DeleteDocumentAsync(shardId, compositeKey, cancellationToken).ConfigureAwait(false);
-                    if (!string.Equals(compositeKey, doc.DocumentId, StringComparison.Ordinal))
-                    {
-                        await storage.DeleteDocumentAsync(shardId, doc.DocumentId, cancellationToken).ConfigureAwait(false);
-                    }
-
-                    bool shardStillInUse = string.Equals(registry.ShardId, shardId, StringComparison.Ordinal);
-                    if (!shardStillInUse)
-                    {
-                        foreach (var remainingDoc in activeDocuments.Values)
-                        {
-                            if (string.Equals(remainingDoc.ShardId, shardId, StringComparison.Ordinal))
-                            {
-                                shardStillInUse = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (!shardStillInUse)
-                    {
-                        versionVectorManager.RemoveShard(shardId);
-                    }
-
-                    changed = true;
-                    telemetry.RecordOrchestratorDocumentDeleted(doc.DocumentId);
-                    logger.LogDebug("Deleted active CRDT document: {DocumentId} ({TypeAlias})", doc.DocumentId, doc.TypeAlias);
-                }
-            }
-        }
-
-        if (changed)
-        {
-            await NotifyTopologyChangedAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -2019,13 +2146,45 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             }
         }
 
+        if (matchingKeys.Count == 0)
+        {
+            return;
+        }
+
+        var concreteRegistry = Registry as DistributedCrdtDocument<CrdtRegistryState>;
+        var appliedAny = false;
+
         foreach (var match in matchingKeys)
         {
             var intent = new MapSetIntent(match.Key, match.Value with { IsDeleted = true });
-            var success = await ApplyIntentAsync<CrdtRegistryState>(registry.DocumentId, intent, nameof(CrdtRegistryState.Documents), deliveryMode, cancellationToken).ConfigureAwait(false);
+            bool success;
+            if (concreteRegistry is not null)
+            {
+                var triggerMode = deliveryMode == IntentDeliveryMode.Acknowledged
+                    ? RegistryObserverTriggerMode.QueueKeysOnly
+                    : RegistryObserverTriggerMode.Default;
+
+                success = await concreteRegistry.ApplyRemoteIntentWithTriggerModeAsync(
+                    intent,
+                    nameof(CrdtRegistryState.Documents),
+                    patcher,
+                    deliveryMode,
+                    triggerMode,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                success = await ApplyIntentAsync<CrdtRegistryState>(
+                    registry.DocumentId,
+                    intent,
+                    nameof(CrdtRegistryState.Documents),
+                    deliveryMode,
+                    cancellationToken).ConfigureAwait(false);
+            }
 
             if (success)
             {
+                appliedAny = true;
                 var compositeKey = CrdtRegistryEntry.GetRegistryKey(match.Value.TypeAlias, match.Value.DocumentId);
                 shardIdCache.TryRemove(compositeKey, out _);
                 shardIdCache.TryRemove(match.Key, out _);
@@ -2035,6 +2194,18 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             else
             {
                 logger.LogWarning("Failed to forward delete intent for document {DocumentId} ({TypeAlias}).", match.Value.DocumentId, match.Value.TypeAlias);
+            }
+        }
+
+        if (appliedAny && concreteRegistry is not null && deliveryMode == IntentDeliveryMode.Acknowledged)
+        {
+            if (!pendingRegistryDeltaKeys.IsEmpty)
+            {
+                await ReconcileRegistryDeltaAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
+            }
+            else if (topologyReconciler.IsCatalogDiffRequired(Registry))
+            {
+                await ReconcileRegistryCatalogAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
             }
         }
     }
@@ -2147,51 +2318,105 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         return documentFactoryRegistry.TryGetPrimaryAlias(typeof(TState), out var alias) ? alias : null;
     }
 
-    private async Task DemoteActiveDocumentsSafelyAsync(IReadOnlyList<IDistributedCrdtDocument> docs, CancellationToken cancellationToken)
+    private void TouchParentScopeActivity()
     {
-        if (docs.Count == 1)
+        var manager = scopeManager ??= serviceProvider.GetService<DistributedCrdtScopeManager>();
+        if (manager != null && manager.TryGetScope(scopeReplicaId, out var parentScope) && parentScope != null)
         {
-            await DemoteSingleDocumentCoreAsync(docs[0], cancellationToken).ConfigureAwait(false);
+            parentScope.TouchActivity();
         }
-        else
+    }
+
+    private async Task ExecuteAcknowledgedEnsureRingRebalancedAsync(CancellationToken cancellationToken)
+    {
+        if (InitializationStage != OrchestratorInitializationStage.Initialized)
         {
-            var tasks = new Task[docs.Count];
-            for (int i = 0; i < docs.Count; i++)
+            await WaitForOrchestratorInitializedAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        CancelPendingRingStabilizationTimer();
+
+        if (Volatile.Read(ref disposed) != 0 || !topologyReconciler.IsRingRebalanceRequired(Registry))
+        {
+            return;
+        }
+
+        await ExecuteAcknowledgedTopologyCommandAsync(DocumentCommandType.RebalanceShardRing, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void ScheduleStabilizedRingRebalance()
+    {
+        if (Volatile.Read(ref disposed) != 0)
+        {
+            return;
+        }
+
+        CancellationTokenSource? previousCts = null;
+        CancellationTokenSource? nextCts = null;
+
+        lock (ringStabilizationLock)
+        {
+            if (Volatile.Read(ref disposed) != 0)
             {
-                tasks[i] = DemoteSingleDocumentCoreAsync(docs[i], cancellationToken);
+                return;
             }
 
-            await Task.WhenAll(tasks).ConfigureAwait(false);
-        }
+            var nowTicks = Environment.TickCount64;
+            var delayMs = Math.Max(1, options.TopologyStabilizationDelayMilliseconds);
+            var maxDeferralMs = Math.Max((long)delayMs, delayMs * MaxRingStabilizationDeferralMultiplier);
 
-        var activeShards = new HashSet<string>(StringComparer.Ordinal);
-        if (Registry != null)
-        {
-            activeShards.Add(Registry.ShardId);
-        }
-
-        foreach (var remainingDoc in activeDocuments.Values)
-        {
-            activeShards.Add(remainingDoc.ShardId);
-        }
-
-        var versionVectorManager = serviceProvider.GetService<IShardVersionVectorManager>();
-        var checkedShards = new HashSet<string>(StringComparer.Ordinal);
-
-        for (int i = 0; i < docs.Count; i++)
-        {
-            var doc = docs[i];
-            if (versionVectorManager != null && checkedShards.Add(doc.ShardId) && !activeShards.Contains(doc.ShardId))
+            if (ringStabilizationCts is null)
             {
-                versionVectorManager.RemoveShard(doc.ShardId);
+                ringStabilizationFirstQueuedTicks = nowTicks;
+                nextCts = CancellationTokenSource.CreateLinkedTokenSource(disposeCts.Token);
+                ringStabilizationCts = nextCts;
             }
+            else
+            {
+                var elapsedMs = nowTicks - ringStabilizationFirstQueuedTicks;
+                if (elapsedMs + delayMs <= maxDeferralMs)
+                {
+                    previousCts = ringStabilizationCts;
+                    nextCts = CancellationTokenSource.CreateLinkedTokenSource(disposeCts.Token);
+                    ringStabilizationCts = nextCts;
+                }
+            }
+        }
 
+        if (previousCts is not null)
+        {
             try
             {
-                if (doc is IDisposable d)
-                {
-                    d.Dispose();
-                }
+                previousCts.Cancel();
+                previousCts.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        if (nextCts is not null)
+        {
+            _ = ExecuteStabilizedRingRebalanceTimerAsync(nextCts);
+        }
+    }
+
+    private void CancelPendingRingStabilizationTimer()
+    {
+        CancellationTokenSource? ctsToCancel;
+        lock (ringStabilizationLock)
+        {
+            ctsToCancel = ringStabilizationCts;
+            ringStabilizationCts = null;
+            ringStabilizationFirstQueuedTicks = 0;
+        }
+
+        if (ctsToCancel is not null)
+        {
+            try
+            {
+                ctsToCancel.Cancel();
+                ctsToCancel.Dispose();
             }
             catch (ObjectDisposedException)
             {
@@ -2199,64 +2424,56 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         }
     }
 
-    private void PruneStaleShardsFromVersionVectorManager(
-        IDistributedCrdtDocument<CrdtRegistryState> registry,
-        IShardVersionVectorManager versionVectorManager)
+    private async Task ExecuteStabilizedRingRebalanceTimerAsync(CancellationTokenSource currentCts)
     {
-        if (!options.EnableSharding || activeDocuments.IsEmpty)
+        try
         {
-            return;
-        }
+            await Task.Delay(
+                TimeSpan.FromMilliseconds(Math.Max(1, options.TopologyStabilizationDelayMilliseconds)),
+                currentCts.Token).ConfigureAwait(false);
 
-        var activeShards = new HashSet<string>(StringComparer.Ordinal)
-        {
-            registry.ShardId
-        };
-
-        foreach (var remainingDoc in activeDocuments.Values)
-        {
-            activeShards.Add(remainingDoc.ShardId);
-        }
-
-        var currentSnapshot = versionVectorManager.GetFullSnapshot();
-        foreach (var shardId in currentSnapshot.Keys)
-        {
-            if (!activeShards.Contains(shardId))
+            var isCurrent = false;
+            lock (ringStabilizationLock)
             {
-                versionVectorManager.RemoveShard(shardId);
+                if (ReferenceEquals(ringStabilizationCts, currentCts))
+                {
+                    ringStabilizationCts = null;
+                    ringStabilizationFirstQueuedTicks = 0;
+                    isCurrent = true;
+                }
             }
-        }
-    }
 
-    private async Task DemoteSingleDocumentCoreAsync(IDistributedCrdtDocument doc, CancellationToken cancellationToken)
-    {
-        try
+            if (!isCurrent || Volatile.Read(ref disposed) != 0)
+            {
+                return;
+            }
+
+            if (!topologyReconciler.IsRingRebalanceRequired(Registry))
+            {
+                return;
+            }
+
+            await ScheduleOrchestratorTopologyCommandFireAndForgetAsync(
+                DocumentCommandType.RebalanceShardRing,
+                ref ringRebalancePending,
+                CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
         {
-            await doc.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Failed to flush document {DocumentId} ({TypeAlias}) prior to shard demotion.", doc.DocumentId, doc.TypeAlias);
+            logger.LogError(ex, "Failed to execute stabilized shard ring rebalance.");
         }
-
-        try
+        finally
         {
-            await doc.CheckpointAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "Failed to checkpoint document {DocumentId} ({TypeAlias}) prior to shard demotion.", doc.DocumentId, doc.TypeAlias);
-        }
-
-        await remoteProxyClient.PushDemotedDocumentSnapshotToTargetPeersAsync(doc, CancellationToken.None).ConfigureAwait(false);
-    }
-
-    private void TouchParentScopeActivity()
-    {
-        var manager = scopeManager ??= serviceProvider.GetService<DistributedCrdtScopeManager>();
-        if (manager != null && manager.TryGetScope(scopeReplicaId, out var parentScope) && parentScope != null)
-        {
-            parentScope.TouchActivity();
+            try
+            {
+                currentCts.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 }

@@ -289,6 +289,9 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
         return type is DocumentCommandType.CreateDocument
             or DocumentCommandType.DeleteDocument
             or DocumentCommandType.ReevaluateTopology
+            or DocumentCommandType.ReconcileRegistryDelta
+            or DocumentCommandType.ReconcileRegistryCatalog
+            or DocumentCommandType.RebalanceShardRing
             or DocumentCommandType.TrimJournal;
     }
 

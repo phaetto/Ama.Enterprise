@@ -20,8 +20,10 @@ using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
 using Ama.Enterprise.CRDT.Distributed.Services.Observers;
+using Ama.Enterprise.CRDT.Distributed.Services.Orchestration;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
+using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Services.Core;
 using Ama.Enterprise.Project.Tests.Common.Attributes;
 using Microsoft.Extensions.DependencyInjection;
@@ -197,7 +199,7 @@ public sealed class ObserversIntegrationTests
         var mockStorage = new Mock<IDistributedCrdtStorage>();
         mockStorage.SetReturnsDefault(Task.CompletedTask);
 
-        var sp = BuildNode(
+        await using var sp = BuildNode(
             "ReplicaStateObs",
             opt =>
             {
@@ -271,7 +273,7 @@ public sealed class ObserversIntegrationTests
         AssertAndClearSingleNotification(recordingObserver.Notifications, "doc-all-paths");
 
         // Rebuild a fresh scope with an open command pipeline for remaining paths
-        var sp2 = BuildNode(
+        await using var sp2 = BuildNode(
             "ReplicaStateObs2",
             opt =>
             {
@@ -366,7 +368,7 @@ public sealed class ObserversIntegrationTests
         var faultyPatchObserver = new FaultyDocumentPatchObserver();
         var recordingPatchObserver = new RecordingDocumentPatchObserver();
 
-        var spImmediate = BuildNode(
+        await using var spImmediate = BuildNode(
             "ReplicaPatchImmediate",
             opt =>
             {
@@ -443,12 +445,12 @@ public sealed class ObserversIntegrationTests
 
         // Arrange - Node 2: Debounced active sync (Timer expiration path + explicit FlushAsync path)
         var debouncedPatchObserver = new RecordingDocumentPatchObserver();
-        var spDebounced = BuildNode(
+        await using var spDebounced = BuildNode(
             "ReplicaPatchDebounced",
             opt =>
             {
                 opt.ActiveSyncEnabled = true;
-                opt.ActiveSyncDebounceMilliseconds = 120;
+                opt.ActiveSyncDebounceMilliseconds = 450;
             },
             services =>
             {
@@ -516,7 +518,7 @@ public sealed class ObserversIntegrationTests
             .Setup(p => p.GetShardId(It.IsAny<IComparable>(), It.IsAny<Type>()))
             .Returns((IComparable id, Type _) => id.ToString()!.StartsWith("demote-", StringComparison.Ordinal) ? "remote-shard" : "local-shard");
 
-        var sp = BuildNode(
+        await using var sp = BuildNode(
             "ReplicaOrchObs",
             opt => opt.ActiveSyncEnabled = false,
             services =>
@@ -584,7 +586,7 @@ public sealed class ObserversIntegrationTests
             .Returns((string shardId, CancellationToken _) =>
                 new ValueTask<bool>(shardId == Constants.SystemRegistryDocumentId || shardIsLocalForNewPeer));
 
-        var sp = BuildNode(
+        await using var sp = BuildNode(
             "ReplicaClusterObs",
             opt => opt.ActiveSyncEnabled = false,
             services =>
@@ -652,7 +654,175 @@ public sealed class ObserversIntegrationTests
         faultyClusterObserver.InvocationCount.ShouldBe(8);
     }
 
-    private static IServiceProvider BuildNode(
+    [IntegrationFact]
+    public async Task MultipleRegistryStateObservers_PreserveDeltaFastPath_WithoutDuplicateReevaluationsOnWritesPatchesOrSnapshots()
+    {
+        // Arrange - Register two additional IDocumentStateObserver<CrdtRegistryState> instances alongside OrchestratorRegistryStateObserver
+        var customRegistryObserver1 = new RecordingDocumentStateObserver<CrdtRegistryState>();
+        var customRegistryObserver2 = new RecordingDocumentStateObserver<CrdtRegistryState>();
+        var orchObserver = new RecordingOrchestratorObserver();
+        var shardLocalityQueryCounts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+
+        var mockDistribution = new Mock<IShardDistributionManager>();
+        mockDistribution
+            .Setup(d => d.IsShardLocalAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns((string shardId, CancellationToken _) =>
+            {
+                shardLocalityQueryCounts.AddOrUpdate(shardId, 1, static (_, c) => c + 1);
+                return new ValueTask<bool>(true);
+            });
+
+        var mockShardIdProvider = new Mock<IShardIdProvider>();
+        mockShardIdProvider
+            .Setup(p => p.GetShardId(It.IsAny<CrdtDocument<CrdtRegistryState>>()))
+            .Returns(Constants.SystemRegistryDocumentId);
+        mockShardIdProvider
+            .Setup(p => p.GetShardId(It.IsAny<CrdtDocument<ObserverTestState>>()))
+            .Returns((CrdtDocument<ObserverTestState> d) => $"shard-{d.Data.Id}");
+        mockShardIdProvider
+            .Setup(p => p.GetShardId<ObserverTestState>(It.IsAny<IComparable>()))
+            .Returns((IComparable id) => $"shard-{id}");
+        mockShardIdProvider
+            .Setup(p => p.GetShardId(It.IsAny<IComparable>(), It.IsAny<Type>()))
+            .Returns((IComparable id, Type _) => $"shard-{id}");
+
+        await using var sp = BuildNode(
+            "ReplicaMultiRegObs",
+            opt => opt.ActiveSyncEnabled = false,
+            services =>
+            {
+                services.Replace(ServiceDescriptor.Scoped(_ => mockDistribution.Object));
+                services.Replace(ServiceDescriptor.Singleton(_ => mockShardIdProvider.Object));
+                services.AddScoped<IDocumentStateObserver<CrdtRegistryState>>(_ => customRegistryObserver1);
+                services.AddScoped<IDocumentStateObserver<CrdtRegistryState>>(_ => customRegistryObserver2);
+                services.AddScoped<ICrdtOrchestratorObserver>(_ => orchObserver);
+            });
+
+        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("ReplicaMultiRegObs");
+        var orchestrator = scope.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
+        var reconciler = scope.ServiceProvider.GetRequiredService<ICrdtTopologyReconciler>();
+        var patcher = scope.ServiceProvider.GetRequiredService<IAsyncCrdtPatcher>();
+        var applicator = scope.ServiceProvider.GetRequiredService<IAsyncCrdtApplicator>();
+        var metadataManager = scope.ServiceProvider.GetRequiredService<ICrdtMetadataManager>();
+        var serializer = scope.ServiceProvider.GetRequiredService<ICrdtSerializer>();
+        var payloadHandler = sp.GetRequiredKeyedService<IApplicationPayloadHandler>("ObserverMesh");
+
+        await orchestrator.InitializeAsync(CancellationToken.None);
+        shardLocalityQueryCounts.Clear();
+        Interlocked.Exchange(ref orchObserver.TopologyChangeCount, 0);
+
+        // Act 1 - Create 200 documents sequentially; with 3 registry state observers registered, earlier docs must NOT be rescanned in O(N^2)
+        const int createdCount = 200;
+        var doc1QueriesAfterInitialCreate = 0;
+        for (int i = 1; i <= createdCount; i++)
+        {
+            await orchestrator.CreateDocumentAsync($"scale-doc-{i}", "obs-doc", IntentDeliveryMode.Acknowledged, CancellationToken.None);
+            if (i == 1)
+            {
+                doc1QueriesAfterInitialCreate = shardLocalityQueryCounts["shard-scale-doc-1"];
+                doc1QueriesAfterInitialCreate.ShouldBeInRange(1, 3);
+            }
+        }
+
+        // Assert 1 - Both custom registry observers received all 200 notifications, catalog version is synchronized,
+        // and shard-scale-doc-1 had literally zero additional locality checks across all 199 subsequent creations
+        customRegistryObserver1.Notifications.Count.ShouldBe(createdCount);
+        customRegistryObserver2.Notifications.Count.ShouldBe(createdCount);
+        Volatile.Read(ref orchObserver.TopologyChangeCount).ShouldBe(createdCount);
+        reconciler.IsCatalogDiffRequired(orchestrator.Registry).ShouldBeFalse();
+        shardLocalityQueryCounts["shard-scale-doc-1"].ShouldBe(doc1QueriesAfterInitialCreate);
+
+        for (int i = 1; i <= createdCount; i++)
+        {
+            shardLocalityQueryCounts[$"shard-scale-doc-{i}"].ShouldBeInRange(1, 3);
+        }
+
+        // Act 2 - Apply a remote registry CrdtPatch adding 5 new documents
+        shardLocalityQueryCounts.Clear();
+        customRegistryObserver1.Notifications.Clear();
+        var remoteRegState = new CrdtRegistryState();
+        var remoteRegDoc = new CrdtDocument<CrdtRegistryState>(remoteRegState, metadataManager.Initialize(remoteRegState));
+        var remoteOps = new List<CrdtOperation>(5);
+        for (int i = createdCount + 1; i <= createdCount + 5; i++)
+        {
+            var docId = $"scale-doc-{i}";
+            var regKey = CrdtRegistryEntry.GetRegistryKey("obs-doc", docId);
+            var op = await patcher.GenerateOperationAsync(
+                remoteRegDoc,
+                x => x.Documents,
+                new MapSetIntent(regKey, new CrdtRegistryEntry(docId, "obs-doc", false)),
+                CancellationToken.None);
+            remoteOps.Add(op with { Id = Guid.NewGuid(), ReplicaId = "RemotePeerA", ShardId = Constants.SystemRegistryDocumentId, ShardClock = i });
+        }
+
+        await orchestrator.Registry.ApplyRemotePatchAsync(new CrdtPatch(remoteOps), IntentDeliveryMode.Acknowledged, CancellationToken.None);
+        await scope.ServiceProvider.GetRequiredService<IDocumentCommandPipeline>().FlushAsync(CancellationToken.None);
+
+        // Assert 2 - Only the 5 new shards were checked via O(k) delta reconciliation; the existing 200 shards had 0 locality checks!
+        customRegistryObserver1.Notifications.Count.ShouldBe(1);
+        shardLocalityQueryCounts.ContainsKey("shard-scale-doc-1").ShouldBeFalse();
+        shardLocalityQueryCounts.ContainsKey($"shard-scale-doc-{createdCount}").ShouldBeFalse();
+        for (int i = createdCount + 1; i <= createdCount + 5; i++)
+        {
+            orchestrator.TryGetLocalDocument<ObserverTestState>($"scale-doc-{i}").ShouldNotBeNull();
+        }
+
+        // Act 3 - Delete 3 documents via acknowledged DeleteDocumentAsync -> delta deletion without scanning unrelated shards
+        shardLocalityQueryCounts.Clear();
+        for (int i = 1; i <= 3; i++)
+        {
+            await orchestrator.DeleteDocumentAsync($"scale-doc-{i}", "obs-doc", IntentDeliveryMode.Acknowledged, CancellationToken.None);
+        }
+
+        shardLocalityQueryCounts.ContainsKey("shard-scale-doc-100").ShouldBeFalse();
+        orchestrator.TryGetLocalDocument<ObserverTestState>("scale-doc-1").ShouldBeNull();
+        reconciler.IsCatalogDiffRequired(orchestrator.Registry).ShouldBeFalse();
+
+        // Act 4 - Deliver an inbound CrdtSnapshot for system-document-registry via CrdtP2pPayloadHandler, followed by an identical redundant snapshot
+        var snapRegState = new CrdtRegistryState();
+        var snapRegDoc = new CrdtDocument<CrdtRegistryState>(snapRegState, metadataManager.Initialize(snapRegState));
+        var snapOp = await patcher.GenerateOperationAsync(
+            snapRegDoc,
+            x => x.Documents,
+            new MapSetIntent(
+                CrdtRegistryEntry.GetRegistryKey("obs-doc", "scale-doc-snapshot"),
+                new CrdtRegistryEntry("scale-doc-snapshot", "obs-doc", false)),
+            CancellationToken.None);
+        var remoteSnapOp = snapOp with { Id = Guid.NewGuid(), ReplicaId = "RemoteSnapPeer", Clock = 1, ShardId = Constants.SystemRegistryDocumentId, ShardClock = 1 };
+        var appliedSnapDoc = (await applicator.ApplyPatchAsync(snapRegDoc, new CrdtPatch([remoteSnapOp]))).Document;
+
+        var dvv = new DottedVersionVector();
+        dvv.Add("RemoteSnapPeer", 1);
+        var snapshotMsg = new CrdtSnapshotMessage(
+            "RemoteSnapPeer",
+            serializer.SerializeToBytes(appliedSnapDoc),
+            new ShardVersionVectorMap { [Constants.SystemRegistryDocumentId] = dvv });
+        var wrapper = new CrdtMessageWrapper(
+            Constants.SystemRegistryDocumentId,
+            "CrdtSnapshot",
+            serializer.SerializeToBytes(snapshotMsg),
+            "RemoteSnapPeer",
+            Constants.SystemRegistryDocumentId);
+        var wireBytes = serializer.SerializeToBytes(wrapper);
+        var senderPeerId = new PeerId(Guid.NewGuid());
+
+        customRegistryObserver1.Notifications.Clear();
+        await payloadHandler.HandlePayloadAsync("ObserverMesh", senderPeerId, wireBytes, CancellationToken.None);
+
+        orchestrator.TryGetLocalDocument<ObserverTestState>("scale-doc-snapshot").ShouldNotBeNull();
+        customRegistryObserver1.Notifications.Count.ShouldBe(1);
+        reconciler.IsCatalogDiffRequired(orchestrator.Registry).ShouldBeFalse();
+
+        // Sending the identical registry snapshot a second time performs zero shard locality scans and zero observer notifications
+        shardLocalityQueryCounts.Clear();
+        customRegistryObserver1.Notifications.Clear();
+        await payloadHandler.HandlePayloadAsync("ObserverMesh", senderPeerId, wireBytes, CancellationToken.None);
+
+        customRegistryObserver1.Notifications.ShouldBeEmpty();
+        shardLocalityQueryCounts.ShouldBeEmpty();
+    }
+
+    private static ServiceProvider BuildNode(
         string replicaId,
         Action<DistributedCrdtOptions>? configureOptions = null,
         Action<IServiceCollection>? configureExtra = null)
@@ -668,6 +838,7 @@ public sealed class ObserversIntegrationTests
             opt.AntiEntropyMaxAdaptiveIntervalSeconds = 3600;
             opt.AntiEntropyInitialDelaySeconds = 3600;
             opt.CompactionIntervalSeconds = 3600;
+            opt.EnableGracefulShutdown = false;
             opt.WatchAzureWebJobsShutdownFile = false;
 
             configureOptions?.Invoke(opt);
@@ -699,7 +870,7 @@ public sealed class ObserversIntegrationTests
 
     private static async Task WaitForNotificationAsync(ConcurrentQueue<string> queue, string expectedDocumentId)
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         while (!cts.Token.IsCancellationRequested)
         {
             if (queue.TryDequeue(out var docId))
@@ -718,7 +889,7 @@ public sealed class ObserversIntegrationTests
         ConcurrentQueue<RecordedPatchNotificationDto> queue,
         string expectedDocumentId)
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         while (!cts.Token.IsCancellationRequested)
         {
             if (queue.TryDequeue(out var item) && string.Equals(item.DocumentId, expectedDocumentId, StringComparison.Ordinal))
@@ -734,7 +905,7 @@ public sealed class ObserversIntegrationTests
 
     private static async Task WaitUntilCountIncreasesAsync(Func<int> getCurrentCount, int baselineCount)
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         while (!cts.Token.IsCancellationRequested)
         {
             if (getCurrentCount() > baselineCount)

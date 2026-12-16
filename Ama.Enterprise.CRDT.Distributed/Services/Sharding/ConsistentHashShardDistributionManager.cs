@@ -20,7 +20,7 @@ using Microsoft.Extensions.Options;
 /// Caches the immutable consistent hash ring snapshot against <see cref="IPeerRegistry.TopologyVersion"/> and
 /// <see cref="IClusterStateTracker.TopologyVersion"/> so hot-path shard lookups execute lock-free in O(log V).
 /// </summary>
-public sealed class ConsistentHashShardDistributionManager : IShardDistributionManager
+public sealed class ConsistentHashShardDistributionManager : IShardDistributionManager, IRingEpochGuardedShardDistributionManager
 {
     private readonly IClusterStateTracker clusterTracker;
     private readonly string localReplicaId;
@@ -87,6 +87,16 @@ public sealed class ConsistentHashShardDistributionManager : IShardDistributionM
             allReplicas: [this.localReplicaId],
             ringKeys: [],
             ringValues: []);
+    }
+
+    /// <inheritdoc />
+    public bool CanUseRingTopologyEpochGuard
+    {
+        get
+        {
+            EnsureServicesResolved();
+            return cachedTopologyProvider is null or DefaultScopeTopologyProvider;
+        }
     }
 
     /// <inheritdoc />

@@ -385,8 +385,6 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
                     continue;
                 }
 
-                await scope.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, currentCts.Token).ConfigureAwait(false);
-
                 var inboundQueue = serviceProvider.GetKeyedService<IInboundMessageQueue<IMeshMessage>>(meshId);
                 var commandPipeline = scope.ServiceProvider.GetService<IDocumentCommandPipeline>();
                 var versionVectorManager = scope.ServiceProvider.GetService<IShardVersionVectorManager>();
@@ -436,6 +434,8 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
                 {
                     readyPeersForScope.AddRange(expectedPeersToSync);
                 }
+
+                await scope.Orchestrator.EnsureRingEpochRebalancedAsync(IntentDeliveryMode.Acknowledged, currentCts.Token).ConfigureAwait(false);
 
                 logger.LogInformation(
                     "[{MeshId}] Topology stabilization window ({DelayMs}ms) elapsed with {PeerCount} joined peer(s). Triggering full shard DVV state sync for replica {ReplicaId}.",

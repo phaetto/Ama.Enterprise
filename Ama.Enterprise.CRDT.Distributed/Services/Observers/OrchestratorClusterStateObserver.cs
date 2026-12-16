@@ -7,7 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// Observes cluster state topologies explicitly triggering orchestrator re-evaluations dynamically promoting or demoting documents.
+/// Observes cluster state topologies explicitly triggering epoch-guarded and stabilized orchestrator shard ring rebalancing.
 /// </summary>
 public sealed class OrchestratorClusterStateObserver : IClusterStateObserver
 {
@@ -25,18 +25,18 @@ public sealed class OrchestratorClusterStateObserver : IClusterStateObserver
     /// <inheritdoc />
     public void OnClusterTopologyChanged()
     {
-        logger.LogInformation("Cluster state topology change detected. Triggering orchestrator topology re-evaluation.");
-        
+        logger.LogDebug("Cluster state topology change detected. Scheduling epoch-guarded orchestrator shard ring rebalance.");
+
         try
         {
             // Resolve dynamically to prevent circular dependencies at startup
             // Orchestrator -> ShardDistributionManager -> ClusterStateTracker -> OrchestratorClusterStateObserver -> Orchestrator
             var orchestrator = serviceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
-            _ = orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.FireAndForget, CancellationToken.None);
+            _ = orchestrator.EnsureRingEpochRebalancedAsync(IntentDeliveryMode.FireAndForget, CancellationToken.None);
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Failed to re-evaluate orchestrator topology.");
+            logger.LogError(ex, "Failed to schedule orchestrator shard ring rebalance.");
         }
     }
 }

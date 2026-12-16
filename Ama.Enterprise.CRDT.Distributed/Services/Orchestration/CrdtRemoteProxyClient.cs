@@ -447,16 +447,23 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
                 return;
             }
 
+            if (await distributionManager.IsShardLocalAsync(document.ShardId, cancellationToken).ConfigureAwait(false))
+            {
+                logger.LogDebug(
+                    "Skipping demotion snapshot push for document {DocumentId} ({TypeAlias}) because shard {ShardId} is local.",
+                    document.DocumentId,
+                    document.TypeAlias,
+                    document.ShardId);
+                return;
+            }
+
             var targetNodes = await distributionManager.GetTargetNodesForShardAsync(document.ShardId, cancellationToken).ConfigureAwait(false);
             if (targetNodes == null || targetNodes.Count == 0)
             {
                 return;
             }
 
-            var wireScopeId = GetWireScopeId();
-            byte[]? finalBytes = null;
-            List<Task>? sendTasks = null;
-
+            List<PeerId>? reachablePeers = null;
             for (int i = 0; i < targetNodes.Count; i++)
             {
                 var targetReplica = targetNodes[i];
@@ -466,36 +473,73 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
                 }
 
                 var targetPeerStr = clusterStateTracker.GetPeerIdByReplicaId(targetReplica);
-                if (string.IsNullOrWhiteSpace(targetPeerStr) || !Guid.TryParse(targetPeerStr, out var peerGuid))
+                if (string.IsNullOrWhiteSpace(targetPeerStr) || !Guid.TryParse(targetPeerStr, out var peerGuid) || peerGuid == Guid.Empty)
                 {
                     continue;
                 }
 
-                if (finalBytes == null)
+                var peerId = new PeerId(peerGuid);
+                reachablePeers ??= new List<PeerId>(targetNodes.Count);
+                if (!reachablePeers.Contains(peerId))
                 {
-                    var snapshot = await document.GetSnapshotDataAsync(cancellationToken).ConfigureAwait(false);
-                    var resMsg = new CrdtSnapshotMessage(replicaContext.ReplicaId, snapshot.SnapshotData, snapshot.GlobalState);
-                    var payload = serializer.SerializeToBytes(resMsg);
-                    var wrapper = new CrdtMessageWrapper(
-                        document.DocumentId,
-                        "CrdtSnapshot",
-                        payload,
-                        replicaContext.ReplicaId,
-                        document.TypeAlias,
-                        wireScopeId);
-                    finalBytes = serializer.SerializeToBytes(wrapper);
+                    reachablePeers.Add(peerId);
                 }
-
-                sendTasks ??= new List<Task>(targetNodes.Count);
-                sendTasks.Add(directSender.SendDirectAsync(new PeerId(peerGuid), finalBytes, cancellationToken));
             }
 
-            if (sendTasks != null)
+            if (reachablePeers == null || reachablePeers.Count == 0)
             {
+                logger.LogDebug(
+                    "Skipping demotion snapshot push for document {DocumentId} ({TypeAlias}) on shard {ShardId}: no reachable target peer is mapped yet.",
+                    document.DocumentId,
+                    document.TypeAlias,
+                    document.ShardId);
+                return;
+            }
+
+            var snapshot = await document.GetSnapshotDataAsync(cancellationToken).ConfigureAwait(false);
+
+            if (await distributionManager.IsShardLocalAsync(document.ShardId, cancellationToken).ConfigureAwait(false))
+            {
+                logger.LogDebug(
+                    "Skipping demotion snapshot push for document {DocumentId} ({TypeAlias}) after serialization because shard {ShardId} returned to local ownership.",
+                    document.DocumentId,
+                    document.TypeAlias,
+                    document.ShardId);
+                return;
+            }
+
+            var wireScopeId = GetWireScopeId();
+            var resMsg = new CrdtSnapshotMessage(replicaContext.ReplicaId, snapshot.SnapshotData, snapshot.GlobalState);
+            var payload = serializer.SerializeToBytes(resMsg);
+            var wrapper = new CrdtMessageWrapper(
+                document.DocumentId,
+                "CrdtSnapshot",
+                payload,
+                replicaContext.ReplicaId,
+                document.TypeAlias,
+                wireScopeId);
+            var finalBytes = serializer.SerializeToBytes(wrapper);
+
+            if (reachablePeers.Count == 1)
+            {
+                await SendDemotedSnapshotSafeAsync(directSender, reachablePeers[0], finalBytes, document, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                var sendTasks = new Task[reachablePeers.Count];
+                for (int i = 0; i < reachablePeers.Count; i++)
+                {
+                    sendTasks[i] = SendDemotedSnapshotSafeAsync(directSender, reachablePeers[i], finalBytes, document, cancellationToken);
+                }
+
                 await Task.WhenAll(sendTasks).ConfigureAwait(false);
             }
         }
-        catch (TimeoutException ex)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to push final snapshot for demoted document {DocumentId} ({TypeAlias}).", document.DocumentId, document.TypeAlias);
         }
@@ -551,5 +595,31 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
         }
 
         return null;
+    }
+
+    private async Task SendDemotedSnapshotSafeAsync(
+        IDirectMessageSender directSender,
+        PeerId targetPeerId,
+        byte[] payload,
+        IDistributedCrdtDocument document,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await directSender.SendDirectAsync(targetPeerId, payload, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Failed to push demoted snapshot for document {DocumentId} ({TypeAlias}) to peer {TargetPeerId}; local storage checkpoint remains preserved.",
+                document.DocumentId,
+                document.TypeAlias,
+                targetPeerId);
+        }
     }
 }
