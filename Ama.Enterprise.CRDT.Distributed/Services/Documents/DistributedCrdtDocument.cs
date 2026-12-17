@@ -32,7 +32,7 @@ using Microsoft.Extensions.Options;
 /// <summary>
 /// Generic document manager responsible for maintaining the state of a specific CRDT tree processing active shards.
 /// </summary>
-public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<TState>, IDocumentCommandTarget, IDisposable where TState : class, new()
+public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<TState>, IDocumentCommandTarget, IDemotableCrdtDocument, IDisposable where TState : class, new()
 {
     private static readonly ConcurrentDictionary<string, Expression<Func<TState, object>>> PropertySelectorCache = new(StringComparer.Ordinal);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IServiceProvider, CrdtAotContext[]> AotContextsCache = new();
@@ -768,6 +768,66 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         {
             var batchedPatch = new CrdtPatch(opsToBroadcast);
             await NotifyPatchGeneratedAsync(batchedPatch, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <inheritdoc />
+    async Task IDemotableCrdtDocument.PrepareForDemotionAsync(CancellationToken cancellationToken)
+    {
+        if (isDisposed)
+        {
+            return;
+        }
+
+        if (!commandPipeline.IsCurrentThreadProcessingTarget(this))
+        {
+            var barrierCmd = commandPipeline.RentCommand();
+            barrierCmd.Target = this;
+            barrierCmd.Type = DocumentCommandType.FlushBarrier;
+            barrierCmd.CancellationToken = cancellationToken;
+
+            try
+            {
+                await commandPipeline.EnqueueAndWaitAsync(barrierCmd, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                commandPipeline.ReturnCommand(barrierCmd);
+            }
+        }
+
+        await FlushAsync(cancellationToken).ConfigureAwait(false);
+
+        if (!avoidBlindWrites || isDirty)
+        {
+            await CheckpointAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var storageDocKey = GetStorageDocumentKey();
+        var existingBytes = await storage.LoadSerializedDocumentAsync(ShardId, storageDocKey, cancellationToken).ConfigureAwait(false);
+        if (existingBytes is { Length: > 0 })
+        {
+            return;
+        }
+
+        byte[] snapshotBytes;
+        using (EnterDocumentLock())
+        {
+            if (documentBuffer.IsPinned)
+            {
+                snapshotBytes = Array.Empty<byte>();
+            }
+            else
+            {
+                snapshotBytes = documentBuffer.GetSerializedBytes();
+                isDirty = false;
+            }
+        }
+
+        if (snapshotBytes.Length > 0)
+        {
+            await storage.SaveSerializedDocumentAsync<TState>(ShardId, storageDocKey, snapshotBytes, cancellationToken).ConfigureAwait(false);
         }
     }
 

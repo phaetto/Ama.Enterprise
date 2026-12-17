@@ -32,6 +32,11 @@ public sealed class DistributedCrdtTelemetry : IDistributedCrdtTelemetry, IDispo
     private readonly Counter<long> orchestratorCommandsEnqueuedCounter;
     private readonly Counter<long> orchestratorCommandsProcessedCounter;
     private readonly Counter<long> orchestratorCommandFailuresCounter;
+    private readonly Counter<long> pullRequestsSentCounter;
+    private readonly Counter<long> pullPagesMergedCounter;
+    private readonly Counter<long> pullFailoversCounter;
+    private readonly Counter<long> pullBusyRejectionsCounter;
+    private readonly Histogram<long> pullPageBytesHistogram;
 
     // Document metrics
     private readonly Counter<long> patchAppliedCounter;
@@ -122,6 +127,26 @@ public sealed class DistributedCrdtTelemetry : IDistributedCrdtTelemetry, IDispo
             "crdt.orchestrator.channel.command_failures",
             "errors",
             "Total orchestrator command processing errors");
+        this.pullRequestsSentCounter = this.orchestratorMeter.CreateCounter<long>(
+            "crdt.pull.requests_sent",
+            "requests",
+            "Total outbound paged shard snapshot pull RPC requests sent");
+        this.pullPagesMergedCounter = this.orchestratorMeter.CreateCounter<long>(
+            "crdt.pull.pages_merged",
+            "pages",
+            "Total pulled shard snapshot pages merged locally");
+        this.pullFailoversCounter = this.orchestratorMeter.CreateCounter<long>(
+            "crdt.pull.failovers",
+            "failovers",
+            "Total shard snapshot pull source peer failovers");
+        this.pullBusyRejectionsCounter = this.orchestratorMeter.CreateCounter<long>(
+            "crdt.pull.busy_rejections",
+            "rejections",
+            "Total inbound shard snapshot pull requests rejected due to serving admission cap");
+        this.pullPageBytesHistogram = this.orchestratorMeter.CreateHistogram<long>(
+            "crdt.pull.page_bytes",
+            "bytes",
+            "Serialized byte size of merged shard snapshot pull pages");
 
         _ = this.orchestratorMeter.CreateObservableGauge(
             "crdt.orchestrator.channel.queue_length",
@@ -291,6 +316,42 @@ public sealed class DistributedCrdtTelemetry : IDistributedCrdtTelemetry, IDispo
 
     /// <inheritdoc />
     public void RecordOrchestratorCommandFailure() => orchestratorCommandFailuresCounter.Add(1);
+
+    /// <inheritdoc />
+    public void RecordSnapshotPullRequestSent(string shardId)
+    {
+        if (string.IsNullOrWhiteSpace(shardId)) return;
+        pullRequestsSentCounter.Add(1, new KeyValuePair<string, object?>("shard_id", shardId));
+    }
+
+    /// <inheritdoc />
+    public void RecordSnapshotPullPageMerged(string shardId, int documentCount, long byteCount)
+    {
+        if (string.IsNullOrWhiteSpace(shardId)) return;
+        var tag = new KeyValuePair<string, object?>("shard_id", shardId);
+        pullPagesMergedCounter.Add(1, tag);
+        if (byteCount >= 0)
+        {
+            pullPageBytesHistogram.Record(byteCount, tag);
+        }
+    }
+
+    /// <inheritdoc />
+    public void RecordSnapshotPullFailover(string shardId, string failedReplicaId)
+    {
+        if (string.IsNullOrWhiteSpace(shardId)) return;
+        pullFailoversCounter.Add(
+            1,
+            new KeyValuePair<string, object?>("shard_id", shardId),
+            new KeyValuePair<string, object?>("failed_replica_id", failedReplicaId ?? string.Empty));
+    }
+
+    /// <inheritdoc />
+    public void RecordSnapshotPullBusyRejection(string shardId)
+    {
+        if (string.IsNullOrWhiteSpace(shardId)) return;
+        pullBusyRejectionsCounter.Add(1, new KeyValuePair<string, object?>("shard_id", shardId));
+    }
 
     /// <inheritdoc />
     public void RecordDocumentPatchApplied(string documentId)

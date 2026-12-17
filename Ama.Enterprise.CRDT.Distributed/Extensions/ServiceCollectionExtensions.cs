@@ -95,6 +95,7 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<ICrdtPackedBufferLruCache, CrdtPackedBufferLruCache>();
         services.TryAddSingleton<ICrdtRpcPayloadProcessor, CrdtRpcPayloadProcessor>();
         services.TryAddSingleton<ICrdtStateSyncPayloadProcessor, CrdtStateSyncPayloadProcessor>();
+        services.TryAddSingleton<IP2pRpcCorrelator, P2pRpcCorrelator>();
         services.TryAddSingleton<CrdtTrimCoordinator>();
 
         services.TryAddScoped<CrdtScopeContext>();
@@ -106,9 +107,11 @@ public static class ServiceCollectionExtensions
         // Register Consistent Hashing Distribution mappings
         services.TryAddScoped<IShardDistributionManager, ConsistentHashShardDistributionManager>();
         services.TryAddScoped<IShardVersionVectorManager, ShardVersionVectorManager>();
+        services.TryAddScoped<IDemotedShardHandoffRegistry, DemotedShardHandoffRegistry>();
 
         services.TryAddScoped<ICrdtRemoteProxyClient, CrdtRemoteProxyClient>();
         services.TryAddScoped<ICrdtMapReduceCoordinator, CrdtMapReduceCoordinator>();
+        services.TryAddScoped<ICrdtSnapshotPullCoordinator, CrdtSnapshotPullCoordinator>();
         services.TryAddScoped<ICrdtAntiEntropyCoordinator, CrdtAntiEntropyCoordinator>();
         services.TryAddScoped<ICrdtTopologyReconciler, CrdtTopologyReconciler>();
 

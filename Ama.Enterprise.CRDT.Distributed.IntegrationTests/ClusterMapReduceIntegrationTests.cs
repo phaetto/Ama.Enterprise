@@ -13,11 +13,14 @@ using Ama.CRDT.Models;
 using Ama.CRDT.Models.Aot;
 using Ama.CRDT.Models.Intents;
 using Ama.CRDT.Services.Providers;
+using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
+using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using Ama.Enterprise.CRDT.Distributed.Services.MapReduce;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
+using Ama.Enterprise.CRDT.Distributed.Services.Storage;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Models.Transports;
 using Ama.Enterprise.P2p.Services.Core;
@@ -739,6 +742,111 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
         stats4.Result.ShouldBe(stats1.Result);
     }
 
+    [IntegrationFact]
+    public async Task ShardedMapReduce_WhenNewShardOwnerJoinsAfterJournalTrim_PullsStoredDemotedCheckpointsWithZeroSnapshotPushesAndZeroDataLoss()
+    {
+        using var fabric = new TestMeshFabric();
+        var node1 = await CreateAndStartNodeAsync("Replica-1", replicationFactor: 1);
+        var node2 = await CreateAndStartNodeAsync("Replica-2", replicationFactor: 1);
+        var serializer = node1.ServiceProvider.GetRequiredService<ICrdtSerializer>();
+
+        await fabric.JoinNodeAsync(node1);
+        await fabric.JoinNodeAsync(node2);
+
+        var docIds = Enumerable.Range(1, 15).Select(i => $"rebalance-fleet-{i}").ToArray();
+        for (var i = 0; i < docIds.Length; i++)
+        {
+            var creator = i % 2 == 0 ? node1 : node2;
+            await creator.Orchestrator.CreateDocumentAsync(docIds[i], DocTypeAlias, CancellationToken.None);
+            await creator.Orchestrator.ApplyIntentAsync<FleetTestState>(
+                docIds[i],
+                new MapSetIntent("dev-low", new DeviceTestItem("dev-low", false, 15)),
+                nameof(FleetTestState.Devices),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+            await creator.Orchestrator.ApplyIntentAsync<FleetTestState>(
+                docIds[i],
+                new MapSetIntent("dev-high", new DeviceTestItem("dev-high", true, 85)),
+                nameof(FleetTestState.Devices),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+        }
+
+        await SyncAllNodesAsync(fabric);
+
+        // Trim journals on both Replica-1 and Replica-2 so Replica-3 must pull from stored demoted checkpoints
+        var trimVector = new Dictionary<string, long>(StringComparer.Ordinal)
+        {
+            ["Replica-1"] = 1_000L,
+            ["Replica-2"] = 1_000L
+        };
+
+        foreach (var seed in new[] { node1, node2 })
+        {
+            var seedScope = seed.ServiceProvider.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(seed.ReplicaId);
+            await seedScope.Storage.TrimAsync(Constants.SystemRegistryDocumentId, trimVector, CancellationToken.None);
+            foreach (var docId in docIds)
+            {
+                await seedScope.Storage.TrimAsync($"shard-{docId}", trimVector, CancellationToken.None);
+            }
+
+            seed.SenderMock.Invocations.Clear();
+        }
+
+        // Act: Replica-3 joins the ReplicationFactor=1 cluster and takes ownership of ~1/3 of the shards via pull handoff
+        var node3 = await CreateAndStartNodeAsync("Replica-3", replicationFactor: 1);
+        await fabric.JoinNodeAsync(node3);
+        await SyncAllNodesAsync(fabric);
+
+        var observedMessageTypes = new List<string>();
+        foreach (var node in new[] { node1, node2, node3 })
+        {
+            foreach (var inv in node.SenderMock.Invocations)
+            {
+                if (inv.Method.Name != nameof(IDirectMessageSender.SendDirectAsync))
+                {
+                    continue;
+                }
+
+                var bytesArg = inv.Arguments.Count == 3
+                    ? (ReadOnlyMemory<byte>)inv.Arguments[1]
+                    : (ReadOnlyMemory<byte>)inv.Arguments[2];
+                var wrapper = serializer.DeserializeFromBytes<CrdtMessageWrapper>(bytesArg.Span);
+                observedMessageTypes.Add(wrapper.MessageType);
+            }
+        }
+
+        // Assert 1: Strictly pull-based handoff (zero proactive CrdtSnapshot pushes) and Replica-3 now hosts reassigned local documents
+        observedMessageTypes.ShouldNotContain("CrdtSnapshot");
+        observedMessageTypes.ShouldContain("CrdtSnapshotPullReq");
+        observedMessageTypes.ShouldContain("CrdtSnapshotPullRes");
+        node3.Orchestrator.GetActiveDocuments().Count.ShouldBeGreaterThan(1);
+
+        // Assert 2: Cluster Query and Map/Reduce produce 100% complete results across all 3 nodes with zero data loss
+        foreach (var caller in new[] { node1, node2, node3 })
+        {
+            var lowBatteryOutcome = await caller.Orchestrator.QueryClusterAsync<FleetTestState, LowBatteryQueryDto, LowBatteryResultDto>(
+                new LowBatteryQueryDto(MaxBattery: 20),
+                default,
+                CancellationToken.None);
+
+            lowBatteryOutcome.TotalDocumentsTargeted.ShouldBe(15);
+            lowBatteryOutcome.UnreachableDocumentIds.ShouldBeEmpty();
+            lowBatteryOutcome.Result.MatchedDeviceKeys.Count.ShouldBe(15);
+
+            var statsOutcome = await caller.Orchestrator.ExecuteMapReduceAsync<FleetTestState, BatteryStatsInputDto, BatteryStatsAccumulatorDto, BatteryStatsReportDto>(
+                new BatteryStatsInputDto(OnlineOnly: false),
+                default,
+                CancellationToken.None);
+
+            statsOutcome.TotalDocumentsTargeted.ShouldBe(15);
+            statsOutcome.Result.TotalCount.ShouldBe(30);
+            statsOutcome.Result.AverageBattery.ShouldBe(50.0d);
+            statsOutcome.Result.MinBattery.ShouldBe(15);
+            statsOutcome.Result.MaxBattery.ShouldBe(85);
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         foreach (var node in nodes)
@@ -840,6 +948,7 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
         foreach (var node in currentNodes)
         {
             await node.Orchestrator.FlushAsync(CancellationToken.None);
+            await node.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None);
         }
 
         await fabric.DrainNetworkAsync();
@@ -848,6 +957,7 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
         {
             foreach (var source in currentNodes)
             {
+                await source.Orchestrator.DispatchAntiEntropyStateAsync(CancellationToken.None);
                 foreach (var target in currentNodes)
                 {
                     if (source.PeerId == target.PeerId) continue;
@@ -860,6 +970,7 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
             foreach (var node in currentNodes)
             {
                 await node.Orchestrator.FlushAsync(CancellationToken.None);
+                await node.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None);
             }
 
             await fabric.DrainNetworkAsync();
@@ -915,6 +1026,7 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
 
             foreach (var node in allNodes)
             {
+                await node.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None);
                 await node.Orchestrator.FlushAsync(CancellationToken.None);
             }
 
@@ -928,9 +1040,52 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
 
         public async Task DrainNetworkAsync()
         {
-            while (inFlightPackets.TryTake(out var task))
+            for (var pass = 0; pass < 4; pass++)
             {
-                await task.ConfigureAwait(false);
+                while (inFlightPackets.TryTake(out var task))
+                {
+                    await task.ConfigureAwait(false);
+                }
+
+                var snapshotNodes = GetActiveNodes();
+                var anyActivePulls = false;
+                foreach (var node in snapshotNodes)
+                {
+                    var scope = node.ServiceProvider.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(node.ReplicaId);
+                    var pullCoordinator = scope.ServiceProvider.GetService<ICrdtSnapshotPullCoordinator>();
+                    if (pullCoordinator != null)
+                    {
+                        if (pullCoordinator.ActivePullLeaseCount > 0 || pullCoordinator.EstimatedRemainingPullItems > 0)
+                        {
+                            anyActivePulls = true;
+                        }
+
+                        var waitTask = pullCoordinator.WaitForPendingPullsAsync(CancellationToken.None);
+                        while (!waitTask.IsCompleted)
+                        {
+                            if (inFlightPackets.TryTake(out var pkt))
+                            {
+                                await pkt.ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await Task.WhenAny(waitTask, Task.Delay(5)).ConfigureAwait(false);
+                            }
+                        }
+
+                        await waitTask.ConfigureAwait(false);
+                    }
+                }
+
+                while (inFlightPackets.TryTake(out var trailingTask))
+                {
+                    await trailingTask.ConfigureAwait(false);
+                }
+
+                if (!anyActivePulls && inFlightPackets.IsEmpty)
+                {
+                    break;
+                }
             }
         }
 

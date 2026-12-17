@@ -121,6 +121,40 @@ public sealed class DistributedCrdtOptions
     public int AntiEntropyMaxAdaptiveIntervalSeconds { get; set; } = 60;
 
     /// <summary>
+    /// Gets or sets the maximum number of concurrent shard snapshot pull streams that this replica may execute simultaneously
+    /// during cold-start bootstrap or consistent-hash ring rebalancing.
+    /// Bounding receiver pull concurrency prevents inbound socket saturation and Large Object Heap (LOH) allocation spikes.
+    /// Defaults to 4. Must be greater than 0.
+    /// </summary>
+    public int MaxConcurrentSnapshotPulls { get; set; } = 4;
+
+    /// <summary>
+    /// Gets or sets the maximum number of serialized CRDT documents requested in a single paged snapshot pull RPC.
+    /// Defaults to 25 documents per page. Must be greater than 0.
+    /// </summary>
+    public int SnapshotPullPageSize { get; set; } = 25;
+
+    /// <summary>
+    /// Gets or sets the soft maximum serialized byte budget for a single snapshot pull response page.
+    /// If the next document at the page cursor exceeds this limit on its own, it is returned as a single-document page so paging always progresses.
+    /// Defaults to 4,194,304 bytes (4 MiB). Must be greater than 0.
+    /// </summary>
+    public int SnapshotPullMaxResponseBytes { get; set; } = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// Gets or sets the timeout in milliseconds for an individual paged snapshot pull RPC request before the pull lease fails over to another eligible peer.
+    /// Defaults to 15,000 milliseconds (15 seconds). Must be greater than 0.
+    /// </summary>
+    public int SnapshotPullTimeoutMilliseconds { get; set; } = 15_000;
+
+    /// <summary>
+    /// Gets or sets the maximum number of concurrent inbound snapshot pull requests that this replica will actively serialize and serve at once.
+    /// Requests exceeding this admission cap immediately receive a <see cref="CrdtSnapshotPullStatus.Busy"/> response so pulling nodes spread load across other replicas.
+    /// Defaults to 8. Must be greater than 0.
+    /// </summary>
+    public int MaxServingConcurrentSnapshotPulls { get; set; } = 8;
+
+    /// <summary>
     /// Gets or sets the Time-To-Live (TTL) in seconds before a peer is considered dead and its state is evicted from the local cluster map and document metadata.
     /// Defaults to 0 (is disabled). Set to an int (something long like TimeSpan.FromDays(7).TotalSeconds) to enable peer eviction in volatile networks.
     /// If enabled (> 0), must be at least 3x the <see cref="AntiEntropyIntervalSeconds"/> and >= <see cref="MaintenanceIntervalSeconds"/> to prevent structural cluster oscillation.

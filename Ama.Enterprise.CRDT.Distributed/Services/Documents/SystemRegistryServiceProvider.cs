@@ -8,7 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 /// <summary>
 /// Service provider wrapper that decorates <see cref="IShardIdProvider"/> and <see cref="IDocumentIdProvider"/>
 /// with <see cref="SystemRegistryShardIdProviderDecorator"/> and <see cref="SystemRegistryDocumentIdProviderDecorator"/>
-/// even if custom providers were registered in the <see cref="Microsoft.Extensions.DependencyInjection.IServiceCollection"/>
+/// even if custom providers were registered in the <see cref="IServiceCollection"/>
 /// after <c>AddDistributedCrdtCore()</c>.
 /// </summary>
 public sealed class SystemRegistryServiceProvider : IServiceProvider, IKeyedServiceProvider, IServiceProviderIsService, IServiceProviderIsKeyedService

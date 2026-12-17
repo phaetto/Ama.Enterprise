@@ -162,4 +162,24 @@ public interface ICrdtAntiEntropyCoordinator
     /// </code>
     /// </example>
     void ClearPeerIdentityAnnouncement(PeerId peerId);
+
+    /// <summary>
+    /// Broadcasts a lightweight departing DVV advisory (<c>IsDepartingNode = true</c>) to active peers so they immediately pull
+    /// shards from this departing replica, and performs a single-target fallback handoff near deadline strictly for unpulled
+    /// ephemeral <c>MemoryCrdtStorage</c> single-copy shards.
+    /// </summary>
+    /// <param name="orchestrator">The local document orchestrator.</param>
+    /// <param name="pullGraceWindow">The maximum window to wait for surviving peers to pull ephemeral in-memory shards before deadline fallback.</param>
+    /// <param name="cancellationToken">The cancellation token bounded by the shutdown timeout.</param>
+    /// <returns>A task representing the asynchronous handoff operation.</returns>
+    /// <example>
+    /// <code>
+    /// await antiEntropy.DispatchDepartingNodeHandoffAsync(orchestrator, TimeSpan.FromSeconds(2), cancellationToken);
+    /// </code>
+    /// </example>
+    Task DispatchDepartingNodeHandoffAsync(
+        ICrdtDocumentOrchestrator orchestrator,
+        TimeSpan pullGraceWindow,
+        CancellationToken cancellationToken = default)
+        => DispatchAntiEntropyStateAsync(orchestrator, cancellationToken);
 }

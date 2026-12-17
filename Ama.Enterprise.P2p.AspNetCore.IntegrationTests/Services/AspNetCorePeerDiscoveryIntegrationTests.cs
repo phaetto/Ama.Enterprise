@@ -28,7 +28,7 @@ using Xunit;
 
 /// <summary>
 /// Integration tests verifying protocol-agnostic <see cref="P2p.Services.Discovery.StaticPeerDiscovery"/>
-/// paired with <see cref="P2p.AspNetCore.Services.Discovery.AspNetCorePeerHandshaker"/> across Standalone and Integrated hosting modes.
+/// paired with <see cref="AspNetCore.Services.Discovery.AspNetCorePeerHandshaker"/> across Standalone and Integrated hosting modes.
 /// </summary>
 public sealed class AspNetCorePeerDiscoveryIntegrationTests : IClassFixture<NetworkResourceManager>
 {

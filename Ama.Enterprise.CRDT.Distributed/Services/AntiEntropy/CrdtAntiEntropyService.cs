@@ -75,14 +75,16 @@ public sealed class CrdtAntiEntropyService : BackgroundService
                 try
                 {
                     var workload = await scope.Orchestrator.EvaluateAndDispatchAntiEntropyStateAsync(stoppingToken).ConfigureAwait(false);
-                    if (workload.EstimatedPendingSyncItems > maxPendingItemsAcrossScopes)
+                    var scopePendingItems = Math.Max(workload.EstimatedPendingSyncItems, workload.RemainingSnapshotPullItems);
+                    if (scopePendingItems > maxPendingItemsAcrossScopes)
                     {
-                        maxPendingItemsAcrossScopes = workload.EstimatedPendingSyncItems;
+                        maxPendingItemsAcrossScopes = scopePendingItems;
                     }
 
-                    if (workload.PendingQueueDepth > maxQueueDepthAcrossScopes)
+                    var scopeQueueDepth = Math.Max(workload.PendingQueueDepth, workload.ActiveSnapshotPullLeases);
+                    if (scopeQueueDepth > maxQueueDepthAcrossScopes)
                     {
-                        maxQueueDepthAcrossScopes = workload.PendingQueueDepth;
+                        maxQueueDepthAcrossScopes = scopeQueueDepth;
                     }
 
                     if (workload.IsBusy)

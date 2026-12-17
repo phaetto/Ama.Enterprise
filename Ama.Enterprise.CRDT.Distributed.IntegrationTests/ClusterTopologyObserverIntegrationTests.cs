@@ -824,7 +824,7 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         var node1 = await CreateNodeAsync("Epoch-Replica-1", replicationFactor: 1);
         var node2 = await CreateNodeAsync("Epoch-Replica-2", replicationFactor: 1);
 
-        var reconciler1 = node1.Scope.ServiceProvider.GetRequiredService<Ama.Enterprise.CRDT.Distributed.Services.Orchestration.ICrdtTopologyReconciler>();
+        var reconciler1 = node1.Scope.ServiceProvider.GetRequiredService<ICrdtTopologyReconciler>();
 
         await fabric.JoinNodeAsync(node1);
 
@@ -1034,122 +1034,6 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
                 data.DataMap.ShouldContainKeyAndValue("Origin", $"Seeded-{docId}");
             }
         }
-    }
-
-    [IntegrationFact]
-    public async Task DemotionSnapshotPush_WhenShardIsLocalOrTargetPeerFlapsOnSend_SkipsOrAbsorbsFailureAndPreservesLocalCheckpoint()
-    {
-        var node1 = await CreateNodeAsync("FlapGuard-Replica-1", replicationFactor: 1, enableSharding: true, stabilizationDelayMs: 60000, activeSyncEnabled: false);
-        var serializer = node1.ServiceProvider.GetRequiredService<ICrdtSerializer>();
-        var remoteProxyClient = node1.Scope.ServiceProvider.GetRequiredService<ICrdtRemoteProxyClient>();
-
-        var snapshotSendCount = 0;
-        var throwOnSnapshotSend = false;
-        node1.SenderMock
-            .Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
-            .Returns((PeerId _, ReadOnlyMemory<byte> payload, CancellationToken _) =>
-            {
-                var wrapper = serializer.DeserializeFromBytes<CrdtMessageWrapper>(payload.ToArray());
-                if (string.Equals(wrapper.MessageType, "CrdtSnapshot", StringComparison.Ordinal))
-                {
-                    Interlocked.Increment(ref snapshotSendCount);
-                    if (throwOnSnapshotSend)
-                    {
-                        throw new System.IO.IOException("Simulated socket reset during peer flap.");
-                    }
-                }
-
-                return Task.CompletedTask;
-            });
-
-        // 1. When shard is still local, PushDemotedDocumentSnapshotToTargetPeersAsync must skip pushing immediately
-        await node1.Orchestrator.CreateDocumentAsync("flap-guard-local", DocTypeAlias, CancellationToken.None);
-        await node1.Orchestrator.ApplyIntentAsync<TopologyObserverDocState>(
-            "flap-guard-local",
-            new MapSetIntent("K1", "Preserved"),
-            nameof(TopologyObserverDocState.DataMap),
-            IntentDeliveryMode.Acknowledged,
-            CancellationToken.None);
-
-        var localActiveDoc = node1.Orchestrator.GetActiveDocuments()
-            .Single(d => string.Equals(d.DocumentId, "flap-guard-local", StringComparison.Ordinal));
-        await remoteProxyClient.PushDemotedDocumentSnapshotToTargetPeersAsync(localActiveDoc, CancellationToken.None);
-        Volatile.Read(ref snapshotSendCount).ShouldBe(0);
-
-        // 2. Find a document ID that hashes to FlapGuard-Replica-2 when FlapGuard-Replica-2 joins
-        var peer2Id = new PeerId(Guid.NewGuid());
-        await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(peer2Id, new TcpPeerEndpoint("127.0.0.1", 9899)), PeerStatus.Active, CancellationToken.None);
-        node1.ClusterTracker.UpdatePeerState("FlapGuard-Replica-2", peer2Id.Value.ToString(), new ShardVersionVectorMap());
-
-        string? docMovingToPeer2 = null;
-        for (int i = 1; i <= 100; i++)
-        {
-            var candidate = $"flap-guard-move-{i}";
-            if (!await node1.DistributionManager.IsShardLocalAsync($"shard-{candidate}", CancellationToken.None))
-            {
-                docMovingToPeer2 = candidate;
-                break;
-            }
-        }
-
-        docMovingToPeer2.ShouldNotBeNull();
-
-        // Remove Peer 2 temporarily so Node 1 owns and populates docMovingToPeer2
-        await node1.PeerRegistry.RemovePeerAsync(MeshId, peer2Id, CancellationToken.None);
-        node1.ClusterTracker.RemovePeerByNetworkId(peer2Id.Value.ToString());
-        await node1.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None);
-
-        await node1.Orchestrator.CreateDocumentAsync(docMovingToPeer2!, DocTypeAlias, CancellationToken.None);
-        await node1.Orchestrator.ApplyIntentAsync<TopologyObserverDocState>(
-            docMovingToPeer2!,
-            new MapSetIntent("BeforeFlap", "SavedInLocalCheckpoint"),
-            nameof(TopologyObserverDocState.DataMap),
-            IntentDeliveryMode.Acknowledged,
-            CancellationToken.None);
-
-        // 3. When distribution targets an unmapped remote replica in ClusterTracker, PushDemotedDocumentSnapshotToTargetPeersAsync must skip wire send cleanly
-        Volatile.Write(ref snapshotSendCount, 0);
-        await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(peer2Id, new TcpPeerEndpoint("127.0.0.1", 9899)), PeerStatus.Active, CancellationToken.None);
-        var docBeforeDemote = node1.Orchestrator.GetActiveDocuments()
-            .Single(d => string.Equals(d.DocumentId, docMovingToPeer2, StringComparison.Ordinal));
-
-        var unmappedDistMock = new Mock<IShardDistributionManager>();
-        unmappedDistMock
-            .Setup(d => d.IsShardLocalAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(false);
-        unmappedDistMock
-            .Setup(d => d.GetTargetNodesForShardAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new List<string> { "FlapGuard-Replica-2" });
-
-        var unmappedProxyClient = new CrdtRemoteProxyClient(
-            node1.Scope.ServiceProvider,
-            unmappedDistMock.Object,
-            node1.ClusterTracker,
-            serializer,
-            node1.Scope.ServiceProvider.GetRequiredService<Ama.CRDT.Services.ReplicaContext>(),
-            node1.Scope.ServiceProvider.GetRequiredService<IDistributedCrdtTelemetry>(),
-            node1.Scope.ServiceProvider.GetRequiredService<IOptions<DistributedCrdtOptions>>(),
-            node1.Scope.ServiceProvider.GetRequiredService<ILogger<CrdtRemoteProxyClient>>());
-
-        await unmappedProxyClient.PushDemotedDocumentSnapshotToTargetPeersAsync(docBeforeDemote, CancellationToken.None);
-        Volatile.Read(ref snapshotSendCount).ShouldBe(0);
-
-        // 4. Map Peer 2 in ClusterTracker and simulate an abrupt socket IOException when demoting -> rebalance must NOT crash,
-        // local storage checkpoint must remain intact, and re-promotion after Peer 2 departs must restore full state!
-        throwOnSnapshotSend = true;
-        node1.ClusterTracker.UpdatePeerState("FlapGuard-Replica-2", peer2Id.Value.ToString(), new ShardVersionVectorMap());
-        await Should.NotThrowAsync(() => node1.Orchestrator.EnsureRingEpochRebalancedAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None));
-        Volatile.Read(ref snapshotSendCount).ShouldBe(1);
-
-        var storedBytes = await node1.Orchestrator.TryLoadStoredDocumentSnapshotBytesAsync(docMovingToPeer2!, DocTypeAlias, CancellationToken.None);
-        storedBytes.ShouldNotBeEmpty();
-
-        await node1.PeerRegistry.RemovePeerAsync(MeshId, peer2Id, CancellationToken.None);
-        node1.ClusterTracker.RemovePeerByNetworkId(peer2Id.Value.ToString());
-        await node1.Orchestrator.EnsureRingEpochRebalancedAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None);
-
-        var restoredData = await node1.Orchestrator.GetDocumentDataAsync<TopologyObserverDocState>(docMovingToPeer2!, CancellationToken.None);
-        restoredData.DataMap.ShouldContainKeyAndValue("BeforeFlap", "SavedInLocalCheckpoint");
     }
 
     [IntegrationFact]
@@ -1508,14 +1392,14 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
                 }
             }
 
-            await fabric.DrainNetworkAsync();
+            await fabric.DrainNetworkAndPullsAsync();
 
             foreach (var node in activeNodes)
             {
                 await node.Orchestrator.FlushAsync(CancellationToken.None);
             }
 
-            await fabric.DrainNetworkAsync();
+            await fabric.DrainNetworkAndPullsAsync();
         }
     }
 
@@ -1630,6 +1514,55 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
             while (inFlightPackets.TryTake(out var task))
             {
                 await task.ConfigureAwait(false);
+            }
+        }
+
+        public async Task DrainNetworkAndPullsAsync()
+        {
+            for (int pass = 0; pass < 4; pass++)
+            {
+                await DrainNetworkAsync().ConfigureAwait(false);
+
+                if (DropDirectSyncMessages)
+                {
+                    break;
+                }
+
+                var snapshotNodes = GetActiveNodes();
+                var anyActivePulls = false;
+                foreach (var node in snapshotNodes)
+                {
+                    var pullCoordinator = node.Scope.ServiceProvider.GetService<ICrdtSnapshotPullCoordinator>();
+                    if (pullCoordinator != null)
+                    {
+                        if (pullCoordinator.ActivePullLeaseCount > 0 || pullCoordinator.EstimatedRemainingPullItems > 0)
+                        {
+                            anyActivePulls = true;
+                        }
+
+                        var waitTask = pullCoordinator.WaitForPendingPullsAsync(CancellationToken.None);
+                        while (!waitTask.IsCompleted)
+                        {
+                            if (inFlightPackets.TryTake(out var pkt))
+                            {
+                                await pkt.ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await Task.WhenAny(waitTask, Task.Delay(5)).ConfigureAwait(false);
+                            }
+                        }
+
+                        await waitTask.ConfigureAwait(false);
+                    }
+                }
+
+                await DrainNetworkAsync().ConfigureAwait(false);
+
+                if (!anyActivePulls && inFlightPackets.IsEmpty)
+                {
+                    break;
+                }
             }
         }
 

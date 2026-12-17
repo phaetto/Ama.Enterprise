@@ -138,10 +138,64 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
         var isNewOrChangedPeerMapping = senderId.Value != Guid.Empty &&
             (!string.Equals(previousReplicaForSender, syncMsg.ReplicaId, StringComparison.Ordinal) ||
              !string.Equals(previousPeerForReplica, senderIdStr, StringComparison.Ordinal));
-        var needsBidirectionalIdentityReply = syncMsg.IsTopologyAnnouncementOnly || isNewOrChangedPeerMapping || syncMsg.RequestIdentityReply;
+        var needsBidirectionalIdentityReply = isNewOrChangedPeerMapping || syncMsg.RequestIdentityReply;
         var bypassIdentityReplyEchoSuppression = syncMsg.RequestIdentityReply && !isNewOrChangedPeerMapping;
 
         scope.ClusterTracker.UpdatePeerState(syncMsg.ReplicaId, senderIdStr, syncMsg.State);
+        if (syncMsg.AvailableHandoffState is { Count: > 0 })
+        {
+            scope.ClusterTracker.UpdatePeerState(syncMsg.ReplicaId, senderIdStr, syncMsg.AvailableHandoffState);
+        }
+
+        var pullCoordinator = scope.ServiceProvider.GetService<ICrdtSnapshotPullCoordinator>();
+
+        if (syncMsg.IsTopologyAnnouncementOnly || syncMsg.IsAdvisoryReply)
+        {
+            if (syncMsg.IsAdvisoryReply)
+            {
+                pullCoordinator?.RecordAdvisoryAndTriggerPull(
+                    scope.Orchestrator,
+                    syncMsg.ReplicaId,
+                    syncMsg.State,
+                    syncMsg.AvailableHandoffState,
+                    syncMsg.IsDepartingNode);
+            }
+            else
+            {
+                await TryDispatchBidirectionalTopologyReplyAsync(
+                    scope,
+                    meshId,
+                    senderId,
+                    antiEntropyCoordinator,
+                    needsBidirectionalIdentityReply,
+                    syncMsg.IsTopologyAnnouncementOnly,
+                    bypassIdentityReplyEchoSuppression,
+                    cancellationToken).ConfigureAwait(false);
+
+                pullCoordinator?.NotifyTopologyAnnouncementReceived(
+                    scope.Orchestrator,
+                    syncMsg.ReplicaId,
+                    syncMsg.State,
+                    syncMsg.AvailableHandoffState,
+                    syncMsg.IsDepartingNode);
+            }
+
+            return;
+        }
+
+        if (syncMsg.IsDepartingNode)
+        {
+            pullCoordinator?.RecordAdvisoryAndTriggerPull(
+                scope.Orchestrator,
+                syncMsg.ReplicaId,
+                advisoryState: syncMsg.State,
+                availableHandoffState: syncMsg.AvailableHandoffState,
+                isDepartingNode: true);
+        }
+        else if (syncMsg.State.Count > 0 || syncMsg.AvailableHandoffState is { Count: > 0 })
+        {
+            pullCoordinator?.TriggerBackgroundPullEvaluation(scope.Orchestrator);
+        }
 
         if (senderId.Value != Guid.Empty && topologyProvider != null)
         {
@@ -165,17 +219,22 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
 
         var concreteOrchestrator = scope.Orchestrator as CrdtDocumentOrchestrator;
         var safeLocalState = await versionVectorManager.GetFullSnapshotAsync(cancellationToken).ConfigureAwait(false);
+        var handoffRegistry = scope.ServiceProvider.GetService<IDemotedShardHandoffRegistry>();
+        var retainedHandoffState = handoffRegistry?.GetAvailableHandoffStateSnapshot();
 
-        var allShardsToEvaluate = new HashSet<string>(StringComparer.Ordinal);
-        if (syncMsg.IsTopologyAnnouncementOnly)
+        if (retainedHandoffState is { Count: > 0 })
         {
-            var registryShardId = scope.Orchestrator.Registry?.ShardId;
-            if (!string.IsNullOrWhiteSpace(registryShardId))
+            foreach (var handoffKvp in retainedHandoffState)
             {
-                allShardsToEvaluate.Add(registryShardId);
+                if (!safeLocalState.ContainsKey(handoffKvp.Key))
+                {
+                    safeLocalState[handoffKvp.Key] = handoffKvp.Value;
+                }
             }
         }
-        else if (syncMsg.IsPartialShardSelection)
+
+        var allShardsToEvaluate = new HashSet<string>(StringComparer.Ordinal);
+        if (syncMsg.IsPartialShardSelection)
         {
             foreach (var remoteShardId in syncMsg.State.Keys)
             {
@@ -278,8 +337,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                 if (!req.IsBehind && IsVersionVectorEmpty(sourceVector))
                 {
                     var registryDocInstance = scope.Orchestrator.Registry;
-                    if (syncMsg.IsTopologyAnnouncementOnly &&
-                        registryDocInstance != null &&
+                    if (registryDocInstance != null &&
                         string.Equals(shardId, registryDocInstance.ShardId, StringComparison.Ordinal))
                     {
                         var localRegistryData = registryDocInstance.ReadData();
@@ -289,8 +347,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                             addedNoCausalOverlap = true;
                         }
                     }
-                    else if (!syncMsg.IsTopologyAnnouncementOnly
-                         && !(IsVersionVectorEmpty(sourceVector) && IsVersionVectorEmpty(targetVector)))
+                    else if (!(IsVersionVectorEmpty(sourceVector) && IsVersionVectorEmpty(targetVector)))
                     {
                         var shouldIncludeShard = !shardingEnabled;
                         if (shardingEnabled)
@@ -311,11 +368,20 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                                     break;
                                 }
                             }
+
+                            if (!addedNoCausalOverlap &&
+                                handoffRegistry != null &&
+                                handoffRegistry.TryGetHandoffShard(shardId, out var handoffShard) &&
+                                handoffShard.DocumentKeys.Count > 0)
+                            {
+                                shardsWithNoCausalOverlap.Add(shardId);
+                                addedNoCausalOverlap = true;
+                            }
                         }
                     }
                 }
 
-                if (!req.IsBehind && !addedNoCausalOverlap && !syncMsg.IsTopologyAnnouncementOnly)
+                if (!req.IsBehind && !addedNoCausalOverlap)
                 {
                     recentSnapshotDispatches.TryRemove(new SnapshotDispatchKey(scope.ReplicaId, syncMsg.ReplicaId, shardId), out _);
                 }
@@ -352,7 +418,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
                 }
             }
 
-            if (shardsRequiringSnapshot.Count > 0)
+            if (shardsRequiringSnapshot.Count > 0 && directSender != null && senderId.Value != Guid.Empty)
             {
                 var nowTicks = Environment.TickCount64;
 
@@ -372,194 +438,107 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
 
                 if (shardsRequiringSnapshot.Count > 0)
                 {
-                    logger.LogWarning("[{ReplicaId}] Journal missing or trimmed for {ShardCount} shard(s). Sending full snapshots for affected shards.", replicaContext.ReplicaId, shardsRequiringSnapshot.Count);
-                    var sentSnapshots = new HashSet<string>(StringComparer.Ordinal);
-                    var shardDocsToSend = new Dictionary<string, List<(string DocumentId, string? TypeAlias, string CompositeKey)>>(StringComparer.Ordinal);
-                    var shardDocumentKeyLists = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-                    var dispatchedShardState = new ShardVersionVectorMap();
-
-                    var registryDocument = scope.Orchestrator.Registry;
-                    if (registryDocument != null)
+                    var advisorySendAllowed = true;
+                    if (topologyProvider != null)
                     {
-                        shardsRequiringSnapshot.Add(registryDocument.ShardId);
+                        advisorySendAllowed = await topologyProvider.CanReplicateScopeToPeerAsync(
+                            new ScopeAccessContext(logicalScopeId, senderIdStr, meshId, "CrdtSnapshot"),
+                            cancellationToken).ConfigureAwait(false);
                     }
 
-                    var activeDocsByCompositeKey = new Dictionary<string, IDistributedCrdtDocument>(documents.Count, StringComparer.Ordinal);
-                    foreach (var targetDoc in documents)
+                    if (advisorySendAllowed)
                     {
-                        var isRegistryDoc = string.Equals(targetDoc.DocumentId, scope.Orchestrator.Registry.DocumentId, StringComparison.Ordinal);
-                        var compositeKey = isRegistryDoc
-                            ? targetDoc.DocumentId
-                            : CrdtRegistryEntry.GetRegistryKey(targetDoc.TypeAlias, targetDoc.DocumentId);
-
-                        activeDocsByCompositeKey[compositeKey] = targetDoc;
-
-                        if (shardsRequiringSnapshot.Contains(targetDoc.ShardId))
+                        var registryDocument = scope.Orchestrator.Registry;
+                        var shardsToAdvertise = new HashSet<string>(shardsRequiringSnapshot, StringComparer.Ordinal);
+                        if (registryDocument != null)
                         {
-                            var isShardLocalForSender = true;
-                            if (shardingEnabled && !isRegistryDoc)
-                            {
-                                var targetNodesForDocShard = await distributionManager.GetTargetNodesForShardAsync(targetDoc.ShardId, cancellationToken).ConfigureAwait(false);
-                                isShardLocalForSender = targetNodesForDocShard.Contains(syncMsg.ReplicaId, StringComparer.Ordinal);
-                            }
+                            shardsToAdvertise.Add(registryDocument.ShardId);
+                        }
 
-                            if (!isShardLocalForSender)
+                        var latestSnapshotState = await versionVectorManager.GetShardsSnapshotAsync(shardsToAdvertise, cancellationToken).ConfigureAwait(false);
+                        var advisoryState = new ShardVersionVectorMap();
+                        var handoffState = new ShardVersionVectorMap();
+                        var startupSec = options?.AntiEntropyStartupIntervalSeconds ?? 2;
+                        var advisoryCooldownMs = startupSec <= 1 ? 500L : Math.Max(500L, startupSec * 1000L);
+
+                        foreach (var shardId in shardsToAdvertise)
+                        {
+                            var isRegistryShard = registryDocument != null && string.Equals(shardId, registryDocument.ShardId, StringComparison.Ordinal);
+                            var hasShardData = isRegistryShard
+                                ? (registryDocument!.ReadData()?.Documents is { Count: > 0 })
+                                : (HasActiveOrCatalogDocumentsInShard(documents, registryDocument, shardId) ||
+                                   (handoffRegistry != null && handoffRegistry.TryGetHandoffShard(shardId, out var retainedShard) && retainedShard.DocumentKeys.Count > 0));
+
+                            if (!hasShardData &&
+                                !latestSnapshotState.ContainsKey(shardId) &&
+                                !safeLocalState.ContainsKey(shardId))
                             {
                                 continue;
                             }
 
-                            if (sentSnapshots.Add(compositeKey))
+                            if (!latestSnapshotState.TryGetValue(shardId, out var shardDvv) &&
+                                !safeLocalState.TryGetValue(shardId, out shardDvv))
                             {
-                                if (!shardDocsToSend.TryGetValue(targetDoc.ShardId, out var docList))
-                                {
-                                    docList = new List<(string DocumentId, string? TypeAlias, string CompositeKey)>();
-                                    shardDocsToSend[targetDoc.ShardId] = docList;
-                                }
-                                docList.Add((targetDoc.DocumentId, targetDoc.TypeAlias, compositeKey));
-
-                                if (!shardDocumentKeyLists.TryGetValue(targetDoc.ShardId, out var keyList))
-                                {
-                                    keyList = new List<string>();
-                                    shardDocumentKeyLists[targetDoc.ShardId] = keyList;
-                                }
-                                keyList.Add(compositeKey);
-                            }
-                        }
-                    }
-
-                    var registryData = scope.Orchestrator.Registry.ReadData();
-                    foreach (var entry in registryData.Documents.Values)
-                    {
-                        if (entry.IsDeleted)
-                        {
-                            continue;
-                        }
-
-                        var compositeKey = CrdtRegistryEntry.GetRegistryKey(entry.TypeAlias, entry.DocumentId);
-                        if (sentSnapshots.Contains(compositeKey) || activeDocsByCompositeKey.ContainsKey(compositeKey))
-                        {
-                            continue;
-                        }
-
-                        var entryShardId = await scope.Orchestrator.TryGetShardIdAsync(entry.DocumentId, entry.TypeAlias, cancellationToken).ConfigureAwait(false);
-                        if (!string.IsNullOrWhiteSpace(entryShardId) && shardsRequiringSnapshot.Contains(entryShardId))
-                        {
-                            if (shardingEnabled)
-                            {
-                                var targetNodesForEntryShard = await distributionManager.GetTargetNodesForShardAsync(entryShardId, cancellationToken).ConfigureAwait(false);
-                                if (!targetNodesForEntryShard.Contains(syncMsg.ReplicaId, StringComparer.Ordinal))
-                                {
-                                    continue;
-                                }
+                                shardDvv = new DottedVersionVector();
                             }
 
-                            sentSnapshots.Add(compositeKey);
+                            var isLocalShard = isRegistryShard ||
+                                !shardingEnabled ||
+                                await distributionManager.IsShardLocalAsync(shardId, cancellationToken).ConfigureAwait(false);
 
-                            if (!shardDocsToSend.TryGetValue(entryShardId, out var docList))
+                            if (isLocalShard)
                             {
-                                docList = new List<(string DocumentId, string? TypeAlias, string CompositeKey)>();
-                                shardDocsToSend[entryShardId] = docList;
-                            }
-                            docList.Add((entry.DocumentId, entry.TypeAlias, compositeKey));
-
-                            if (!shardDocumentKeyLists.TryGetValue(entryShardId, out var keyList))
-                            {
-                                keyList = new List<string>();
-                                shardDocumentKeyLists[entryShardId] = keyList;
-                            }
-                            keyList.Add(compositeKey);
-                        }
-                    }
-
-                    var latestSnapshotState = await versionVectorManager.GetShardsSnapshotAsync(shardsRequiringSnapshot, cancellationToken).ConfigureAwait(false);
-                    var orderedShards = shardDocsToSend
-                        .OrderByDescending(kvp => registryDocument != null && string.Equals(kvp.Key, registryDocument.ShardId, StringComparison.Ordinal))
-                        .ToList();
-
-                    var replicaIdForWire = replicaContext.ReplicaId;
-                    var directSnapshotSendAllowed = directSender != null;
-                    if (directSnapshotSendAllowed && senderId.Value != Guid.Empty && topologyProvider != null)
-                    {
-                        directSnapshotSendAllowed = await topologyProvider.CanReplicateScopeToPeerAsync(
-                            new ScopeAccessContext(logicalScopeId, senderId.Value.ToString(), meshId, "CrdtSnapshot"),
-                            cancellationToken).ConfigureAwait(false);
-                    }
-
-                    var telemetry = scope.ServiceProvider.GetService<IDistributedCrdtTelemetry>();
-
-                    foreach (var shardKvp in orderedShards)
-                    {
-                        var shardId = shardKvp.Key;
-                        var docsInShard = shardKvp.Value;
-                        shardDocumentKeyLists.TryGetValue(shardId, out var batchKeys);
-
-                        var startupSec = options?.AntiEntropyStartupIntervalSeconds ?? 2;
-                        var baseDynamicCooldownMs = startupSec <= 1 ? 500L : Math.Max(500L, startupSec * 1000L);
-                        var dynamicCooldownMs = startupSec <= 1
-                            ? baseDynamicCooldownMs
-                            : Math.Clamp(baseDynamicCooldownMs + (docsInShard.Count * 25L), baseDynamicCooldownMs, 300_000L);
-
-                        ShardVersionVectorMap? consistentShardState = null;
-                        var peerShardSourceDvv = syncMsg.State.TryGetValue(shardId, out var rawPeerShardDvv)
-                            ? CloneDvv(rawPeerShardDvv)
-                            : new DottedVersionVector();
-                        var dispatchKey = new SnapshotDispatchKey(scope.ReplicaId, syncMsg.ReplicaId, shardId);
-
-                        if (latestSnapshotState.TryGetValue(shardId, out var shardDvv) ||
-                            safeLocalState.TryGetValue(shardId, out shardDvv))
-                        {
-                            consistentShardState = new ShardVersionVectorMap { [shardId] = shardDvv };
-                            dispatchedShardState[shardId] = shardDvv;
-                            recentSnapshotDispatches[dispatchKey] = new SnapshotDispatchState(Environment.TickCount64, dynamicCooldownMs, shardDvv, peerShardSourceDvv);
-                        }
-
-                        for (int i = 0; i < docsInShard.Count; i++)
-                        {
-                            var item = docsInShard[i];
-                            if (directSnapshotSendAllowed &&
-                                consistentShardState != null &&
-                                activeDocsByCompositeKey.TryGetValue(item.CompositeKey, out var activeTargetDoc))
-                            {
-                                var snapshotResult = await activeTargetDoc.GetSnapshotDataAsync(cancellationToken).ConfigureAwait(false);
-                                var resMsg = new CrdtSnapshotMessage(replicaIdForWire, snapshotResult.SnapshotData, consistentShardState, batchKeys);
-                                var payload = serializer.SerializeToBytes(resMsg);
-                                var docTypeAlias = !string.IsNullOrWhiteSpace(item.TypeAlias) ? item.TypeAlias : activeTargetDoc.TypeAlias;
-                                var snapshotWrapper = new CrdtMessageWrapper(
-                                    item.DocumentId,
-                                    "CrdtSnapshot",
-                                    payload,
-                                    replicaIdForWire,
-                                    docTypeAlias,
-                                    wireScopeId);
-                                var finalBytes = serializer.SerializeToBytes(snapshotWrapper);
-
-                                await directSender!.SendDirectAsync(senderId, finalBytes, cancellationToken).ConfigureAwait(false);
-                                sentDirectPayloadToSender = true;
-                                telemetry?.RecordOrchestratorSnapshotDispatched(item.DocumentId, finalBytes.Length);
+                                advisoryState[shardId] = shardDvv;
                             }
                             else
                             {
-                                await scope.Orchestrator.ProvideSnapshotAsync(
-                                    item.DocumentId,
-                                    item.TypeAlias,
-                                    syncMsg.ReplicaId,
-                                    senderId,
-                                    batchKeys,
-                                    consistentShardState,
-                                    cancellationToken).ConfigureAwait(false);
-                                sentDirectPayloadToSender = true;
+                                handoffState[shardId] = shardDvv;
                             }
 
-                            if (consistentShardState != null && (i + 1) % 25 == 0 && consistentShardState.TryGetValue(shardId, out var refreshedDvv))
+                            if (shardsRequiringSnapshot.Contains(shardId))
                             {
-                                recentSnapshotDispatches[dispatchKey] = new SnapshotDispatchState(Environment.TickCount64, dynamicCooldownMs, refreshedDvv, peerShardSourceDvv);
+                                var peerShardSourceDvv = syncMsg.State.TryGetValue(shardId, out var rawPeerShardDvv)
+                                    ? CloneDvv(rawPeerShardDvv)
+                                    : new DottedVersionVector();
+                                var dispatchKey = new SnapshotDispatchKey(scope.ReplicaId, syncMsg.ReplicaId, shardId);
+                                recentSnapshotDispatches[dispatchKey] = new SnapshotDispatchState(
+                                    Environment.TickCount64,
+                                    advisoryCooldownMs,
+                                    shardDvv,
+                                    peerShardSourceDvv);
                             }
                         }
-                    }
 
-                    if (dispatchedShardState.Count > 0)
-                    {
-                        scope.ClusterTracker.UpdatePeerState(syncMsg.ReplicaId, senderId.Value.ToString(), dispatchedShardState);
+                        if (advisoryState.Count > 0 || handoffState.Count > 0)
+                        {
+                            var advisoryMsg = new CrdtStateSyncMessage(
+                                ReplicaId: replicaContext.ReplicaId,
+                                State: advisoryState,
+                                IsTopologyAnnouncementOnly: false,
+                                IsPartialShardSelection: true,
+                                RequestIdentityReply: false,
+                                IsAdvisoryReply: true,
+                                AvailableHandoffState: handoffState.Count > 0 ? handoffState : null,
+                                IsDepartingNode: false);
+                            var advisoryPayload = serializer.SerializeToBytes(advisoryMsg);
+                            var advisoryWrapper = new CrdtMessageWrapper(
+                                "Cluster",
+                                "CrdtSync",
+                                advisoryPayload,
+                                replicaContext.ReplicaId,
+                                ScopeId: wireScopeId);
+                            var advisoryBytes = serializer.SerializeToBytes(advisoryWrapper);
+
+                            antiEntropyCoordinator?.RecordOutboundIdentityAnnouncement(senderId);
+                            await directSender.SendDirectAsync(senderId, advisoryBytes, cancellationToken).ConfigureAwait(false);
+                            sentDirectPayloadToSender = true;
+
+                            logger.LogDebug(
+                                "[{ReplicaId}] Journal missing or trimmed for {ShardCount} shard(s) requested by '{PeerReplicaId}'. Sent lightweight pull-coordination DVV advisory without pushing snapshots.",
+                                replicaContext.ReplicaId,
+                                shardsRequiringSnapshot.Count,
+                                syncMsg.ReplicaId);
+                        }
                     }
                 }
             }
@@ -852,6 +831,24 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
         foreach (var peer in activePeers)
         {
             if (peer.Id.Value == senderId.Value)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasActiveOrCatalogDocumentsInShard(
+        IReadOnlyList<IDistributedCrdtDocument> activeDocuments,
+        IDistributedCrdtDocument<CrdtRegistryState>? registryDocument,
+        string shardId)
+    {
+        for (int i = 0; i < activeDocuments.Count; i++)
+        {
+            var doc = activeDocuments[i];
+            if (string.Equals(doc.ShardId, shardId, StringComparison.Ordinal) &&
+                (registryDocument == null || !string.Equals(doc.DocumentId, registryDocument.DocumentId, StringComparison.Ordinal)))
             {
                 return true;
             }

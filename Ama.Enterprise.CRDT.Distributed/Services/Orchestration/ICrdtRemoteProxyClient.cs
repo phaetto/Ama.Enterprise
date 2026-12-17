@@ -6,10 +6,9 @@ using System.Threading.Tasks;
 using Ama.CRDT.Models;
 using Ama.CRDT.Models.Intents;
 using Ama.Enterprise.CRDT.Distributed.Models;
-using Ama.Enterprise.CRDT.Distributed.Services.Documents;
 
 /// <summary>
-/// Handles outbound P2P RPC forwarding for document reads, operation intents, patches, and demoted shard snapshots.
+/// Handles outbound P2P RPC forwarding for document reads, operation intents, and patches across distributed shards.
 /// </summary>
 /// <example>
 /// <code>
@@ -69,16 +68,6 @@ public interface ICrdtRemoteProxyClient
         string shardId,
         string? documentTypeAlias,
         CrdtPatch patch,
-        CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Pushes a final snapshot of a locally demoted document to the shard's current target replicas.
-    /// </summary>
-    /// <param name="document">The demoted document instance.</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>A task representing the asynchronous operation.</returns>
-    Task PushDemotedDocumentSnapshotToTargetPeersAsync(
-        IDistributedCrdtDocument document,
         CancellationToken cancellationToken = default);
 
     /// <summary>

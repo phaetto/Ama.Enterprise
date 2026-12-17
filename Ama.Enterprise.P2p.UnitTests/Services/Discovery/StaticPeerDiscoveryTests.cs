@@ -227,7 +227,7 @@ public sealed class StaticPeerDiscoveryTests
 
         var builder = services.AddP2pMesh(TestMeshId);
         services.AddKeyedSingleton<PeerEndpoint>(TestMeshId, new TcpPeerEndpoint("127.0.0.1", 8080));
-        services.AddKeyedSingleton<IPeerHandshaker>(TestMeshId, mockHandshaker.Object);
+        services.AddKeyedSingleton(TestMeshId, mockHandshaker.Object);
 
         builder.AddStaticPeerDiscovery(o => o.AddTarget("udp://10.0.0.5:9001"));
         // Duplicate identical registration should be safely ignored

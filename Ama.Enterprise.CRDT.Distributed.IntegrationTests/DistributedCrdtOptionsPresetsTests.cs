@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Ama.CRDT.Models;
+using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
@@ -60,6 +61,13 @@ public sealed class DistributedCrdtOptionsPresetsTests
         {
             options.ActiveSyncMaxBatchSize.ShouldBeGreaterThan(0);
         }
+
+        // Snapshot pull options must maintain positive concurrency, page bounds, and timeout budgets
+        options.MaxConcurrentSnapshotPulls.ShouldBeGreaterThan(0);
+        options.SnapshotPullPageSize.ShouldBeGreaterThan(0);
+        options.SnapshotPullMaxResponseBytes.ShouldBeGreaterThan(0);
+        options.SnapshotPullTimeoutMilliseconds.ShouldBeGreaterThanOrEqualTo(options.RpcTimeoutMilliseconds);
+        options.MaxServingConcurrentSnapshotPulls.ShouldBeGreaterThanOrEqualTo(options.MaxConcurrentSnapshotPulls);
 
         // Soft trim threshold should never exceed hard trim threshold in built-in presets
         if (options.JournalSoftTrimThreshold > 0 && options.JournalHardTrimThreshold > 0)
@@ -158,6 +166,181 @@ public sealed class DistributedCrdtOptionsPresetsTests
             options.MaintenanceHardGcFragmentationPercent = 30;
             options.ValidateConfiguration();
         });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.MaxConcurrentSnapshotPulls = 0;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.SnapshotPullPageSize = 0;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.SnapshotPullMaxResponseBytes = 0;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.SnapshotPullTimeoutMilliseconds = 0;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.MaxServingConcurrentSnapshotPulls = 0;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.MaxConcurrentSnapshotPulls = -4;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.SnapshotPullPageSize = -25;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.SnapshotPullMaxResponseBytes = -1024;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.SnapshotPullTimeoutMilliseconds = -500;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.MaxServingConcurrentSnapshotPulls = -8;
+            options.ValidateConfiguration();
+        });
+    }
+
+    [Fact]
+    public void SnapshotPullOptions_DefaultValues_And_PresetProfiles_ShouldMatchExpectedWorkloadBounds()
+    {
+        var defaults = new DistributedCrdtOptions().ValidateConfiguration();
+        defaults.MaxConcurrentSnapshotPulls.ShouldBe(4);
+        defaults.SnapshotPullPageSize.ShouldBe(25);
+        defaults.SnapshotPullMaxResponseBytes.ShouldBe(4 * 1024 * 1024);
+        defaults.SnapshotPullTimeoutMilliseconds.ShouldBe(15_000);
+        defaults.MaxServingConcurrentSnapshotPulls.ShouldBe(8);
+
+        var common = new DistributedCrdtOptions().UseCommonUsage().ValidateConfiguration();
+        var lowMemory = new DistributedCrdtOptions().UseLowMemory().ValidateConfiguration();
+        var bulk = new DistributedCrdtOptions().UseBulkMigrationOrIngestion().ValidateConfiguration();
+        var lowLatency = new DistributedCrdtOptions().UseLowLatency().ValidateConfiguration();
+        var wan = new DistributedCrdtOptions().UseWanOrEdge().ValidateConfiguration();
+
+        lowMemory.MaxConcurrentSnapshotPulls.ShouldBeLessThan(common.MaxConcurrentSnapshotPulls);
+        lowMemory.SnapshotPullPageSize.ShouldBeLessThan(common.SnapshotPullPageSize);
+        lowMemory.SnapshotPullMaxResponseBytes.ShouldBeLessThan(common.SnapshotPullMaxResponseBytes);
+        lowMemory.MaxServingConcurrentSnapshotPulls.ShouldBeLessThan(common.MaxServingConcurrentSnapshotPulls);
+
+        bulk.MaxConcurrentSnapshotPulls.ShouldBeGreaterThan(common.MaxConcurrentSnapshotPulls);
+        bulk.SnapshotPullPageSize.ShouldBeGreaterThan(common.SnapshotPullPageSize);
+        bulk.SnapshotPullMaxResponseBytes.ShouldBeGreaterThan(common.SnapshotPullMaxResponseBytes);
+        bulk.MaxServingConcurrentSnapshotPulls.ShouldBeGreaterThan(common.MaxServingConcurrentSnapshotPulls);
+
+        lowLatency.SnapshotPullTimeoutMilliseconds.ShouldBeLessThan(common.SnapshotPullTimeoutMilliseconds);
+        wan.SnapshotPullTimeoutMilliseconds.ShouldBeGreaterThan(common.SnapshotPullTimeoutMilliseconds);
+    }
+
+    [Fact]
+    public void SnapshotPullWireModels_And_ExtendedStateSyncMessage_ShouldRoundTripThroughAotSerializers()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddDistributedCrdtCore();
+
+        using var provider = services.BuildServiceProvider();
+        var serializer = provider.GetRequiredService<ICrdtSerializer>();
+
+        var pullReq = new CrdtSnapshotPullRequestDto
+        {
+            CorrelationId = Guid.NewGuid(),
+            RequesterReplicaId = "replica-joiner",
+            ShardId = "shard-7",
+            DocumentIds = new List<string> { "task:doc-1", "task:doc-2" },
+            PageCursor = 25,
+            MaxDocuments = 25,
+            MaxPayloadBytes = 2 * 1024 * 1024,
+            IncludeStoredDemotedDocuments = true
+        };
+
+        var reqBytes = serializer.SerializeToBytes(pullReq);
+        var deserializedReq = serializer.DeserializeFromBytes<CrdtSnapshotPullRequestDto>(reqBytes);
+        deserializedReq.ShouldBe(pullReq);
+
+        var consistentState = new ShardVersionVectorMap
+        {
+            ["shard-7"] = new DottedVersionVector(
+                new Dictionary<string, long>(StringComparer.Ordinal) { ["replica-seed"] = 42L },
+                new Dictionary<string, ISet<long>>(StringComparer.Ordinal) { ["replica-other"] = new HashSet<long> { 5L, 7L } })
+        };
+
+        var pullRes = new CrdtSnapshotPullResponseDto
+        {
+            CorrelationId = pullReq.CorrelationId,
+            ResponderReplicaId = "replica-seed",
+            ShardId = "shard-7",
+            Status = CrdtSnapshotPullStatus.Ok,
+            ConsistentShardState = consistentState,
+            ShardDocumentIds = new List<string> { "task:doc-1", "task:doc-2", "task:doc-3" },
+            Documents = new List<CrdtPulledDocumentSnapshotDto>
+            {
+                new("doc-1", "task", new byte[] { 1, 2, 3, 4 }),
+                new("doc-2", "task", new byte[] { 5, 6, 7, 8 })
+            },
+            NextPageCursor = 50
+        };
+
+        var resBytes = serializer.SerializeToBytes(pullRes);
+        var deserializedRes = serializer.DeserializeFromBytes<CrdtSnapshotPullResponseDto>(resBytes);
+        deserializedRes.ShouldBe(pullRes);
+
+        var handoffState = new ShardVersionVectorMap
+        {
+            ["demoted-shard-2"] = new DottedVersionVector(
+                new Dictionary<string, long>(StringComparer.Ordinal) { ["replica-seed"] = 19L },
+                new Dictionary<string, ISet<long>>(StringComparer.Ordinal))
+        };
+
+        var advisorySync = new CrdtStateSyncMessage(
+            ReplicaId: "replica-seed",
+            State: consistentState,
+            IsTopologyAnnouncementOnly: false,
+            IsPartialShardSelection: false,
+            RequestIdentityReply: false,
+            IsAdvisoryReply: true,
+            AvailableHandoffState: handoffState,
+            IsDepartingNode: true);
+
+        var syncBytes = serializer.SerializeToBytes(advisorySync);
+        var deserializedSync = serializer.DeserializeFromBytes<CrdtStateSyncMessage>(syncBytes);
+        deserializedSync.ShouldBe(advisorySync);
     }
 
     [Fact]

@@ -472,22 +472,22 @@ public sealed class ScopeTopologyProviderIntegrationTests
 
         // 1. CrdtSync from unexpected peer
         var remoteGlobalState = await remoteScope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>().GetFullSnapshotAsync(CancellationToken.None);
-        var syncMsg = new Models.CrdtStateSyncMessage("UnauthorizedReplica", remoteGlobalState);
-        var syncWrapper = new Models.CrdtMessageWrapper("Cluster", "CrdtSync", serializer.SerializeToBytes(syncMsg), "UnauthorizedReplica");
+        var syncMsg = new CrdtStateSyncMessage("UnauthorizedReplica", remoteGlobalState);
+        var syncWrapper = new CrdtMessageWrapper("Cluster", "CrdtSync", serializer.SerializeToBytes(syncMsg), "UnauthorizedReplica");
 
         // 2. CrdtPatch from unexpected peer
         var remoteOps = (await remoteScope.Storage.GetAllJournaledOperationsAsync(CancellationToken.None).ToListAsync())
             .Where(o => o.DocumentId.ToString().Contains("topo-doc", StringComparison.Ordinal))
             .Select(o => o.Operation)
             .ToArray();
-        var patchMsg = new Models.CrdtPatchMessage("UnauthorizedReplica", new CrdtPatch(remoteOps));
-        var patchWrapper = new Models.CrdtMessageWrapper("topo-doc", "CrdtPatch", serializer.SerializeToBytes(patchMsg), "UnauthorizedReplica", "topo-doc");
+        var patchMsg = new CrdtPatchMessage("UnauthorizedReplica", new CrdtPatch(remoteOps));
+        var patchWrapper = new CrdtMessageWrapper("topo-doc", "CrdtPatch", serializer.SerializeToBytes(patchMsg), "UnauthorizedReplica", "topo-doc");
 
         // 3. CrdtSnapshot from unexpected peer
         var remoteDoc = remoteScope.Orchestrator.TryGetLocalDocument<TopologyTestState>("topo-doc")!;
         var snapDto = await remoteDoc.GetSnapshotDataAsync(CancellationToken.None);
-        var snapMsg = new Models.CrdtSnapshotMessage("UnauthorizedReplica", snapDto.SnapshotData, snapDto.GlobalState);
-        var snapWrapper = new Models.CrdtMessageWrapper("topo-doc", "CrdtSnapshot", serializer.SerializeToBytes(snapMsg), "UnauthorizedReplica", "topo-doc");
+        var snapMsg = new CrdtSnapshotMessage("UnauthorizedReplica", snapDto.SnapshotData, snapDto.GlobalState);
+        var snapWrapper = new CrdtMessageWrapper("topo-doc", "CrdtSnapshot", serializer.SerializeToBytes(snapMsg), "UnauthorizedReplica", "topo-doc");
 
         // Act
         await handler.HandlePayloadAsync(TestMeshId, unexpectedPeerId, serializer.SerializeToBytes(syncWrapper), CancellationToken.None);
@@ -528,7 +528,7 @@ public sealed class ScopeTopologyProviderIntegrationTests
         var mockSender = new Mock<IDirectMessageSender>();
         var sp = BuildNode("Replica1", topologyProvider, services =>
         {
-            services.Configure<Models.DistributedCrdtOptions>(opt =>
+            services.Configure<DistributedCrdtOptions>(opt =>
             {
                 opt.EnableSharding = true;
                 opt.ShardReplicationFactor = 1;

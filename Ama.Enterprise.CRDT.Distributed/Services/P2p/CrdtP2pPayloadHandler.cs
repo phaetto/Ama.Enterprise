@@ -97,9 +97,11 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
             {
                 var accessCtx = new ScopeAccessContext(targetScopeId, senderIdStr, meshId, wrapper.MessageType);
                 var isAllowed = await topologyProvider.CanAcceptScopeFromPeerAsync(accessCtx, cancellationToken).ConfigureAwait(false);
-                if (!isAllowed && string.Equals(wrapper.MessageType, "CrdtSync", StringComparison.Ordinal))
+                if (!isAllowed &&
+                    (string.Equals(wrapper.MessageType, "CrdtSync", StringComparison.Ordinal) ||
+                     string.Equals(wrapper.MessageType, "CrdtSnapshotPullReq", StringComparison.Ordinal)))
                 {
-                    // Allow a downstream peer to send a CrdtSync pull request if we are allowed to replicate this scope to that peer
+                    // Allow a downstream peer to send a CrdtSync or CrdtSnapshotPullReq pull request if we are allowed to replicate this scope to that peer
                     isAllowed = await topologyProvider.CanReplicateScopeToPeerAsync(accessCtx, cancellationToken).ConfigureAwait(false);
                 }
 
@@ -132,7 +134,8 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
 
         if (wrapper.MessageType == "CrdtReadReq" || wrapper.MessageType == "CrdtReadRes" ||
             wrapper.MessageType == "CrdtIntentReq" || wrapper.MessageType == "CrdtIntentRes" ||
-            wrapper.MessageType == "CrdtMapReduceReq" || wrapper.MessageType == "CrdtMapReduceRes")
+            wrapper.MessageType == "CrdtMapReduceReq" || wrapper.MessageType == "CrdtMapReduceRes" ||
+            wrapper.MessageType == "CrdtSnapshotPullReq" || wrapper.MessageType == "CrdtSnapshotPullRes")
         {
             rpcRequestsProcessedCounter.Add(1, new KeyValuePair<string, object?>("replica_id", scope.ReplicaId));
             var rpcProcessor = scope.ServiceProvider.GetRequiredService<ICrdtRpcPayloadProcessor>();

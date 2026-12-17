@@ -13,6 +13,7 @@ using Ama.CRDT.Models;
 using Ama.CRDT.Models.Aot;
 using Ama.CRDT.Models.Intents;
 using Ama.CRDT.Services.Providers;
+using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
@@ -617,7 +618,7 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
         {
             await using var spV1 = await CreateAndStartNodeWithCustomProviderAsync<LegacyBucketShardProvider>(
                 ReplicaId,
-                existingSharedStorage: null);
+                null);
 
             sharedStorage = spV1.GetRequiredService<SharedPersistentCrdtStorage>();
             var scopeV1 = spV1.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(ReplicaId);
@@ -702,6 +703,210 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
         }
     }
 
+    [IntegrationFact]
+    public async Task RingRebalance_DemotionHandoff_UsesReceiverDrivenSnapshotPull_WithZeroProactiveSnapshotPushes()
+    {
+        using var fabric = new DynamicMeshFabric();
+        var node1 = await CreateAndStartNodeAsync("Replica-1", replicationFactor: 1);
+        var node2 = await CreateAndStartNodeAsync("Replica-2", replicationFactor: 1);
+        var serializer = node1.ServiceProvider.GetRequiredService<ICrdtSerializer>();
+
+        await fabric.JoinNodeAsync(node1);
+
+        var docIds = Enumerable.Range(1, 10).Select(i => $"pull-handoff-doc-{i}").ToArray();
+        foreach (var docId in docIds)
+        {
+            await node1.Orchestrator.CreateDocumentAsync(docId, DocTypeAlias, CancellationToken.None);
+            await node1.Orchestrator.ApplyIntentAsync<ShardedDocState>(
+                docId,
+                new MapSetIntent("InitialKey", $"InitialValue-{docId}"),
+                nameof(ShardedDocState.DataMap),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+        }
+
+        node1.SenderMock.Invocations.Clear();
+        node2.SenderMock.Invocations.Clear();
+
+        // Act: Replica-2 joins the consistent-hash ring, causing Replica-1 to demote shards newly owned by Replica-2
+        await fabric.JoinNodeAsync(node2);
+        await SyncAllNodesAsync(fabric);
+
+        // Assert 1: Zero unsolicited CrdtSnapshot push envelopes were sent by either node
+        var sentMessageTypes = new List<string>();
+        foreach (var inv in node1.SenderMock.Invocations.Concat(node2.SenderMock.Invocations))
+        {
+            if (inv.Method.Name == nameof(IDirectMessageSender.SendDirectAsync))
+            {
+                var bytesArg = inv.Arguments.Count == 3
+                    ? (ReadOnlyMemory<byte>)inv.Arguments[1]
+                    : (ReadOnlyMemory<byte>)inv.Arguments[2];
+                var wrapper = serializer.DeserializeFromBytes<CrdtMessageWrapper>(bytesArg.Span);
+                sentMessageTypes.Add(wrapper.MessageType);
+            }
+        }
+
+        sentMessageTypes.ShouldNotContain("CrdtSnapshot");
+        sentMessageTypes.ShouldContain("CrdtSnapshotPullReq");
+        sentMessageTypes.ShouldContain("CrdtSnapshotPullRes");
+
+        // Assert 2: Replica-1 retained handoff metadata for demoted shards and Replica-2 pulled and materialized every reassigned document
+        var handoffRegistry1 = node1.Scope.ServiceProvider.GetRequiredService<IDemotedShardHandoffRegistry>();
+        var demotedOnNode1Count = 0;
+
+        foreach (var docId in docIds)
+        {
+            var shardId = $"shard-{docId}";
+            var isLocalOn1 = await node1.DistributionManager.IsShardLocalAsync(shardId, CancellationToken.None);
+            var isLocalOn2 = await node2.DistributionManager.IsShardLocalAsync(shardId, CancellationToken.None);
+
+            if (!isLocalOn1 && isLocalOn2)
+            {
+                demotedOnNode1Count++;
+                node1.Orchestrator.TryGetLocalDocument<ShardedDocState>(docId).ShouldBeNull();
+                handoffRegistry1.TryGetHandoffShard(shardId, out var handoffEntry).ShouldBeTrue();
+                handoffEntry.DocumentKeys.ShouldContain(CrdtRegistryEntry.GetRegistryKey(DocTypeAlias, docId));
+
+                var localOn2 = node2.Orchestrator.TryGetLocalDocument<ShardedDocState>(docId);
+                localOn2.ShouldNotBeNull();
+            }
+
+            var stateFrom1 = await node1.Orchestrator.GetDocumentStateAsync<ShardedDocState>(docId, CancellationToken.None);
+            var stateFrom2 = await node2.Orchestrator.GetDocumentStateAsync<ShardedDocState>(docId, CancellationToken.None);
+            stateFrom1.Data.DataMap.ShouldContainKeyAndValue("InitialKey", $"InitialValue-{docId}");
+            stateFrom2.Data.DataMap.ShouldContainKeyAndValue("InitialKey", $"InitialValue-{docId}");
+        }
+
+        demotedOnNode1Count.ShouldBeGreaterThan(0);
+    }
+
+    [IntegrationFact]
+    public async Task RingRebalance_WhenNewShardOwnerJoinsAfterJournalTrim_TransfersOwnershipFromStoredDemotedCheckpointsWithZeroDuplicatePulls()
+    {
+        using var fabric = new DynamicMeshFabric();
+        var node1 = await CreateAndStartNodeAsync("Replica-1", replicationFactor: 1);
+        var node2 = await CreateAndStartNodeAsync("Replica-2", replicationFactor: 1);
+        var serializer = node1.ServiceProvider.GetRequiredService<ICrdtSerializer>();
+
+        await fabric.JoinNodeAsync(node1);
+        await fabric.JoinNodeAsync(node2);
+
+        const int DocumentCount = 24;
+        var docIds = Enumerable.Range(1, DocumentCount).Select(i => $"trimmed-rebalance-doc-{i}").ToArray();
+        for (int i = 0; i < docIds.Length; i++)
+        {
+            var entryNode = i % 2 == 0 ? node1 : node2;
+            await entryNode.Orchestrator.CreateDocumentAsync(docIds[i], DocTypeAlias, CancellationToken.None);
+            await entryNode.Orchestrator.ApplyIntentAsync<ShardedDocState>(
+                docIds[i],
+                new MapSetIntent("CommittedKey", $"CommittedVal-{docIds[i]}"),
+                nameof(ShardedDocState.DataMap),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+        }
+
+        await SyncAllNodesAsync(fabric);
+
+        // Trim all journals on Replica-1 and Replica-2 so delta operations cannot satisfy the new shard owner;
+        // Replica-3 MUST pull exclusively from the stored demoted checkpoints retained on Replica-1 and Replica-2.
+        var trimVector = new Dictionary<string, long>(StringComparer.Ordinal)
+        {
+            ["Replica-1"] = 1_000L,
+            ["Replica-2"] = 1_000L
+        };
+
+        foreach (var seed in new[] { node1, node2 })
+        {
+            await seed.Scope.Storage.TrimAsync(Constants.SystemRegistryDocumentId, trimVector, CancellationToken.None);
+            foreach (var docId in docIds)
+            {
+                await seed.Scope.Storage.TrimAsync($"shard-{docId}", trimVector, CancellationToken.None);
+            }
+        }
+
+        node1.SenderMock.Invocations.Clear();
+        node2.SenderMock.Invocations.Clear();
+
+        // Act: Join Replica-3 into the ReplicationFactor=1 ring
+        var node3 = await CreateAndStartNodeAsync("Replica-3", replicationFactor: 1);
+        await fabric.JoinNodeAsync(node3);
+        await SyncAllNodesAsync(fabric);
+
+        // Inspect all wire traffic generated during the ring expansion
+        var wireMessageTypes = new List<string>();
+        var node3PulledDocs = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        foreach (var seed in new[] { node1, node2 })
+        {
+            foreach (var inv in seed.SenderMock.Invocations)
+            {
+                if (inv.Method.Name != nameof(IDirectMessageSender.SendDirectAsync))
+                {
+                    continue;
+                }
+
+                var targetPeer = inv.Arguments.Count == 3
+                    ? (PeerId)inv.Arguments[0]
+                    : (PeerId)inv.Arguments[1];
+                var bytesArg = inv.Arguments.Count == 3
+                    ? (ReadOnlyMemory<byte>)inv.Arguments[1]
+                    : (ReadOnlyMemory<byte>)inv.Arguments[2];
+
+                var wrapper = serializer.DeserializeFromBytes<CrdtMessageWrapper>(bytesArg.Span);
+                wireMessageTypes.Add(wrapper.MessageType);
+
+                if (targetPeer == node3.PeerId &&
+                    string.Equals(wrapper.MessageType, "CrdtSnapshotPullRes", StringComparison.Ordinal) &&
+                    wrapper.Payload != null)
+                {
+                    var pullRes = serializer.DeserializeFromBytes<CrdtSnapshotPullResponseDto>(wrapper.Payload);
+                    if (pullRes.Status == CrdtSnapshotPullStatus.Ok && pullRes.Documents != null)
+                    {
+                        for (int i = 0; i < pullRes.Documents.Count; i++)
+                        {
+                            var pulledId = pullRes.Documents[i].DocumentId;
+                            node3PulledDocs[pulledId] = node3PulledDocs.TryGetValue(pulledId, out var c) ? c + 1 : 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Assert: Zero proactive CrdtSnapshot pushes, at most 1 pull per reassigned document, and zero data loss across all 3 nodes
+        wireMessageTypes.ShouldNotContain("CrdtSnapshot");
+        wireMessageTypes.ShouldContain("CrdtSnapshotPullRes");
+
+        var node3OwnedCount = 0;
+        foreach (var docId in docIds)
+        {
+            var shardId = $"shard-{docId}";
+            var ownedBy1 = await node1.DistributionManager.IsShardLocalAsync(shardId, CancellationToken.None);
+            var ownedBy2 = await node2.DistributionManager.IsShardLocalAsync(shardId, CancellationToken.None);
+            var ownedBy3 = await node3.DistributionManager.IsShardLocalAsync(shardId, CancellationToken.None);
+
+            (ownedBy1 ? 1 : 0).ShouldBe(ownedBy2 || ownedBy3 ? 0 : 1);
+
+            if (ownedBy3)
+            {
+                node3OwnedCount++;
+                node1.Orchestrator.TryGetLocalDocument<ShardedDocState>(docId).ShouldBeNull();
+                node2.Orchestrator.TryGetLocalDocument<ShardedDocState>(docId).ShouldBeNull();
+                node3.Orchestrator.TryGetLocalDocument<ShardedDocState>(docId).ShouldNotBeNull();
+
+                node3PulledDocs.TryGetValue(docId, out var pullCount).ShouldBeTrue();
+                pullCount.ShouldBe(1);
+            }
+
+            foreach (var node in new[] { node1, node2, node3 })
+            {
+                var docState = await node.Orchestrator.GetDocumentStateAsync<ShardedDocState>(docId, CancellationToken.None);
+                docState.Data.DataMap.ShouldContainKeyAndValue("CommittedKey", $"CommittedVal-{docId}");
+            }
+        }
+
+        node3OwnedCount.ShouldBeGreaterThan(0);
+    }
+
     public async ValueTask DisposeAsync()
     {
         foreach (var node in nodes)
@@ -722,7 +927,7 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
         }
     }
 
-    private async Task<ShardedTestNode> CreateAndStartNodeAsync(string replicaId, int replicationFactor, int rpcTimeoutMilliseconds = 150)
+    private async Task<ShardedTestNode> CreateAndStartNodeAsync(string replicaId, int replicationFactor)
     {
         var senderMock = new Mock<IDirectMessageSender>();
         var gossipMock = new Mock<IP2pAlgorithm>();
@@ -735,18 +940,20 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
         {
             opt.EnableSharding = true;
             opt.ShardReplicationFactor = replicationFactor;
-            opt.VirtualNodesPerReplica = 64;
+            opt.VirtualNodesPerReplica = 32;
             opt.ActiveSyncEnabled = true;
             opt.ActiveSyncDebounceMilliseconds = 0;
+            opt.TopologyStabilizationDelayMilliseconds = 0;
             opt.AntiEntropyInitialDelaySeconds = 3600;
-            opt.AntiEntropyIntervalSeconds = 3600;
             opt.AntiEntropyMaxAdaptiveIntervalSeconds = 3600;
+            opt.AntiEntropyIntervalSeconds = 3600;
             opt.CheckpointIntervalSeconds = 3600;
             opt.MaintenanceIntervalSeconds = 3600;
             opt.PeerEvictionTtlSeconds = 0;
-            opt.RpcTimeoutMilliseconds = rpcTimeoutMilliseconds;
+            opt.RpcTimeoutMilliseconds = 1500;
             opt.RpcMaxRetries = 3;
-            opt.RpcRetryDelayMilliseconds = 15;
+            opt.RpcRetryDelayMilliseconds = 20;
+            opt.SnapshotPullTimeoutMilliseconds = 3000;
             opt.EnableGracefulShutdown = false;
         });
 
@@ -780,8 +987,8 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
             sp,
             scope,
             scope.Orchestrator,
-            scope.ClusterTracker,
             scope.ServiceProvider.GetRequiredService<IShardDistributionManager>(),
+            scope.ClusterTracker,
             sp.GetRequiredService<IPeerRegistry>(),
             sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
             senderMock,
@@ -794,12 +1001,9 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
 
     private static async Task<ServiceProvider> CreateAndStartNodeWithCustomProviderAsync<TShardProvider>(
         string replicaId,
-        SharedPersistentCrdtStorage? existingSharedStorage)
+        SharedPersistentCrdtStorage? sharedStorage)
         where TShardProvider : class, IShardIdProvider
     {
-        var senderMock = new Mock<IDirectMessageSender>();
-        var gossipMock = new Mock<IP2pAlgorithm>();
-
         var services = new ServiceCollection();
         services.AddLogging();
 
@@ -807,7 +1011,7 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
         {
             opt.EnableSharding = true;
             opt.ShardReplicationFactor = 1;
-            opt.VirtualNodesPerReplica = 64;
+            opt.VirtualNodesPerReplica = 32;
             opt.ActiveSyncEnabled = false;
             opt.AntiEntropyInitialDelaySeconds = 3600;
             opt.AntiEntropyMaxAdaptiveIntervalSeconds = 3600;
@@ -815,7 +1019,6 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
             opt.CheckpointIntervalSeconds = 3600;
             opt.MaintenanceIntervalSeconds = 3600;
             opt.EnableGracefulShutdown = false;
-            opt.JournalMode = CrdtJournalMode.Direct;
         });
 
         services.AddCrdt()
@@ -823,30 +1026,27 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
                 .AddCrdtJsonTypeInfoResolver(DynamicShardingTestJsonContext.Default)
                 .AddCrdtShardIdProvider<TShardProvider>();
 
-        if (existingSharedStorage is not null)
-        {
-            services.AddSingleton(existingSharedStorage);
-        }
-        else
-        {
-            services.AddSingleton(sp => new SharedPersistentCrdtStorage(
-                ActivatorUtilities.CreateInstance<MemoryCrdtStorage>(sp)));
-        }
-
-        services.AddDistributedCrdtStorage<SharedPersistentCrdtStorage>();
         services.AddDistributedDocumentType<ShardedDocState>(DocTypeAlias);
         services.AddDistributedCrdtReplica(replicaId, MeshId);
 
-        services.AddSingleton(senderMock.Object);
-        services.AddSingleton(gossipMock.Object);
+        if (sharedStorage is not null)
+        {
+            services.AddSingleton(sharedStorage);
+        }
+        else
+        {
+            services.AddSingleton<SharedPersistentCrdtStorage>();
+        }
+        services.AddScoped<IDistributedCrdtStorage>(provider => provider.GetRequiredService<SharedPersistentCrdtStorage>());
+        services.AddSingleton(Mock.Of<IDirectMessageSender>());
+        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
         services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
         services.AddSingleton<IP2pRpcCorrelator, P2pRpcCorrelator>();
         services.AddSingleton(new P2pMeshMetadata(MeshId));
 
         var sp = services.BuildServiceProvider();
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
-        await initService.StartAsync(CancellationToken.None);
-
+        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
+        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
         return sp;
     }
 
@@ -856,18 +1056,16 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
         foreach (var node in currentNodes)
         {
             await node.Orchestrator.FlushAsync(CancellationToken.None);
-            foreach (var patchObserver in node.Scope.ServiceProvider.GetServices<IDocumentPatchObserver>())
-            {
-                await patchObserver.FlushAsync(CancellationToken.None);
-            }
+            await node.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None);
         }
 
-        await fabric.DrainNetworkAsync();
+        await fabric.DrainNetworkAndPullsAsync();
 
-        for (int round = 0; round < 5; round++)
+        for (var round = 0; round < 5; round++)
         {
             foreach (var source in currentNodes)
             {
+                await source.Orchestrator.DispatchAntiEntropyStateAsync(CancellationToken.None);
                 foreach (var target in currentNodes)
                 {
                     if (source.PeerId == target.PeerId)
@@ -879,14 +1077,15 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
                 }
             }
 
-            await fabric.DrainNetworkAsync();
+            await fabric.DrainNetworkAndPullsAsync();
 
             foreach (var node in currentNodes)
             {
                 await node.Orchestrator.FlushAsync(CancellationToken.None);
+                await node.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None);
             }
 
-            await fabric.DrainNetworkAsync();
+            await fabric.DrainNetworkAndPullsAsync();
         }
     }
 
@@ -896,8 +1095,8 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
         IServiceProvider ServiceProvider,
         IDistributedCrdtScope Scope,
         ICrdtDocumentOrchestrator Orchestrator,
-        IClusterStateTracker ClusterTracker,
         IShardDistributionManager DistributionManager,
+        IClusterStateTracker ClusterTracker,
         IPeerRegistry PeerRegistry,
         IApplicationPayloadHandler PayloadHandler,
         Mock<IDirectMessageSender> SenderMock,
@@ -907,22 +1106,25 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
     private sealed class DynamicMeshFabric : IDisposable
     {
         private readonly ConcurrentDictionary<PeerId, ShardedTestNode> activeNodes = new();
-        private readonly ConcurrentDictionary<PeerId, byte> networkIsolatedPeers = new();
+        private readonly ConcurrentDictionary<PeerId, byte> isolatedPeers = new();
         private readonly ConcurrentBag<Task> inFlightPackets = new();
         private volatile bool isDisposed;
 
-        public IReadOnlyList<ShardedTestNode> GetActiveNodes() => activeNodes.Values.ToList();
+        public IReadOnlyList<ShardedTestNode> GetActiveNodes() => activeNodes.Values.OrderBy(n => n.ReplicaId, StringComparer.Ordinal).ToList();
+
+        public void IsolateNodeNetwork(ShardedTestNode node)
+        {
+            isolatedPeers[node.PeerId] = 1;
+        }
 
         public async Task JoinNodeAsync(ShardedTestNode joiningNode)
         {
-            ArgumentNullException.ThrowIfNull(joiningNode);
-
-            networkIsolatedPeers.TryRemove(joiningNode.PeerId, out _);
+            isolatedPeers.TryRemove(joiningNode.PeerId, out _);
             WireNodeTransport(joiningNode);
             activeNodes[joiningNode.PeerId] = joiningNode;
 
-            var allNodes = activeNodes.Values.ToList();
-            int port = 6000;
+            var allNodes = GetActiveNodes();
+            var port = 9000;
 
             foreach (var nodeA in allNodes)
             {
@@ -941,44 +1143,84 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
 
             foreach (var node in allNodes)
             {
+                await node.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None);
                 await node.Orchestrator.FlushAsync(CancellationToken.None);
             }
 
-            await DrainNetworkAsync();
-
-            foreach (var node in allNodes)
-            {
-                await node.Orchestrator.FlushAsync(CancellationToken.None);
-            }
-        }
-
-        public void IsolateNodeNetwork(ShardedTestNode node)
-        {
-            ArgumentNullException.ThrowIfNull(node);
-            networkIsolatedPeers[node.PeerId] = 1;
+            await DrainNetworkAndPullsAsync();
         }
 
         public async Task DepartNodeAsync(ShardedTestNode departingNode)
         {
-            ArgumentNullException.ThrowIfNull(departingNode);
-
-            networkIsolatedPeers[departingNode.PeerId] = 1;
+            isolatedPeers[departingNode.PeerId] = 1;
             activeNodes.TryRemove(departingNode.PeerId, out _);
 
-            var remainingNodes = activeNodes.Values.ToList();
+            var remainingNodes = GetActiveNodes();
+            var departedPeerIdStr = departingNode.PeerId.Value.ToString();
+
             foreach (var node in remainingNodes)
             {
                 await node.PeerRegistry.RemovePeerAsync(MeshId, departingNode.PeerId, CancellationToken.None);
-                node.ClusterTracker.RemovePeerByNetworkId(departingNode.PeerId.Value.ToString());
-                await node.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None);
+                node.ClusterTracker.RemovePeerByNetworkId(departedPeerIdStr);
+                node.Scope.ServiceProvider.GetService<ICrdtSnapshotPullCoordinator>()?.NotifyPeerTopologyChanged();
             }
+
+            foreach (var node in remainingNodes)
+            {
+                await node.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None);
+                await node.Orchestrator.FlushAsync(CancellationToken.None);
+            }
+
+            await DrainNetworkAndPullsAsync();
         }
 
-        public async Task DrainNetworkAsync()
+        public async Task DrainNetworkAndPullsAsync()
         {
-            while (inFlightPackets.TryTake(out var packetTask))
+            for (int pass = 0; pass < 4; pass++)
             {
-                await packetTask.ConfigureAwait(false);
+                while (inFlightPackets.TryTake(out var task))
+                {
+                    await task.ConfigureAwait(false);
+                }
+
+                var snapshotNodes = GetActiveNodes();
+                var anyActivePulls = false;
+                foreach (var node in snapshotNodes)
+                {
+                    var pullCoordinator = node.Scope.ServiceProvider.GetService<ICrdtSnapshotPullCoordinator>();
+                    if (pullCoordinator != null)
+                    {
+                        if (pullCoordinator.ActivePullLeaseCount > 0 || pullCoordinator.EstimatedRemainingPullItems > 0)
+                        {
+                            anyActivePulls = true;
+                        }
+
+                        var waitTask = pullCoordinator.WaitForPendingPullsAsync(CancellationToken.None);
+                        while (!waitTask.IsCompleted)
+                        {
+                            if (inFlightPackets.TryTake(out var pkt))
+                            {
+                                await pkt.ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await Task.WhenAny(waitTask, Task.Delay(5)).ConfigureAwait(false);
+                            }
+                        }
+
+                        await waitTask.ConfigureAwait(false);
+                    }
+                }
+
+                while (inFlightPackets.TryTake(out var trailingTask))
+                {
+                    await trailingTask.ConfigureAwait(false);
+                }
+
+                if (!anyActivePulls && inFlightPackets.IsEmpty)
+                {
+                    break;
+                }
             }
         }
 
@@ -989,86 +1231,70 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
 
         private void WireNodeTransport(ShardedTestNode node)
         {
-            Func<PeerId, ReadOnlyMemory<byte>, CancellationToken, Task> sendDirectHandler = (PeerId targetPeerId, ReadOnlyMemory<byte> payload, CancellationToken _) =>
-            {
-                if (isDisposed ||
-                    networkIsolatedPeers.ContainsKey(node.PeerId) ||
-                    networkIsolatedPeers.ContainsKey(targetPeerId))
-                {
-                    return Task.CompletedTask;
-                }
-
-                var copy = payload.ToArray();
-                TrackPacket(async () =>
-                {
-                    if (activeNodes.TryGetValue(targetPeerId, out var targetNode) &&
-                        !networkIsolatedPeers.ContainsKey(targetPeerId))
-                    {
-                        await targetNode.PayloadHandler.HandlePayloadAsync(MeshId, node.PeerId, copy, CancellationToken.None).ConfigureAwait(false);
-                    }
-                });
-
-                return Task.CompletedTask;
-            };
-
             node.SenderMock
                 .Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
-                .Returns(sendDirectHandler);
+                .Returns((PeerId targetPeerId, ReadOnlyMemory<byte> payload, CancellationToken _) =>
+                {
+                    if (isDisposed || isolatedPeers.ContainsKey(node.PeerId) || isolatedPeers.ContainsKey(targetPeerId))
+                    {
+                        return Task.CompletedTask;
+                    }
+
+                    var copy = payload.ToArray();
+                    inFlightPackets.Add(Task.Run(async () =>
+                    {
+                        if (!isDisposed && activeNodes.TryGetValue(targetPeerId, out var targetNode) && !isolatedPeers.ContainsKey(targetPeerId))
+                        {
+                            await targetNode.PayloadHandler.HandlePayloadAsync(MeshId, node.PeerId, copy, CancellationToken.None).ConfigureAwait(false);
+                        }
+                    }));
+
+                    return Task.CompletedTask;
+                });
 
             node.SenderMock
                 .Setup(s => s.SendDirectAsync(It.IsAny<string>(), It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
-                .Returns((string _, PeerId targetPeerId, ReadOnlyMemory<byte> payload, CancellationToken ct) => sendDirectHandler(targetPeerId, payload, ct));
+                .Returns((string targetMeshId, PeerId targetPeerId, ReadOnlyMemory<byte> payload, CancellationToken _) =>
+                {
+                    if (isDisposed || isolatedPeers.ContainsKey(node.PeerId) || isolatedPeers.ContainsKey(targetPeerId))
+                    {
+                        return Task.CompletedTask;
+                    }
+
+                    var copy = payload.ToArray();
+                    inFlightPackets.Add(Task.Run(async () =>
+                    {
+                        if (!isDisposed && activeNodes.TryGetValue(targetPeerId, out var targetNode) && !isolatedPeers.ContainsKey(targetPeerId))
+                        {
+                            await targetNode.PayloadHandler.HandlePayloadAsync(targetMeshId, node.PeerId, copy, CancellationToken.None).ConfigureAwait(false);
+                        }
+                    }));
+
+                    return Task.CompletedTask;
+                });
 
             node.GossipMock
                 .Setup(g => g.BroadcastAsync(It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
                 .Returns((ReadOnlyMemory<byte> payload, CancellationToken _) =>
                 {
-                    if (isDisposed ||
-                        networkIsolatedPeers.ContainsKey(node.PeerId))
+                    if (isDisposed || isolatedPeers.ContainsKey(node.PeerId))
                     {
                         return Task.CompletedTask;
                     }
 
                     var copy = payload.ToArray();
                     var recipients = activeNodes.Values
-                        .Where(other => other.PeerId != node.PeerId && !networkIsolatedPeers.ContainsKey(other.PeerId))
+                        .Where(other => other.PeerId != node.PeerId && !isolatedPeers.ContainsKey(other.PeerId))
                         .ToList();
 
-                    TrackPacket(async () =>
+                    inFlightPackets.Add(Task.Run(async () =>
                     {
-                        var tasks = recipients.Select(r =>
-                            r.PayloadHandler.HandlePayloadAsync(MeshId, node.PeerId, copy, CancellationToken.None));
+                        var tasks = recipients.Select(r => r.PayloadHandler.HandlePayloadAsync(MeshId, node.PeerId, copy, CancellationToken.None));
                         await Task.WhenAll(tasks).ConfigureAwait(false);
-                    });
+                    }));
 
                     return Task.CompletedTask;
                 });
-        }
-
-        private void TrackPacket(Func<Task> packetWork)
-        {
-            if (isDisposed)
-            {
-                return;
-            }
-
-            var task = Task.Run(async () =>
-            {
-                if (isDisposed)
-                {
-                    return;
-                }
-
-                try
-                {
-                    await packetWork().ConfigureAwait(false);
-                }
-                catch
-                {
-                }
-            });
-
-            inFlightPackets.Add(task);
         }
     }
 }

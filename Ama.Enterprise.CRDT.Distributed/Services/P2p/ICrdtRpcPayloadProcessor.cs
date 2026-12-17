@@ -7,7 +7,7 @@ using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
 using Ama.Enterprise.P2p.Models.Core;
 
 /// <summary>
-/// Processes incoming P2P RPC request and response payloads for remote document reads, intent forwarding, and Map/Reduce batches.
+/// Processes incoming P2P RPC request and response payloads for remote document reads, intent forwarding, Map/Reduce batches, and paged shard snapshot pulls.
 /// </summary>
 /// <example>
 /// <code>
@@ -18,7 +18,8 @@ using Ama.Enterprise.P2p.Models.Core;
 public interface ICrdtRpcPayloadProcessor
 {
     /// <summary>
-    /// Handles an inbound CRDT RPC message envelope (<c>CrdtReadReq</c>, <c>CrdtReadRes</c>, <c>CrdtIntentReq</c>, <c>CrdtIntentRes</c>, <c>CrdtMapReduceReq</c>, or <c>CrdtMapReduceRes</c>).
+    /// Handles an inbound CRDT RPC message envelope (<c>CrdtReadReq</c>, <c>CrdtReadRes</c>, <c>CrdtIntentReq</c>, <c>CrdtIntentRes</c>,
+    /// <c>CrdtMapReduceReq</c>, <c>CrdtMapReduceRes</c>, <c>CrdtSnapshotPullReq</c>, or <c>CrdtSnapshotPullRes</c>).
     /// </summary>
     /// <param name="scope">The target CRDT replica scope.</param>
     /// <param name="meshId">The P2P mesh identifier.</param>

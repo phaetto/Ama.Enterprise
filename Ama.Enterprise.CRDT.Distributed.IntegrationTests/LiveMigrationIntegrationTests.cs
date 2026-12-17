@@ -443,7 +443,7 @@ public sealed class LiveMigrationIntegrationTests
 
         // Configure custom distribution manager on the mediator so "replica-v1-mediator" considers data shards remote
         // (owned by "replica-v1-remote-owner"), while "replica-v2-target" considers all shards local.
-        services.AddScoped<IShardDistributionManager>(sp =>
+        services.AddScoped(sp =>
         {
             var replicaCtx = sp.GetRequiredService<ReplicaContext>();
             var mockDist = new Mock<IShardDistributionManager>();
@@ -493,7 +493,7 @@ public sealed class LiveMigrationIntegrationTests
         var scopeV1 = scopeManager.GetOrCreateScope("replica-v1-mediator");
         var scopeV2 = scopeManager.GetOrCreateScope("replica-v2-target");
 
-        var metadataManager = scopeV1.ServiceProvider.GetRequiredService<Ama.CRDT.Services.ICrdtMetadataManager>();
+        var metadataManager = scopeV1.ServiceProvider.GetRequiredService<ICrdtMetadataManager>();
         var remoteDocState = new LegacyTaskListStateV1 { Id = "remote-owned-doc" };
         remoteDocState.Items["r1"] = new LegacyTaskItemV1 { Title = "Fetched over P2P RPC", Completed = true };
         var remoteCrdtDoc = new CrdtDocument<LegacyTaskListStateV1>(remoteDocState, metadataManager.Initialize(remoteDocState));

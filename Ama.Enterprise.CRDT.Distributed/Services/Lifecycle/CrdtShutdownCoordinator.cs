@@ -179,11 +179,23 @@ public sealed class CrdtShutdownCoordinator : ICrdtShutdownCoordinator, IDisposa
             await observer.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        // 5. Optional final anti-entropy broadcast
+        // 5. Optional final departing DVV advisory broadcast (and bounded pull grace / ephemeral single-copy fallback)
         if (opts.FlushModeOnShutdown == CrdtShutdownFlushMode.FullSyncAndCheckpoint &&
             orchestrator.InitializationStage == OrchestratorInitializationStage.Initialized)
         {
-            await orchestrator.DispatchAntiEntropyStateAsync(cancellationToken).ConfigureAwait(false);
+            var antiEntropyCoordinator = scope.ServiceProvider.GetService<ICrdtAntiEntropyCoordinator>();
+            if (antiEntropyCoordinator != null)
+            {
+                var graceMs = Math.Clamp(opts.ShutdownTimeoutMilliseconds / 4, 25, 2_000);
+                await antiEntropyCoordinator.DispatchDepartingNodeHandoffAsync(
+                    orchestrator,
+                    TimeSpan.FromMilliseconds(graceMs),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await orchestrator.DispatchAntiEntropyStateAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
         // 6. Drain Write-Ahead Buffer (InMemoryBuffer or DiskWal) to underlying storage

@@ -971,8 +971,10 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         recoveredSnapA["default"].Versions.ShouldContainKeyAndValue("ReplicaA", 3);
         recoveredSnapA["default"].Versions.ShouldContainKeyAndValue("ReplicaB", 2);
 
-        // Ensure Node A saw exactly 1 CrdtSnapshot during recovery
-        recordedMessages.Count(m => m.MessageType == "CrdtSnapshot" && m.DocumentId == "doc-amnesia-snap").ShouldBe(1);
+        // Ensure Node A recovered via exactly 1 receiver-driven snapshot pull with zero unsolicited CrdtSnapshot pushes
+        recordedMessages.ShouldNotContain(m => m.MessageType == "CrdtSnapshot");
+        recordedMessages.Count(m => m.MessageType == "CrdtSnapshotPullReq" && m.DocumentId == "default").ShouldBe(1);
+        recordedMessages.Count(m => m.MessageType == "CrdtSnapshotPullRes" && m.DocumentId == "default").ShouldBe(1);
 
         // Clear recorded messages and run 5 subsequent bidirectional DVV exchange rounds
         recordedMessages.Clear();

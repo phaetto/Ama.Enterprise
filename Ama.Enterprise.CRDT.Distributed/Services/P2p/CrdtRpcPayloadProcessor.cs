@@ -5,33 +5,43 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Ama.CRDT.Models;
 using Ama.CRDT.Models.Intents;
 using Ama.CRDT.Services;
 using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.CRDT.Distributed.Models;
+using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using Ama.Enterprise.CRDT.Distributed.Services.Documents;
+using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
 using Ama.Enterprise.CRDT.Distributed.Services.MapReduce;
 using Ama.Enterprise.CRDT.Distributed.Services.Observers;
 using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
+using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Default implementation of <see cref="ICrdtRpcPayloadProcessor"/> handling inbound P2P RPC envelopes.
+/// Default implementation of <see cref="ICrdtRpcPayloadProcessor"/> handling inbound P2P RPC envelopes,
+/// including sender-side admission control and bounded pagination for shard snapshot pulls.
 /// </summary>
 public sealed class CrdtRpcPayloadProcessor : ICrdtRpcPayloadProcessor
 {
     private readonly ICrdtSerializer serializer;
+    private readonly IDistributedCrdtTelemetry? telemetry;
     private readonly ILogger<CrdtRpcPayloadProcessor> logger;
+    private int activeServingSnapshotPulls;
 
     public CrdtRpcPayloadProcessor(
         ICrdtSerializer serializer,
-        ILogger<CrdtRpcPayloadProcessor> logger)
+        ILogger<CrdtRpcPayloadProcessor> logger,
+        IDistributedCrdtTelemetry? telemetry = null)
     {
         this.serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        this.telemetry = telemetry;
     }
 
     /// <inheritdoc />
@@ -230,10 +240,538 @@ public sealed class CrdtRpcPayloadProcessor : ICrdtRpcPayloadProcessor
                 var rpcCorrelator = scope.ServiceProvider.GetRequiredService<IP2pRpcCorrelator>();
                 rpcCorrelator.ResolveRequest(res.CorrelationId, wrapper.Payload!);
             }
+            else if (wrapper.MessageType == "CrdtSnapshotPullReq")
+            {
+                await ProcessSnapshotPullRequestAsync(scope, meshId, wrapper, senderId, senderReplicaId, wireScopeId, cancellationToken).ConfigureAwait(false);
+            }
+            else if (wrapper.MessageType == "CrdtSnapshotPullRes")
+            {
+                var res = serializer.DeserializeFromBytes<CrdtSnapshotPullResponseDto>(wrapper.Payload!);
+                var rpcCorrelator = scope.ServiceProvider.GetRequiredService<IP2pRpcCorrelator>();
+                rpcCorrelator.ResolveRequest(res.CorrelationId, wrapper.Payload!);
+            }
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed to process asynchronous RPC payload.");
         }
     }
+
+    private async Task ProcessSnapshotPullRequestAsync(
+        IDistributedCrdtScope scope,
+        string meshId,
+        CrdtMessageWrapper wrapper,
+        PeerId senderId,
+        string responderReplicaId,
+        string? wireScopeId,
+        CancellationToken cancellationToken)
+    {
+        var req = serializer.DeserializeFromBytes<CrdtSnapshotPullRequestDto>(wrapper.Payload!);
+        if (req == null || senderId.Value == Guid.Empty)
+        {
+            return;
+        }
+
+        var directSender = scope.ServiceProvider.GetService<IDirectMessageSender>();
+        if (directSender == null)
+        {
+            return;
+        }
+
+        var effectiveTelemetry = telemetry ?? scope.ServiceProvider.GetService<IDistributedCrdtTelemetry>();
+        var logicalScopeId = !string.IsNullOrWhiteSpace(scope.ScopeId) ? scope.ScopeId : scope.ReplicaId;
+        var topologyProvider = scope.ServiceProvider.GetService<IScopeTopologyProvider>();
+
+        if (string.IsNullOrWhiteSpace(req.ShardId) ||
+            (!string.IsNullOrWhiteSpace(req.RequesterReplicaId) && scope.ClusterTracker.IsReplicaTombstoned(req.RequesterReplicaId)))
+        {
+            await SendSnapshotPullResponseAsync(
+                directSender,
+                senderId,
+                responderReplicaId,
+                wireScopeId,
+                new CrdtSnapshotPullResponseDto
+                {
+                    CorrelationId = req.CorrelationId,
+                    ResponderReplicaId = responderReplicaId,
+                    ShardId = req.ShardId ?? string.Empty,
+                    Status = CrdtSnapshotPullStatus.ShardNotAvailable
+                },
+                cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (topologyProvider != null)
+        {
+            var canReplicate = await topologyProvider.CanReplicateScopeToPeerAsync(
+                new ScopeAccessContext(logicalScopeId, senderId.Value.ToString(), meshId, "CrdtSnapshot"),
+                cancellationToken).ConfigureAwait(false);
+
+            if (!canReplicate)
+            {
+                logger.LogWarning(
+                    "[{ReplicaId}] Rejected CrdtSnapshotPullReq for shard '{ShardId}' in scope '{ScopeId}' from unauthorized peer '{PeerId}'.",
+                    responderReplicaId,
+                    req.ShardId,
+                    logicalScopeId,
+                    senderId.Value);
+
+                await SendSnapshotPullResponseAsync(
+                    directSender,
+                    senderId,
+                    responderReplicaId,
+                    wireScopeId,
+                    new CrdtSnapshotPullResponseDto
+                    {
+                        CorrelationId = req.CorrelationId,
+                        ResponderReplicaId = responderReplicaId,
+                        ShardId = req.ShardId,
+                        Status = CrdtSnapshotPullStatus.ShardNotAvailable
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        var options = scope.ServiceProvider.GetService<IOptions<DistributedCrdtOptions>>()?.Value;
+        var maxServing = Math.Max(1, options?.MaxServingConcurrentSnapshotPulls ?? 8);
+
+        if (!TryAcquireServingSlot(maxServing))
+        {
+            effectiveTelemetry?.RecordSnapshotPullBusyRejection(req.ShardId);
+            await SendSnapshotPullResponseAsync(
+                directSender,
+                senderId,
+                responderReplicaId,
+                wireScopeId,
+                new CrdtSnapshotPullResponseDto
+                {
+                    CorrelationId = req.CorrelationId,
+                    ResponderReplicaId = responderReplicaId,
+                    ShardId = req.ShardId,
+                    Status = CrdtSnapshotPullStatus.Busy
+                },
+                cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            var response = await BuildSnapshotPullPageResponseAsync(
+                scope,
+                req,
+                responderReplicaId,
+                options,
+                effectiveTelemetry,
+                cancellationToken).ConfigureAwait(false);
+
+            if (response.Status == CrdtSnapshotPullStatus.Ok &&
+                response.NextPageCursor == null &&
+                !string.IsNullOrWhiteSpace(req.RequesterReplicaId) &&
+                !scope.ClusterTracker.IsReplicaTombstoned(req.RequesterReplicaId) &&
+                response.ConsistentShardState is { Count: > 0 })
+            {
+                scope.ClusterTracker.UpdatePeerState(
+                    req.RequesterReplicaId,
+                    senderId.Value.ToString(),
+                    response.ConsistentShardState);
+            }
+
+            await SendSnapshotPullResponseAsync(
+                directSender,
+                senderId,
+                responderReplicaId,
+                wireScopeId,
+                response,
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseServingSlot();
+        }
+    }
+
+    private async Task<CrdtSnapshotPullResponseDto> BuildSnapshotPullPageResponseAsync(
+        IDistributedCrdtScope scope,
+        CrdtSnapshotPullRequestDto req,
+        string responderReplicaId,
+        DistributedCrdtOptions? options,
+        IDistributedCrdtTelemetry? effectiveTelemetry,
+        CancellationToken cancellationToken)
+    {
+        var registryDoc = scope.Orchestrator.Registry;
+        if (registryDoc != null &&
+            (string.Equals(req.ShardId, registryDoc.ShardId, StringComparison.Ordinal) ||
+             string.Equals(req.ShardId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal)))
+        {
+            var regSnap = await registryDoc.GetSnapshotDataAsync(cancellationToken).ConfigureAwait(false);
+            IList<string> regDocIds = [registryDoc.DocumentId];
+            IList<CrdtPulledDocumentSnapshotDto> regDocs = req.PageCursor <= 0
+                ? [new CrdtPulledDocumentSnapshotDto(registryDoc.DocumentId, null, regSnap.SnapshotData)]
+                : Array.Empty<CrdtPulledDocumentSnapshotDto>();
+
+            if (regDocs.Count > 0)
+            {
+                effectiveTelemetry?.RecordOrchestratorSnapshotDispatched(registryDoc.DocumentId, regSnap.SnapshotData.Length);
+            }
+
+            return new CrdtSnapshotPullResponseDto
+            {
+                CorrelationId = req.CorrelationId,
+                ResponderReplicaId = responderReplicaId,
+                ShardId = req.ShardId,
+                Status = CrdtSnapshotPullStatus.Ok,
+                ConsistentShardState = regSnap.GlobalState,
+                ShardDocumentIds = regDocIds,
+                Documents = regDocs,
+                NextPageCursor = null
+            };
+        }
+
+        var distributionManager = scope.ServiceProvider.GetRequiredService<IShardDistributionManager>();
+        var versionVectorManager = scope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
+        var handoffRegistry = scope.ServiceProvider.GetService<IDemotedShardHandoffRegistry>();
+        var isShardLocal = await distributionManager.IsShardLocalAsync(req.ShardId, cancellationToken).ConfigureAwait(false);
+
+        if (!isShardLocal && !req.IncludeStoredDemotedDocuments)
+        {
+            return new CrdtSnapshotPullResponseDto
+            {
+                CorrelationId = req.CorrelationId,
+                ResponderReplicaId = responderReplicaId,
+                ShardId = req.ShardId,
+                Status = CrdtSnapshotPullStatus.ShardNotAvailable
+            };
+        }
+
+        // Capture consistent causal DVV BEFORE serializing document buffers so no returned document is older than the advertised shard DVV.
+        var consistentShardState = versionVectorManager.GetShardSnapshot(req.ShardId);
+        DemotedShardHandoffEntryDto retainedHandoffEntry = default;
+        var hasRetainedHandoff = handoffRegistry != null && handoffRegistry.TryGetHandoffShard(req.ShardId, out retainedHandoffEntry);
+
+        if (hasRetainedHandoff && !consistentShardState.ContainsKey(req.ShardId))
+        {
+            consistentShardState[req.ShardId] = retainedHandoffEntry.FinalDvv;
+        }
+
+        var activeByCompositeKey = new Dictionary<string, IDistributedCrdtDocument>(StringComparer.Ordinal);
+        if (scope.Orchestrator is CrdtDocumentOrchestrator concreteOrchestrator)
+        {
+            foreach (var doc in concreteOrchestrator.EnumerateActiveDocuments())
+            {
+                if (string.Equals(doc.ShardId, req.ShardId, StringComparison.Ordinal))
+                {
+                    var cKey = CrdtRegistryEntry.GetRegistryKey(doc.TypeAlias, doc.DocumentId);
+                    activeByCompositeKey[cKey] = doc;
+                }
+            }
+        }
+        else
+        {
+            var activeDocs = scope.Orchestrator.GetActiveDocuments();
+            for (int i = 0; i < activeDocs.Count; i++)
+            {
+                var doc = activeDocs[i];
+                if (string.Equals(doc.ShardId, req.ShardId, StringComparison.Ordinal) &&
+                    !string.Equals(doc.DocumentId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
+                {
+                    var cKey = CrdtRegistryEntry.GetRegistryKey(doc.TypeAlias, doc.DocumentId);
+                    activeByCompositeKey[cKey] = doc;
+                }
+            }
+        }
+
+        var registryEntries = registryDoc?.ReadData()?.Documents;
+        var candidates = await CollectOrderedShardCandidatesAsync(
+            scope,
+            req,
+            isShardLocal,
+            activeByCompositeKey,
+            registryEntries,
+            hasRetainedHandoff ? retainedHandoffEntry.DocumentKeys : null,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!isShardLocal && activeByCompositeKey.Count == 0 && candidates.Count == 0 && !consistentShardState.ContainsKey(req.ShardId))
+        {
+            return new CrdtSnapshotPullResponseDto
+            {
+                CorrelationId = req.CorrelationId,
+                ResponderReplicaId = responderReplicaId,
+                ShardId = req.ShardId,
+                Status = CrdtSnapshotPullStatus.ShardNotAvailable
+            };
+        }
+
+        var shardDocIds = new List<string>(candidates.Count);
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            shardDocIds.Add(candidates[i].CompositeKey);
+        }
+
+        var startIndex = Math.Max(0, req.PageCursor);
+        var maxDocs = req.MaxDocuments > 0 ? req.MaxDocuments : Math.Max(1, options?.SnapshotPullPageSize ?? 25);
+        var maxBytes = req.MaxPayloadBytes > 0 ? req.MaxPayloadBytes : Math.Max(1024, options?.SnapshotPullMaxResponseBytes ?? (4 * 1024 * 1024));
+
+        var pageDocs = new List<CrdtPulledDocumentSnapshotDto>(Math.Min(maxDocs, Math.Max(0, candidates.Count - startIndex)));
+        long accumulatedBytes = 0;
+        var idx = startIndex;
+
+        while (idx < candidates.Count && pageDocs.Count < maxDocs)
+        {
+            var candidate = candidates[idx];
+            byte[] snapshotBytes;
+
+            if (candidate.ActiveDoc != null)
+            {
+                var snap = await candidate.ActiveDoc.GetSnapshotDataAsync(cancellationToken).ConfigureAwait(false);
+                snapshotBytes = snap.SnapshotData;
+                if (!consistentShardState.ContainsKey(req.ShardId) &&
+                    snap.GlobalState.TryGetValue(req.ShardId, out var docShardDvv))
+                {
+                    consistentShardState[req.ShardId] = docShardDvv;
+                }
+            }
+            else
+            {
+                snapshotBytes = await scope.Orchestrator.TryLoadStoredDocumentSnapshotBytesAsync(
+                    candidate.DocumentId,
+                    candidate.TypeAlias,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (snapshotBytes.Length == 0 && isShardLocal)
+                {
+                    var promotedDoc = await scope.Orchestrator.ResolveOrPromoteLocalDocumentAsync(
+                        candidate.DocumentId,
+                        candidate.TypeAlias,
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (promotedDoc != null)
+                    {
+                        var snap = await promotedDoc.GetSnapshotDataAsync(cancellationToken).ConfigureAwait(false);
+                        snapshotBytes = snap.SnapshotData;
+                    }
+                }
+
+                if (snapshotBytes.Length == 0 && !isShardLocal)
+                {
+                    return new CrdtSnapshotPullResponseDto
+                    {
+                        CorrelationId = req.CorrelationId,
+                        ResponderReplicaId = responderReplicaId,
+                        ShardId = req.ShardId,
+                        Status = CrdtSnapshotPullStatus.ShardNotAvailable
+                    };
+                }
+            }
+
+            if (snapshotBytes.Length > 0)
+            {
+                if (pageDocs.Count > 0 && (accumulatedBytes + snapshotBytes.Length) > maxBytes)
+                {
+                    break;
+                }
+
+                pageDocs.Add(new CrdtPulledDocumentSnapshotDto(candidate.DocumentId, candidate.TypeAlias, snapshotBytes));
+                accumulatedBytes += snapshotBytes.Length;
+                effectiveTelemetry?.RecordOrchestratorSnapshotDispatched(candidate.DocumentId, snapshotBytes.Length);
+            }
+            else
+            {
+                shardDocIds.Remove(candidate.CompositeKey);
+            }
+
+            idx++;
+        }
+
+        int? nextCursor = idx < candidates.Count ? idx : null;
+
+        return new CrdtSnapshotPullResponseDto
+        {
+            CorrelationId = req.CorrelationId,
+            ResponderReplicaId = responderReplicaId,
+            ShardId = req.ShardId,
+            Status = CrdtSnapshotPullStatus.Ok,
+            ConsistentShardState = consistentShardState,
+            ShardDocumentIds = shardDocIds,
+            Documents = pageDocs,
+            NextPageCursor = nextCursor
+        };
+    }
+
+    private static async ValueTask<List<ShardDocumentCandidateDto>> CollectOrderedShardCandidatesAsync(
+        IDistributedCrdtScope scope,
+        CrdtSnapshotPullRequestDto req,
+        bool isShardLocal,
+        Dictionary<string, IDistributedCrdtDocument> activeByCompositeKey,
+        IDictionary<string, CrdtRegistryEntry>? registryEntries,
+        IReadOnlyList<string>? retainedHandoffKeys,
+        CancellationToken cancellationToken)
+    {
+        var result = new List<ShardDocumentCandidateDto>();
+        var seenCompositeKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        if (req.DocumentIds is { Count: > 0 })
+        {
+            for (int i = 0; i < req.DocumentIds.Count; i++)
+            {
+                var rawKey = req.DocumentIds[i];
+                if (string.IsNullOrWhiteSpace(rawKey))
+                {
+                    continue;
+                }
+
+                if (activeByCompositeKey.TryGetValue(rawKey, out var activeDoc))
+                {
+                    if (seenCompositeKeys.Add(rawKey))
+                    {
+                        result.Add(new ShardDocumentCandidateDto(rawKey, activeDoc.DocumentId, activeDoc.TypeAlias, activeDoc));
+                    }
+                    continue;
+                }
+
+                SplitCompositeKey(rawKey, out var parsedAlias, out var parsedDocId);
+                if (registryEntries != null &&
+                    (registryEntries.TryGetValue(rawKey, out var regEntry) || registryEntries.TryGetValue(parsedDocId, out regEntry)) &&
+                    regEntry != null)
+                {
+                    if (regEntry.IsDeleted)
+                    {
+                        continue;
+                    }
+
+                    var cKey = CrdtRegistryEntry.GetRegistryKey(regEntry.TypeAlias, regEntry.DocumentId);
+                    if (seenCompositeKeys.Add(cKey))
+                    {
+                        activeByCompositeKey.TryGetValue(cKey, out var matchedActive);
+                        result.Add(new ShardDocumentCandidateDto(cKey, regEntry.DocumentId, regEntry.TypeAlias, matchedActive));
+                    }
+                }
+                else if (seenCompositeKeys.Add(rawKey))
+                {
+                    result.Add(new ShardDocumentCandidateDto(rawKey, parsedDocId, parsedAlias, null));
+                }
+            }
+
+            return result;
+        }
+
+        foreach (var kvp in activeByCompositeKey)
+        {
+            if (seenCompositeKeys.Add(kvp.Key))
+            {
+                result.Add(new ShardDocumentCandidateDto(kvp.Key, kvp.Value.DocumentId, kvp.Value.TypeAlias, kvp.Value));
+            }
+        }
+
+        if (retainedHandoffKeys is { Count: > 0 } && (isShardLocal || req.IncludeStoredDemotedDocuments))
+        {
+            for (int i = 0; i < retainedHandoffKeys.Count; i++)
+            {
+                var handoffKey = retainedHandoffKeys[i];
+                if (string.IsNullOrWhiteSpace(handoffKey) || seenCompositeKeys.Contains(handoffKey))
+                {
+                    continue;
+                }
+
+                SplitCompositeKey(handoffKey, out var parsedAlias, out var parsedDocId);
+                if (registryEntries != null &&
+                    (registryEntries.TryGetValue(handoffKey, out var regEntry) || registryEntries.TryGetValue(parsedDocId, out regEntry)) &&
+                    regEntry is { IsDeleted: true })
+                {
+                    continue;
+                }
+
+                if (seenCompositeKeys.Add(handoffKey))
+                {
+                    result.Add(new ShardDocumentCandidateDto(handoffKey, parsedDocId, parsedAlias, null));
+                }
+            }
+        }
+
+        if (registryEntries != null && (isShardLocal || req.IncludeStoredDemotedDocuments))
+        {
+            foreach (var entry in registryEntries.Values)
+            {
+                if (entry == null || entry.IsDeleted)
+                {
+                    continue;
+                }
+
+                var cKey = CrdtRegistryEntry.GetRegistryKey(entry.TypeAlias, entry.DocumentId);
+                if (seenCompositeKeys.Contains(cKey))
+                {
+                    continue;
+                }
+
+                var entryShardId = await scope.Orchestrator.TryGetShardIdAsync(entry.DocumentId, entry.TypeAlias, cancellationToken).ConfigureAwait(false);
+                if (string.Equals(entryShardId, req.ShardId, StringComparison.Ordinal) && seenCompositeKeys.Add(cKey))
+                {
+                    result.Add(new ShardDocumentCandidateDto(cKey, entry.DocumentId, entry.TypeAlias, null));
+                }
+            }
+        }
+
+        result.Sort(static (left, right) => StringComparer.Ordinal.Compare(left.CompositeKey, right.CompositeKey));
+        return result;
+    }
+
+    private static void SplitCompositeKey(string compositeKey, out string? typeAlias, out string documentId)
+    {
+        var colonIdx = compositeKey.IndexOf(':', StringComparison.Ordinal);
+        if (colonIdx > 0 && colonIdx < compositeKey.Length - 1)
+        {
+            typeAlias = compositeKey[..colonIdx];
+            documentId = compositeKey[(colonIdx + 1)..];
+            return;
+        }
+
+        typeAlias = null;
+        documentId = compositeKey;
+    }
+
+    private async Task SendSnapshotPullResponseAsync(
+        IDirectMessageSender directSender,
+        PeerId targetPeerId,
+        string responderReplicaId,
+        string? wireScopeId,
+        CrdtSnapshotPullResponseDto response,
+        CancellationToken cancellationToken)
+    {
+        var resPayload = serializer.SerializeToBytes(response);
+        var resWrapper = new CrdtMessageWrapper(
+            string.IsNullOrWhiteSpace(response.ShardId) ? "Cluster" : response.ShardId,
+            "CrdtSnapshotPullRes",
+            resPayload,
+            responderReplicaId,
+            ScopeId: wireScopeId);
+        await directSender.SendDirectAsync(targetPeerId, serializer.SerializeToBytes(resWrapper), cancellationToken).ConfigureAwait(false);
+    }
+
+    private bool TryAcquireServingSlot(int maxServing)
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref activeServingSnapshotPulls);
+            if (current >= maxServing)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref activeServingSnapshotPulls, current + 1, current) == current)
+            {
+                return true;
+            }
+        }
+    }
+
+    private void ReleaseServingSlot()
+    {
+        Interlocked.Decrement(ref activeServingSnapshotPulls);
+    }
+
+    private readonly record struct ShardDocumentCandidateDto(
+        string CompositeKey,
+        string DocumentId,
+        string? TypeAlias,
+        IDistributedCrdtDocument? ActiveDoc);
 }

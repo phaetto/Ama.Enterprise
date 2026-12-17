@@ -88,6 +88,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 1_000;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 60;
 
+        options.MaxConcurrentSnapshotPulls = 4;
+        options.SnapshotPullPageSize = 25;
+        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 15_000;
+        options.MaxServingConcurrentSnapshotPulls = 8;
+
         options.PeerEvictionTtlSeconds = 0;
         options.PeerTombstoneCooldownSeconds = 0;
         options.DynamicScopeIdleTtlSeconds = 0;
@@ -169,6 +175,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 750;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 60;
 
+        options.MaxConcurrentSnapshotPulls = 4;
+        options.SnapshotPullPageSize = 32;
+        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 10_000;
+        options.MaxServingConcurrentSnapshotPulls = 12;
+
         options.PeerEvictionTtlSeconds = 43_200;
         options.PeerTombstoneCooldownSeconds = 172_800;
         options.DynamicScopeIdleTtlSeconds = 600;
@@ -229,6 +241,7 @@ public static class DistributedCrdtOptionsExtensions
 
         options.AntiEntropyIntervalSeconds = 15;
         options.TopologyStabilizationDelayMilliseconds = 500;
+        options.MaxConcurrentSnapshotPulls = 6;
 
         options.EnableSharding = true;
         options.ShardReplicationFactor = 5;
@@ -289,6 +302,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyBusyQueueThreshold = 500;
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 1_500;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 120;
+
+        options.MaxConcurrentSnapshotPulls = 2;
+        options.SnapshotPullPageSize = 20;
+        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 20_000;
+        options.MaxServingConcurrentSnapshotPulls = 4;
 
         options.PeerEvictionTtlSeconds = 0;
         options.PeerTombstoneCooldownSeconds = 0;
@@ -361,6 +380,8 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyIntervalSeconds = 15;
         options.AntiEntropyBusyQueueThreshold = 400;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 90;
+        options.MaxConcurrentSnapshotPulls = 3;
+        options.MaxServingConcurrentSnapshotPulls = 6;
 
         options.EnableSharding = true;
         options.ShardReplicationFactor = 3;
@@ -422,6 +443,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyBusyQueueThreshold = 200;
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 500;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 30;
+
+        options.MaxConcurrentSnapshotPulls = 4;
+        options.SnapshotPullPageSize = 25;
+        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 10_000;
+        options.MaxServingConcurrentSnapshotPulls = 8;
 
         options.PeerEvictionTtlSeconds = 0;
         options.PeerTombstoneCooldownSeconds = 0;
@@ -502,6 +529,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 1_500;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 120;
 
+        options.MaxConcurrentSnapshotPulls = 4;
+        options.SnapshotPullPageSize = 50;
+        options.SnapshotPullMaxResponseBytes = 8 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 20_000;
+        options.MaxServingConcurrentSnapshotPulls = 8;
+
         options.PeerEvictionTtlSeconds = 0;
         options.PeerTombstoneCooldownSeconds = 0;
         options.DynamicScopeIdleTtlSeconds = 0;
@@ -580,6 +613,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyBusyQueueThreshold = 100;
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 500;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 30;
+
+        options.MaxConcurrentSnapshotPulls = 2;
+        options.SnapshotPullPageSize = 16;
+        options.SnapshotPullMaxResponseBytes = 2 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 5_000;
+        options.MaxServingConcurrentSnapshotPulls = 4;
 
         options.PeerEvictionTtlSeconds = 0;
         options.PeerTombstoneCooldownSeconds = 0;
@@ -661,6 +700,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 1_000;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 60;
 
+        options.MaxConcurrentSnapshotPulls = 1;
+        options.SnapshotPullPageSize = 10;
+        options.SnapshotPullMaxResponseBytes = 1 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 15_000;
+        options.MaxServingConcurrentSnapshotPulls = 2;
+
         options.PeerEvictionTtlSeconds = 43_200;
         options.PeerTombstoneCooldownSeconds = 172_800;
         options.DynamicScopeIdleTtlSeconds = 300;
@@ -741,6 +786,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 1_000;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 90;
 
+        options.MaxConcurrentSnapshotPulls = 2;
+        options.SnapshotPullPageSize = 16;
+        options.SnapshotPullMaxResponseBytes = 2 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 15_000;
+        options.MaxServingConcurrentSnapshotPulls = 4;
+
         options.PeerEvictionTtlSeconds = 43_200;
         options.PeerTombstoneCooldownSeconds = 172_800;
         options.DynamicScopeIdleTtlSeconds = 180;
@@ -819,6 +870,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyBusyQueueThreshold = 100;
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 500;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 30;
+
+        options.MaxConcurrentSnapshotPulls = 4;
+        options.SnapshotPullPageSize = 25;
+        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 8_000;
+        options.MaxServingConcurrentSnapshotPulls = 8;
 
         options.PeerEvictionTtlSeconds = 300;
         options.PeerTombstoneCooldownSeconds = 3_600;
@@ -901,6 +958,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 500;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 30;
 
+        options.MaxConcurrentSnapshotPulls = 4;
+        options.SnapshotPullPageSize = 25;
+        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 5_000;
+        options.MaxServingConcurrentSnapshotPulls = 8;
+
         options.PeerEvictionTtlSeconds = 180;
         options.PeerTombstoneCooldownSeconds = 1_800;
         options.DynamicScopeIdleTtlSeconds = 300;
@@ -980,6 +1043,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyBusyQueueThreshold = 200;
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 1_500;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 180;
+
+        options.MaxConcurrentSnapshotPulls = 2;
+        options.SnapshotPullPageSize = 16;
+        options.SnapshotPullMaxResponseBytes = 2 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 30_000;
+        options.MaxServingConcurrentSnapshotPulls = 4;
 
         options.PeerEvictionTtlSeconds = 0;
         options.PeerTombstoneCooldownSeconds = 0;
@@ -1061,6 +1130,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 2_000;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 180;
 
+        options.MaxConcurrentSnapshotPulls = 6;
+        options.SnapshotPullPageSize = 64;
+        options.SnapshotPullMaxResponseBytes = 16 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 30_000;
+        options.MaxServingConcurrentSnapshotPulls = 12;
+
         options.PeerEvictionTtlSeconds = 0;
         options.PeerTombstoneCooldownSeconds = 0;
         options.DynamicScopeIdleTtlSeconds = 0;
@@ -1139,6 +1214,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyBusyQueueThreshold = 0;
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 0;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 15;
+
+        options.MaxConcurrentSnapshotPulls = 2;
+        options.SnapshotPullPageSize = 25;
+        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
+        options.SnapshotPullTimeoutMilliseconds = 5_000;
+        options.MaxServingConcurrentSnapshotPulls = 4;
 
         options.PeerEvictionTtlSeconds = 0;
         options.PeerTombstoneCooldownSeconds = 0;

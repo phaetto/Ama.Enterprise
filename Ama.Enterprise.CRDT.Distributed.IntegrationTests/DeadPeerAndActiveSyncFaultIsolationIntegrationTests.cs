@@ -1,6 +1,7 @@
 namespace Ama.Enterprise.CRDT.Distributed.IntegrationTests;
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -12,12 +13,15 @@ using Ama.CRDT.Extensions;
 using Ama.CRDT.Models;
 using Ama.CRDT.Models.Aot;
 using Ama.CRDT.Models.Intents;
+using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
+using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using Ama.Enterprise.CRDT.Distributed.Services.Observers;
 using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
+using Ama.Enterprise.CRDT.Distributed.Services.Storage;
 using Ama.Enterprise.P2p.Extensions;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Models.Transports;
@@ -435,7 +439,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         // Downgrade Node 2 to Suspect on Node 1 and clear its network mapping to verify Suspect -> Active recovery re-maps automatically
         await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peer2OnNode1, PeerStatus.Suspect, CancellationToken.None);
         node1.ClusterTracker.RemovePeerByNetworkId(node2.PeerId.Value.ToString());
-        node1.Scope.ServiceProvider.GetRequiredService<Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy.ICrdtAntiEntropyCoordinator>()
+        node1.Scope.ServiceProvider.GetRequiredService<Services.AntiEntropy.ICrdtAntiEntropyCoordinator>()
             .ClearPeerIdentityAnnouncement(node2.PeerId);
 
         (await node1.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None)).ShouldBeEmpty();
@@ -485,6 +489,355 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
 
         var convergedNode2 = await node2.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("suspect-doc", CancellationToken.None);
         convergedNode2.Entries.ShouldContainKeyAndValue("RecoveredKey", "ActiveSyncRestored");
+    }
+
+    [IntegrationFact]
+    public async Task SnapshotPullCoordinator_WhenPrimaryPeerHangsMidPaginationOrIsSuspect_ReleasesLeaseAndFailsOverToHealthyReplica()
+    {
+        // Arrange: Seed-Hanging serves Page 1 (2 documents) and then hangs indefinitely on Page 2 (exceeding 250ms SnapshotPullTimeoutMilliseconds).
+        // Joiner must time out the hung page request, release the peer lease, and seamlessly fail over to Seed-Healthy.
+        var hangingSeed = await CreatePullFaultTestNodeAsync("Seed-Hanging", pullTimeoutMs: 250, pageSize: 2, maxServingPulls: 8);
+        var healthySeed = await CreatePullFaultTestNodeAsync("Seed-Healthy", pullTimeoutMs: 250, pageSize: 2, maxServingPulls: 8);
+        var joiner = await CreatePullFaultTestNodeAsync("Joiner-Failover", pullTimeoutMs: 250, pageSize: 2, maxServingPulls: 8);
+        var serializer = joiner.ServiceProvider.GetRequiredService<ICrdtSerializer>();
+
+        for (int i = 1; i <= 5; i++)
+        {
+            var docId = $"mid-pull-doc-{i}";
+            await healthySeed.Orchestrator.CreateDocumentAsync(docId, DocTypeAlias, CancellationToken.None);
+            await healthySeed.Orchestrator.ApplyIntentAsync<FaultIsolationDocState>(
+                docId,
+                new MapSetIntent($"K{i}", $"V{i}"),
+                nameof(FaultIsolationDocState.Entries),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+
+            await hangingSeed.Orchestrator.CreateDocumentAsync(docId, DocTypeAlias, CancellationToken.None);
+            await hangingSeed.Orchestrator.ApplyIntentAsync<FaultIsolationDocState>(
+                docId,
+                new MapSetIntent($"K{i}", $"V{i}"),
+                nameof(FaultIsolationDocState.Entries),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+        }
+
+        var trimVector = new Dictionary<string, long>(StringComparer.Ordinal)
+        {
+            ["Seed-Healthy"] = 100L,
+            ["Seed-Hanging"] = 100L
+        };
+        await healthySeed.Scope.Storage.TrimAsync(Constants.SystemRegistryDocumentId, trimVector, CancellationToken.None);
+        await healthySeed.Scope.Storage.TrimAsync("default", trimVector, CancellationToken.None);
+        await hangingSeed.Scope.Storage.TrimAsync(Constants.SystemRegistryDocumentId, trimVector, CancellationToken.None);
+        await hangingSeed.Scope.Storage.TrimAsync("default", trimVector, CancellationToken.None);
+
+        var page1ServedByHangingPeer = 0;
+        var page2HungOnHangingPeer = 0;
+
+        hangingSeed.SenderMock
+            .Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Returns((PeerId target, ReadOnlyMemory<byte> payload, CancellationToken _) =>
+            {
+                if (target == joiner.PeerId)
+                {
+                    var copy = payload.ToArray();
+                    Task.Run(() => joiner.PayloadHandler.HandlePayloadAsync(MeshId, hangingSeed.PeerId, copy, CancellationToken.None));
+                }
+
+                return Task.CompletedTask;
+            });
+
+        healthySeed.SenderMock
+            .Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Returns((PeerId target, ReadOnlyMemory<byte> payload, CancellationToken _) =>
+            {
+                if (target == joiner.PeerId)
+                {
+                    var copy = payload.ToArray();
+                    Task.Run(() => joiner.PayloadHandler.HandlePayloadAsync(MeshId, healthySeed.PeerId, copy, CancellationToken.None));
+                }
+
+                return Task.CompletedTask;
+            });
+
+        joiner.SenderMock
+            .Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Returns((PeerId target, ReadOnlyMemory<byte> payload, CancellationToken _) =>
+            {
+                var copy = payload.ToArray();
+                if (target == healthySeed.PeerId)
+                {
+                    Task.Run(() => healthySeed.PayloadHandler.HandlePayloadAsync(MeshId, joiner.PeerId, copy, CancellationToken.None));
+                    return Task.CompletedTask;
+                }
+
+                if (target == hangingSeed.PeerId)
+                {
+                    var wrapper = serializer.DeserializeFromBytes<CrdtMessageWrapper>(copy);
+                    if (string.Equals(wrapper.MessageType, "CrdtSnapshotPullReq", StringComparison.Ordinal) && wrapper.Payload != null)
+                    {
+                        var req = serializer.DeserializeFromBytes<CrdtSnapshotPullRequestDto>(wrapper.Payload);
+                        if (string.Equals(req.ShardId, "default", StringComparison.Ordinal) && req.PageCursor > 0)
+                        {
+                            // Hang indefinitely on Page 2 mid-bootstrap!
+                            Interlocked.Increment(ref page2HungOnHangingPeer);
+                            return Task.CompletedTask;
+                        }
+
+                        if (string.Equals(req.ShardId, "default", StringComparison.Ordinal) && req.PageCursor == 0)
+                        {
+                            Interlocked.Increment(ref page1ServedByHangingPeer);
+                        }
+                    }
+
+                    Task.Run(() => hangingSeed.PayloadHandler.HandlePayloadAsync(MeshId, joiner.PeerId, copy, CancellationToken.None));
+                }
+
+                return Task.CompletedTask;
+            });
+
+        await joiner.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(hangingSeed.PeerId, new TcpPeerEndpoint("127.0.0.1", 19951)), PeerStatus.Active, CancellationToken.None);
+        await joiner.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(healthySeed.PeerId, new TcpPeerEndpoint("127.0.0.1", 19952)), PeerStatus.Active, CancellationToken.None);
+
+        var healthyState = await healthySeed.Scope.ServiceProvider
+            .GetRequiredService<IShardVersionVectorManager>()
+            .GetFullSnapshotAsync(CancellationToken.None);
+
+        // Advertise higher version magnitude on Seed-Hanging so Joiner prefers Seed-Hanging first
+        var preferredHangingState = new ShardVersionVectorMap
+        {
+            [Constants.SystemRegistryDocumentId] = new DottedVersionVector(
+                new Dictionary<string, long>(StringComparer.Ordinal) { ["Seed-Hanging"] = 50L, ["Seed-Healthy"] = 5L },
+                new Dictionary<string, ISet<long>>(StringComparer.Ordinal)),
+            ["default"] = new DottedVersionVector(
+                new Dictionary<string, long>(StringComparer.Ordinal) { ["Seed-Hanging"] = 50L, ["Seed-Healthy"] = 5L },
+                new Dictionary<string, ISet<long>>(StringComparer.Ordinal))
+        };
+
+        joiner.ClusterTracker.UpdatePeerState("Seed-Hanging", hangingSeed.PeerId.Value.ToString(), preferredHangingState);
+        joiner.ClusterTracker.UpdatePeerState("Seed-Healthy", healthySeed.PeerId.Value.ToString(), healthyState);
+
+        var pullCoordinator = joiner.Scope.ServiceProvider.GetRequiredService<ICrdtSnapshotPullCoordinator>();
+
+        // Act 1: Pull registry and then pull "default" shard (which hangs on Page 2 on Seed-Hanging and fails over to Seed-Healthy)
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        (await pullCoordinator.PullShardAsync(joiner.Orchestrator, Constants.SystemRegistryDocumentId, cts.Token)).ShouldBeTrue();
+        (await pullCoordinator.PullShardAsync(joiner.Orchestrator, "default", cts.Token)).ShouldBeTrue();
+
+        // Assert 1: Seed-Hanging served Page 1, hung on Page 2, lease was released, and Joiner failed over to Seed-Healthy and converged all 5 docs
+        Volatile.Read(ref page1ServedByHangingPeer).ShouldBe(1);
+        Volatile.Read(ref page2HungOnHangingPeer).ShouldBe(1);
+        pullCoordinator.ActivePullLeaseCount.ShouldBe(0);
+        pullCoordinator.HasActivePullLease("default").ShouldBeFalse();
+
+        for (int i = 1; i <= 5; i++)
+        {
+            var docData = await joiner.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>($"mid-pull-doc-{i}", CancellationToken.None);
+            docData.Entries.ShouldContainKeyAndValue($"K{i}", $"V{i}");
+        }
+
+        // Act 2: Mark Seed-Hanging as Suspect in IPeerRegistry and apply a new mutation on Seed-Healthy;
+        // verify Suspect peer is completely bypassed on subsequent pull without waiting for a timeout.
+        await joiner.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(hangingSeed.PeerId, new TcpPeerEndpoint("127.0.0.1", 19951)), PeerStatus.Suspect, CancellationToken.None);
+        await healthySeed.Orchestrator.ApplyIntentAsync<FaultIsolationDocState>(
+            "mid-pull-doc-1",
+            new MapSetIntent("PostSuspectKey", "BypassedSuspectPeer"),
+            nameof(FaultIsolationDocState.Entries),
+            IntentDeliveryMode.Acknowledged,
+            CancellationToken.None);
+        await healthySeed.Scope.Storage.TrimAsync("default", new Dictionary<string, long>(StringComparer.Ordinal) { ["Seed-Healthy"] = 200L }, CancellationToken.None);
+
+        var updatedHealthyState = await healthySeed.Scope.ServiceProvider
+            .GetRequiredService<IShardVersionVectorManager>()
+            .GetFullSnapshotAsync(CancellationToken.None);
+        joiner.ClusterTracker.UpdatePeerState("Seed-Healthy", healthySeed.PeerId.Value.ToString(), updatedHealthyState);
+        joiner.ClusterTracker.UpdatePeerState(
+            "Seed-Hanging",
+            hangingSeed.PeerId.Value.ToString(),
+            new ShardVersionVectorMap
+            {
+                ["default"] = new DottedVersionVector(
+                    new Dictionary<string, long>(StringComparer.Ordinal) { ["Seed-Hanging"] = 999L, ["Seed-Healthy"] = 200L },
+                    new Dictionary<string, ISet<long>>(StringComparer.Ordinal))
+            });
+
+        var page1CallsBeforeSuspectPull = Volatile.Read(ref page1ServedByHangingPeer);
+        var sw = Stopwatch.StartNew();
+        (await pullCoordinator.PullShardAsync(joiner.Orchestrator, "default", cts.Token)).ShouldBeTrue();
+        sw.ElapsedMilliseconds.ShouldBeLessThan(200, "Suspect peer should be skipped immediately without incurring a pull timeout.");
+        Volatile.Read(ref page1ServedByHangingPeer).ShouldBe(page1CallsBeforeSuspectPull);
+
+        var updatedDoc1 = await joiner.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("mid-pull-doc-1", CancellationToken.None);
+        updatedDoc1.Entries.ShouldContainKeyAndValue("PostSuspectKey", "BypassedSuspectPeer");
+    }
+
+    [IntegrationFact]
+    public async Task SnapshotPullCoordinator_WhenServerExceedsMaxServingConcurrentSnapshotPulls_EmitsRealBusyStatusAndFailsOverToHealthyReplica()
+    {
+        // Arrange: SaturatedSeed has MaxServingConcurrentSnapshotPulls = 1 and is blocked serving an in-flight pull on "gated-shard".
+        // Joiner prefers SaturatedSeed first, receives a real server-generated CrdtSnapshotPullStatus.Busy response, and fails over to HealthySeed.
+        var gateEnteredTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseGateTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var saturatedSeed = await CreatePullFaultTestNodeAsync(
+            "Seed-Saturated",
+            pullTimeoutMs: 2_000,
+            pageSize: 10,
+            maxServingPulls: 1,
+            gatedShardId: "gated-shard",
+            gateEnteredTcs: gateEnteredTcs,
+            releaseGateTcs: releaseGateTcs);
+
+        var healthySeed = await CreatePullFaultTestNodeAsync("Seed-Available", pullTimeoutMs: 2_000, pageSize: 10, maxServingPulls: 4);
+        var joiner = await CreatePullFaultTestNodeAsync("Joiner-Admission", pullTimeoutMs: 2_000, pageSize: 10, maxServingPulls: 4);
+        var serializer = joiner.ServiceProvider.GetRequiredService<ICrdtSerializer>();
+
+        await healthySeed.Orchestrator.CreateDocumentAsync("admission-doc", DocTypeAlias, CancellationToken.None);
+        await healthySeed.Orchestrator.ApplyIntentAsync<FaultIsolationDocState>(
+            "admission-doc",
+            new MapSetIntent("AdmissionKey", "ServedBySecondaryAfterBusy"),
+            nameof(FaultIsolationDocState.Entries),
+            IntentDeliveryMode.Acknowledged,
+            CancellationToken.None);
+
+        // Register a stored demoted shard "gated-shard" on SaturatedSeed so CrdtRpcPayloadProcessor holds its single serving admission slot while loading storage
+        var handoffRegistry = saturatedSeed.Scope.ServiceProvider.GetRequiredService<IDemotedShardHandoffRegistry>();
+        var gatedCompositeKey = CrdtRegistryEntry.GetRegistryKey(DocTypeAlias, "gated-doc");
+        await saturatedSeed.Scope.Storage.SaveSerializedDocumentAsync<FaultIsolationDocState>(
+            "gated-shard",
+            gatedCompositeKey,
+            new byte[] { 1, 2, 3, 4 },
+            CancellationToken.None);
+        handoffRegistry.RecordDemotedShard(
+            "gated-shard",
+            new DottedVersionVector(
+                new Dictionary<string, long>(StringComparer.Ordinal) { ["Seed-Saturated"] = 1L },
+                new Dictionary<string, ISet<long>>(StringComparer.Ordinal)),
+            [gatedCompositeKey]);
+
+        var busyResponsesFromSaturatedSeed = 0;
+
+        saturatedSeed.SenderMock
+            .Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Returns((PeerId target, ReadOnlyMemory<byte> payload, CancellationToken _) =>
+            {
+                var copy = payload.ToArray();
+                if (target == joiner.PeerId)
+                {
+                    var wrapper = serializer.DeserializeFromBytes<CrdtMessageWrapper>(copy);
+                    if (string.Equals(wrapper.MessageType, "CrdtSnapshotPullRes", StringComparison.Ordinal) && wrapper.Payload != null)
+                    {
+                        var res = serializer.DeserializeFromBytes<CrdtSnapshotPullResponseDto>(wrapper.Payload);
+                        if (res.Status == CrdtSnapshotPullStatus.Busy)
+                        {
+                            Interlocked.Increment(ref busyResponsesFromSaturatedSeed);
+                        }
+                    }
+
+                    Task.Run(() => joiner.PayloadHandler.HandlePayloadAsync(MeshId, saturatedSeed.PeerId, copy, CancellationToken.None));
+                }
+
+                return Task.CompletedTask;
+            });
+
+        healthySeed.SenderMock
+            .Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Returns((PeerId target, ReadOnlyMemory<byte> payload, CancellationToken _) =>
+            {
+                if (target == joiner.PeerId)
+                {
+                    var copy = payload.ToArray();
+                    Task.Run(() => joiner.PayloadHandler.HandlePayloadAsync(MeshId, healthySeed.PeerId, copy, CancellationToken.None));
+                }
+
+                return Task.CompletedTask;
+            });
+
+        joiner.SenderMock
+            .Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Returns((PeerId target, ReadOnlyMemory<byte> payload, CancellationToken _) =>
+            {
+                var copy = payload.ToArray();
+                if (target == saturatedSeed.PeerId)
+                {
+                    Task.Run(() => saturatedSeed.PayloadHandler.HandlePayloadAsync(MeshId, joiner.PeerId, copy, CancellationToken.None));
+                }
+                else if (target == healthySeed.PeerId)
+                {
+                    Task.Run(() => healthySeed.PayloadHandler.HandlePayloadAsync(MeshId, joiner.PeerId, copy, CancellationToken.None));
+                }
+
+                return Task.CompletedTask;
+            });
+
+        var thirdPartyPeerId = new PeerId(Guid.NewGuid());
+        await saturatedSeed.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(thirdPartyPeerId, new TcpPeerEndpoint("127.0.0.1", 19960)), PeerStatus.Active, CancellationToken.None);
+        await saturatedSeed.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(joiner.PeerId, new TcpPeerEndpoint("127.0.0.1", 19961)), PeerStatus.Active, CancellationToken.None);
+        await healthySeed.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(joiner.PeerId, new TcpPeerEndpoint("127.0.0.1", 19961)), PeerStatus.Active, CancellationToken.None);
+
+        await joiner.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(saturatedSeed.PeerId, new TcpPeerEndpoint("127.0.0.1", 19962)), PeerStatus.Active, CancellationToken.None);
+        await joiner.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(healthySeed.PeerId, new TcpPeerEndpoint("127.0.0.1", 19963)), PeerStatus.Active, CancellationToken.None);
+
+        // Hold SaturatedSeed's single serving slot open via an in-flight pull request from thirdPartyPeerId
+        var blockingReq = new CrdtSnapshotPullRequestDto
+        {
+            CorrelationId = Guid.NewGuid(),
+            RequesterReplicaId = "ThirdPartyPuller",
+            ShardId = "gated-shard",
+            PageCursor = 0,
+            MaxDocuments = 10,
+            MaxPayloadBytes = 1024 * 1024,
+            IncludeStoredDemotedDocuments = true
+        };
+        var blockingWrapper = new CrdtMessageWrapper(
+            "gated-shard",
+            "CrdtSnapshotPullReq",
+            serializer.SerializeToBytes(blockingReq),
+            "ThirdPartyPuller");
+
+        var inFlightBlockingTask = Task.Run(() =>
+            saturatedSeed.PayloadHandler.HandlePayloadAsync(MeshId, thirdPartyPeerId, serializer.SerializeToBytes(blockingWrapper), CancellationToken.None));
+
+        await gateEnteredTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            var healthyState = await healthySeed.Scope.ServiceProvider
+                .GetRequiredService<IShardVersionVectorManager>()
+                .GetFullSnapshotAsync(CancellationToken.None);
+
+            var higherSaturatedState = new ShardVersionVectorMap
+            {
+                [Constants.SystemRegistryDocumentId] = new DottedVersionVector(
+                    new Dictionary<string, long>(StringComparer.Ordinal) { ["Seed-Saturated"] = 50L, ["Seed-Available"] = 1L },
+                    new Dictionary<string, ISet<long>>(StringComparer.Ordinal)),
+                ["default"] = new DottedVersionVector(
+                    new Dictionary<string, long>(StringComparer.Ordinal) { ["Seed-Saturated"] = 50L, ["Seed-Available"] = 1L },
+                    new Dictionary<string, ISet<long>>(StringComparer.Ordinal))
+            };
+
+            joiner.ClusterTracker.UpdatePeerState("Seed-Saturated", saturatedSeed.PeerId.Value.ToString(), higherSaturatedState);
+            joiner.ClusterTracker.UpdatePeerState("Seed-Available", healthySeed.PeerId.Value.ToString(), healthyState);
+
+            var pullCoordinator = joiner.Scope.ServiceProvider.GetRequiredService<ICrdtSnapshotPullCoordinator>();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+            // Act: Pull registry and data shard while Seed-Saturated is at MaxServingConcurrentSnapshotPulls = 1 capacity
+            (await pullCoordinator.PullShardAsync(joiner.Orchestrator, Constants.SystemRegistryDocumentId, cts.Token)).ShouldBeTrue();
+            (await pullCoordinator.PullShardAsync(joiner.Orchestrator, "default", cts.Token)).ShouldBeTrue();
+
+            // Assert: Seed-Saturated rejected both pulls with real CrdtSnapshotPullStatus.Busy and Joiner failed over to Seed-Available
+            Volatile.Read(ref busyResponsesFromSaturatedSeed).ShouldBe(2);
+            pullCoordinator.ActivePullLeaseCount.ShouldBe(0);
+
+            var docData = await joiner.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("admission-doc", CancellationToken.None);
+            docData.Entries.ShouldContainKeyAndValue("AdmissionKey", "ServedBySecondaryAfterBusy");
+        }
+        finally
+        {
+            releaseGateTcs.TrySetResult();
+            await inFlightBlockingTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -630,8 +983,8 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
                 sp.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<FailureDetectorOptions>>(),
                 sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<TimeBasedFailureDetector>>()));
 
-        services.AddKeyedSingleton<ITransport>(MeshId, (_, _) => transport);
-        services.AddKeyedSingleton<TransportRouter>(MeshId, (sp, key) => new TransportRouter(sp.GetKeyedServices<ITransport>(key)));
+        services.AddKeyedSingleton(MeshId, (_, _) => transport);
+        services.AddKeyedSingleton(MeshId, (sp, key) => new TransportRouter(sp.GetKeyedServices<ITransport>(key)));
         services.AddKeyedSingleton<ITransportRouter>(MeshId, (sp, key) => sp.GetRequiredKeyedService<TransportRouter>(key));
         services.AddSingleton<IDirectMessageSender, DirectMessageSender>();
         services.AddSingleton(gossipMock.Object);
@@ -747,6 +1100,167 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         {
             await observer.FlushAsync(CancellationToken.None);
         }
+    }
+
+    private async Task<FaultTestNode> CreatePullFaultTestNodeAsync(
+        string replicaId,
+        int pullTimeoutMs,
+        int pageSize,
+        int maxServingPulls,
+        string? gatedShardId = null,
+        TaskCompletionSource? gateEnteredTcs = null,
+        TaskCompletionSource? releaseGateTcs = null)
+    {
+        var senderMock = new Mock<IDirectMessageSender>();
+        var gossipMock = new Mock<IP2pAlgorithm>();
+        var peerId = new PeerId(Guid.NewGuid());
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddDistributedCrdtCore(opt =>
+        {
+            opt.EnableSharding = false;
+            opt.ActiveSyncEnabled = false;
+            opt.SnapshotPullTimeoutMilliseconds = pullTimeoutMs;
+            opt.SnapshotPullPageSize = pageSize;
+            opt.MaxServingConcurrentSnapshotPulls = maxServingPulls;
+            opt.MaxConcurrentSnapshotPulls = 2;
+            opt.AntiEntropyInitialDelaySeconds = 3600;
+            opt.AntiEntropyIntervalSeconds = 3600;
+            opt.AntiEntropyMaxAdaptiveIntervalSeconds = 3600;
+            opt.CheckpointIntervalSeconds = 3600;
+            opt.MaintenanceIntervalSeconds = 3600;
+            opt.EnableGracefulShutdown = false;
+        });
+
+        services.AddCrdt()
+                .AddCrdtAotContext(new DeadPeerFaultIsolationTestAotContext())
+                .AddCrdtJsonTypeInfoResolver(DeadPeerFaultIsolationTestJsonContext.Default);
+
+        services.AddDistributedDocumentType<FaultIsolationDocState>(DocTypeAlias);
+        services.AddDistributedCrdtReplica(replicaId, MeshId);
+
+        if (!string.IsNullOrWhiteSpace(gatedShardId) && gateEnteredTcs != null && releaseGateTcs != null)
+        {
+            services.AddScoped<MemoryCrdtStorage>();
+            services.AddScoped<IDistributedCrdtStorage>(sp =>
+                new GatedSnapshotStorageDecorator(
+                    sp.GetRequiredService<MemoryCrdtStorage>(),
+                    gatedShardId,
+                    gateEnteredTcs,
+                    releaseGateTcs));
+        }
+
+        services.AddSingleton(senderMock.Object);
+        services.AddSingleton(gossipMock.Object);
+        services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
+        services.AddSingleton<IP2pRpcCorrelator, P2pRpcCorrelator>();
+        services.AddSingleton(new P2pMeshMetadata(MeshId));
+
+        var sp = services.BuildServiceProvider();
+        var hostedServices = sp.GetServices<IHostedService>().ToList();
+        foreach (var hs in hostedServices)
+        {
+            await hs.StartAsync(CancellationToken.None);
+        }
+
+        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
+        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
+
+        var node = new FaultTestNode(
+            replicaId,
+            peerId,
+            sp,
+            scope,
+            scope.Orchestrator,
+            scope.ClusterTracker,
+            sp.GetRequiredService<IPeerRegistry>(),
+            sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
+            senderMock,
+            hostedServices);
+
+        nodes.Add(node);
+        return node;
+    }
+
+    private sealed class GatedSnapshotStorageDecorator(
+        IDistributedCrdtStorage inner,
+        string gatedShardId,
+        TaskCompletionSource gateEnteredTcs,
+        TaskCompletionSource releaseGateTcs) : IDistributedCrdtStorage
+    {
+        public IDistributedCrdtReadOnlyStorage? SeedStorage => inner.SeedStorage;
+
+        public async Task<byte[]?> LoadSerializedDocumentAsync(string shardId, string documentId, CancellationToken cancellationToken = default)
+        {
+            if (string.Equals(shardId, gatedShardId, StringComparison.Ordinal))
+            {
+                gateEnteredTcs.TrySetResult();
+                await releaseGateTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return await inner.LoadSerializedDocumentAsync(shardId, documentId, cancellationToken).ConfigureAwait(false);
+        }
+
+        public Task<ShardVersionVectorMap?> LoadShardVersionVectorMapAsync(string replicaId, CancellationToken cancellationToken = default)
+            => inner.LoadShardVersionVectorMapAsync(replicaId, cancellationToken);
+
+        public Task SaveShardVersionVectorMapAsync(string replicaId, ShardVersionVectorMap shardVersionVectorMap, CancellationToken cancellationToken = default)
+            => inner.SaveShardVersionVectorMapAsync(replicaId, shardVersionVectorMap, cancellationToken);
+
+        public Task<ClusterStateSnapshotDto?> LoadClusterStateAsync(string replicaId, CancellationToken cancellationToken = default)
+            => inner.LoadClusterStateAsync(replicaId, cancellationToken);
+
+        public Task SaveClusterStateAsync(string replicaId, ClusterStateSnapshotDto state, CancellationToken cancellationToken = default)
+            => inner.SaveClusterStateAsync(replicaId, state, cancellationToken);
+
+        public Task<CrdtDocument<TState>?> LoadDocumentAsync<TState>(string shardId, string documentId, CancellationToken cancellationToken = default) where TState : class, new()
+            => inner.LoadDocumentAsync<TState>(shardId, documentId, cancellationToken);
+
+        public Task<CrdtDocument<TState>?> LoadDocumentFromAnyShardAsync<TState>(string documentId, CancellationToken cancellationToken = default) where TState : class, new()
+            => inner.LoadDocumentFromAnyShardAsync<TState>(documentId, cancellationToken);
+
+        public Task<byte[]?> LoadSerializedDocumentFromAnyShardAsync(string documentId, CancellationToken cancellationToken = default)
+            => inner.LoadSerializedDocumentFromAnyShardAsync(documentId, cancellationToken);
+
+        public Task<CrdtDocument<TState>?> LoadOrphanedDocumentAsync<TState>(string shardId, string documentId, CancellationToken cancellationToken = default) where TState : class, new()
+            => inner.LoadOrphanedDocumentAsync<TState>(shardId, documentId, cancellationToken);
+
+        public Task SaveDocumentAsync<TState>(string shardId, string documentId, CrdtDocument<TState> document, CancellationToken cancellationToken = default) where TState : class, new()
+            => inner.SaveDocumentAsync(shardId, documentId, document, cancellationToken);
+
+        public Task SaveSerializedDocumentAsync<TState>(string shardId, string documentId, byte[] serializedDocument, CancellationToken cancellationToken = default) where TState : class, new()
+            => inner.SaveSerializedDocumentAsync<TState>(shardId, documentId, serializedDocument, cancellationToken);
+
+        public Task SaveSerializedDocumentBatchAsync(IReadOnlyList<SerializedDocumentCheckpointDto> documents, CancellationToken cancellationToken = default)
+            => inner.SaveSerializedDocumentBatchAsync(documents, cancellationToken);
+
+        public Task DeleteDocumentAsync(string shardId, string documentId, CancellationToken cancellationToken = default)
+            => inner.DeleteDocumentAsync(shardId, documentId, cancellationToken);
+
+        public Task<long> GetJournalCountAsync(string shardId, CancellationToken cancellationToken = default)
+            => inner.GetJournalCountAsync(shardId, cancellationToken);
+
+        public Task TrimAsync(string shardId, IReadOnlyDictionary<string, long> globalMinimumVersionVector, CancellationToken cancellationToken = default)
+            => inner.TrimAsync(shardId, globalMinimumVersionVector, cancellationToken);
+
+        public IAsyncEnumerable<JournaledOperation> GetAllJournaledOperationsAsync(CancellationToken cancellationToken = default)
+            => inner.GetAllJournaledOperationsAsync(cancellationToken);
+
+        public Task AppendBatchAsync(IReadOnlyList<JournaledOperation> operations, CancellationToken cancellationToken = default)
+            => inner.AppendBatchAsync(operations, cancellationToken);
+
+        public void Append(IComparable documentId, IReadOnlyList<CrdtOperation> operations)
+            => inner.Append(documentId, operations);
+
+        public Task AppendAsync(IComparable documentId, IReadOnlyList<CrdtOperation> operations, CancellationToken cancellationToken = default)
+            => inner.AppendAsync(documentId, operations, cancellationToken);
+
+        public IAsyncEnumerable<JournaledOperation> GetOperationsByRangeAsync(string shardId, string originReplicaId, long minShardClock, long maxShardClock, CancellationToken cancellationToken = default)
+            => inner.GetOperationsByRangeAsync(shardId, originReplicaId, minShardClock, maxShardClock, cancellationToken);
+
+        public IAsyncEnumerable<JournaledOperation> GetOperationsByDotsAsync(string shardId, string originReplicaId, IEnumerable<long> shardClocks, CancellationToken cancellationToken = default)
+            => inner.GetOperationsByDotsAsync(shardId, originReplicaId, shardClocks, cancellationToken);
     }
 
     private sealed record FaultTestNode(

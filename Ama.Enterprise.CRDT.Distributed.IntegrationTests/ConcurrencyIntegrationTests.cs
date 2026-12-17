@@ -246,7 +246,7 @@ public sealed class ConcurrencyIntegrationTests
         }
 
         await orchestrator.FlushAsync(CancellationToken.None);
-        var patchBroadcaster = scope.ServiceProvider.GetServices<Ama.Enterprise.CRDT.Distributed.Services.Observers.IDocumentPatchObserver>().FirstOrDefault();
+        var patchBroadcaster = scope.ServiceProvider.GetServices<Services.Observers.IDocumentPatchObserver>().FirstOrDefault();
         if (patchBroadcaster != null)
         {
             await patchBroadcaster.FlushAsync(CancellationToken.None);

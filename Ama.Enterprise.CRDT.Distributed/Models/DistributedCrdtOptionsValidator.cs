@@ -92,6 +92,31 @@ public sealed class DistributedCrdtOptionsValidator : IValidateOptions<Distribut
             AddFailure(ref failures, "AntiEntropyMaxAdaptiveIntervalSeconds must be greater than or equal to AntiEntropyIntervalSeconds.");
         }
 
+        if (options.MaxConcurrentSnapshotPulls <= 0)
+        {
+            AddFailure(ref failures, "MaxConcurrentSnapshotPulls must be greater than zero.");
+        }
+
+        if (options.SnapshotPullPageSize <= 0)
+        {
+            AddFailure(ref failures, "SnapshotPullPageSize must be greater than zero.");
+        }
+
+        if (options.SnapshotPullMaxResponseBytes <= 0)
+        {
+            AddFailure(ref failures, "SnapshotPullMaxResponseBytes must be greater than zero.");
+        }
+
+        if (options.SnapshotPullTimeoutMilliseconds <= 0)
+        {
+            AddFailure(ref failures, "SnapshotPullTimeoutMilliseconds must be greater than zero.");
+        }
+
+        if (options.MaxServingConcurrentSnapshotPulls <= 0)
+        {
+            AddFailure(ref failures, "MaxServingConcurrentSnapshotPulls must be greater than zero.");
+        }
+
         if (options.PeerEvictionTtlSeconds < 0)
         {
             AddFailure(ref failures, "PeerEvictionTtlSeconds cannot be negative.");

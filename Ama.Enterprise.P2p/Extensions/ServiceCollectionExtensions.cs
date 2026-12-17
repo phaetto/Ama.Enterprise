@@ -117,7 +117,7 @@ public static class ServiceCollectionExtensions
                 sp.GetRequiredService<IPeerRegistry>(),
                 sp.GetRequiredService<ILogger<PeerHandshakeCoordinator>>()));
 
-        services.AddKeyedSingleton<TransportRouter>(meshId, (sp, key) =>
+        services.AddKeyedSingleton(meshId, (sp, key) =>
             new TransportRouter(sp.GetKeyedServices<ITransport>(key), sp.GetService<System.Diagnostics.Metrics.IMeterFactory>()));
 
         services.AddKeyedSingleton<ITransportRouter>(meshId, (sp, key) =>

@@ -104,6 +104,7 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
             {
                 scopes[i].ClusterTracker.RemovePeerByNetworkId(stringId);
                 scopes[i].ServiceProvider.GetService<ICrdtAntiEntropyCoordinator>()?.ClearPeerIdentityAnnouncement(peerId);
+                scopes[i].ServiceProvider.GetService<ICrdtSnapshotPullCoordinator>()?.NotifyPeerTopologyChanged();
             }
 
             peersDepartedCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", eventMeshId));
@@ -133,6 +134,7 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
             {
                 scopes[i].ClusterTracker.RemovePeerByNetworkId(stringId);
                 scopes[i].ServiceProvider.GetService<ICrdtAntiEntropyCoordinator>()?.ClearPeerIdentityAnnouncement(peerId);
+                scopes[i].ServiceProvider.GetService<ICrdtSnapshotPullCoordinator>()?.NotifyPeerTopologyChanged();
             }
 
             peersDepartedCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", eventMeshId));
@@ -234,11 +236,11 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
                 if (!enableSharding || scopeDelayMs <= 0)
                 {
                     logger.LogInformation(
-                        "[{MeshId}] Connected to peer {PeerId}. Triggering immediate DVV state sync for replica scope {ReplicaId}.",
+                        "[{MeshId}] Connected to peer {PeerId}. Sending immediate metadata-only topology announcement for replica scope {ReplicaId}.",
                         eventMeshId,
                         peerId,
                         scope.ReplicaId);
-                    await scope.Orchestrator.DispatchAntiEntropyStateAsync(peerId, cancellationToken).ConfigureAwait(false);
+                    await scope.Orchestrator.DispatchTopologyAnnouncementAsync(peerId, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
@@ -246,7 +248,7 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
                     shouldScheduleStabilizedSync = true;
 
                     logger.LogDebug(
-                        "[{MeshId}] Connected to peer {PeerId} in sharded mode. Sending immediate topology announcement for replica scope {ReplicaId} and scheduling stabilized shard sync in {DelayMs}ms.",
+                        "[{MeshId}] Connected to peer {PeerId} in sharded mode. Sending immediate topology announcement for replica scope {ReplicaId} and scheduling stabilized ring/DVV sync in {DelayMs}ms.",
                         eventMeshId,
                         peerId,
                         scope.ReplicaId,
@@ -438,7 +440,7 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
                 await scope.Orchestrator.EnsureRingEpochRebalancedAsync(IntentDeliveryMode.Acknowledged, currentCts.Token).ConfigureAwait(false);
 
                 logger.LogInformation(
-                    "[{MeshId}] Topology stabilization window ({DelayMs}ms) elapsed with {PeerCount} joined peer(s). Triggering full shard DVV state sync for replica {ReplicaId}.",
+                    "[{MeshId}] Topology stabilization window ({DelayMs}ms) elapsed with {PeerCount} joined peer(s). Refreshing post-rebalance local shard DVV announcements and triggering single-peer sync for replica {ReplicaId}.",
                     meshId,
                     delayMs,
                     readyPeersForScope.Count,
@@ -448,12 +450,14 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
                 {
                     currentCts.Token.ThrowIfCancellationRequested();
                     var readyEntry = readyPeersForScope[i];
-                    await scope.Orchestrator.DispatchAntiEntropyStateAsync(readyEntry.PeerId, currentCts.Token).ConfigureAwait(false);
+                    await scope.Orchestrator.DispatchTopologyAnnouncementAsync(readyEntry.PeerId, currentCts.Token).ConfigureAwait(false);
                     if (!deferredPeers.ContainsKey(readyEntry.PeerId.Value))
                     {
                         completedPeers.Add(readyEntry.PeerId.Value);
                     }
                 }
+
+                await scope.Orchestrator.DispatchAntiEntropyStateAsync(currentCts.Token).ConfigureAwait(false);
             }
 
             if (deferredPeers.Count > 0 && Volatile.Read(ref disposed) == 0)

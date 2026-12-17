@@ -71,5 +71,5 @@ public sealed record AspNetCoreTransportOptions
     /// Gets or sets the timeout applied to outbound HTTP transport POST requests before evicting an unreachable peer.
     /// Defaults to 5 seconds.
     /// </summary>
-    public System.TimeSpan SendTimeout { get; set; } = System.TimeSpan.FromSeconds(5);
+    public TimeSpan SendTimeout { get; set; } = System.TimeSpan.FromSeconds(5);
 }

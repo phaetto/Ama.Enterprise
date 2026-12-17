@@ -165,4 +165,39 @@ public interface IDistributedCrdtTelemetry
     /// </summary>
     /// <param name="documentId">The document identifier.</param>
     void RecordDocumentCommandFailure(string documentId);
+
+    /// <summary>
+    /// Records that an outbound paged shard snapshot pull RPC request was sent.
+    /// </summary>
+    /// <param name="shardId">The shard identifier being pulled.</param>
+    void RecordSnapshotPullRequestSent(string shardId)
+    {
+    }
+
+    /// <summary>
+    /// Records that a pulled shard snapshot page was received and merged locally.
+    /// </summary>
+    /// <param name="shardId">The shard identifier that was pulled.</param>
+    /// <param name="documentCount">The number of document snapshots merged in the page.</param>
+    /// <param name="byteCount">The total serialized snapshot byte size of the merged page.</param>
+    void RecordSnapshotPullPageMerged(string shardId, int documentCount, long byteCount)
+    {
+    }
+
+    /// <summary>
+    /// Records that a shard snapshot pull lease failed over from an unavailable, busy, or timed-out peer to another replica.
+    /// </summary>
+    /// <param name="shardId">The shard identifier being pulled.</param>
+    /// <param name="failedReplicaId">The replica identifier that failed or rejected the pull.</param>
+    void RecordSnapshotPullFailover(string shardId, string failedReplicaId)
+    {
+    }
+
+    /// <summary>
+    /// Records that an inbound shard snapshot pull request was rejected with <c>Busy</c> because the local serving concurrency cap was reached.
+    /// </summary>
+    /// <param name="shardId">The requested shard identifier.</param>
+    void RecordSnapshotPullBusyRejection(string shardId)
+    {
+    }
 }

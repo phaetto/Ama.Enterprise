@@ -834,7 +834,7 @@ public sealed class DocumentResidencyModeIntegrationTests
 
         if (perDocumentShards)
         {
-            services.AddSingleton<Ama.CRDT.Services.Providers.IShardIdProvider, PerDocumentStressShardIdProvider>();
+            services.AddSingleton<IShardIdProvider, PerDocumentStressShardIdProvider>();
         }
 
         services.AddDistributedDocumentType<ResidencyTestState>("residency-doc", residencyMode);
@@ -842,7 +842,7 @@ public sealed class DocumentResidencyModeIntegrationTests
 
         if (sharedStorage != null)
         {
-            services.AddSingleton<IDistributedCrdtStorage>(sharedStorage);
+            services.AddSingleton(sharedStorage);
         }
         else
         {

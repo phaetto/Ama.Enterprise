@@ -349,6 +349,8 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             return Task.CompletedTask;
         }
 
+        serviceProvider.GetService<ICrdtSnapshotPullCoordinator>()?.NotifyPeerTopologyChanged();
+
         if (deliveryMode == IntentDeliveryMode.FireAndForget)
         {
             if (InitializationStage != OrchestratorInitializationStage.Initialized)
@@ -1039,6 +1041,13 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         if (!skipStorageLoad)
         {
             await doc.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            var handoffRegistry = serviceProvider.GetService<IDemotedShardHandoffRegistry>();
+            if (handoffRegistry != null && handoffRegistry.TryRemoveHandoffShard(doc.ShardId, out var restoredHandoff))
+            {
+                versionVectorManager.MergeShardState(doc.ShardId, new ShardVersionVectorMap { [doc.ShardId] = restoredHandoff.FinalDvv });
+            }
+
+            serviceProvider.GetService<ICrdtSnapshotPullCoordinator>()?.NotifyLocalShardsPromoted(this, [doc.ShardId]);
         }
 
         await NotifyTopologyChangedAsync(cancellationToken).ConfigureAwait(false);
@@ -1908,6 +1917,14 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
             var versionVectorManager = serviceProvider.GetRequiredService<IShardVersionVectorManager>();
             versionVectorManager.EnsureShardRegistered(doc.ShardId);
+
+            var handoffRegistry = serviceProvider.GetService<IDemotedShardHandoffRegistry>();
+            if (handoffRegistry != null && handoffRegistry.TryRemoveHandoffShard(doc.ShardId, out var restoredHandoff))
+            {
+                versionVectorManager.MergeShardState(doc.ShardId, new ShardVersionVectorMap { [doc.ShardId] = restoredHandoff.FinalDvv });
+            }
+
+            serviceProvider.GetService<ICrdtSnapshotPullCoordinator>()?.NotifyLocalShardsPromoted(this, [doc.ShardId]);
 
             await NotifyTopologyChangedAsync(cancellationToken).ConfigureAwait(false);
         }

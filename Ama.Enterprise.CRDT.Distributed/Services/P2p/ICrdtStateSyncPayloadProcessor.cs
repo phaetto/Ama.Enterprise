@@ -8,18 +8,20 @@ using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
 using Ama.Enterprise.P2p.Models.Core;
 
 /// <summary>
-/// Processes incoming anti-entropy <c>CrdtSync</c> messages, evaluates causal journal requirements, and dispatches missing operations or snapshots.
+/// Processes incoming anti-entropy <c>CrdtSync</c> messages, updates peer causal state tracking,
+/// dispatches contiguous missing journal operations, and emits lightweight DVV advisories when full snapshots must be pulled.
 /// </summary>
 /// <example>
 /// <code>
 /// var syncProcessor = scope.ServiceProvider.GetRequiredService&lt;ICrdtStateSyncPayloadProcessor&gt;();
-/// await syncProcessor.ProcessStateSyncAsync(scope, meshId, wrapper, senderId, rejectCallback, cancellationToken);
+/// await syncProcessor.ProcessStateSyncAsync(scope, meshId, wrapper, senderId, rejectCallback, isLoopbackCallback, cancellationToken);
 /// </code>
 /// </example>
 public interface ICrdtStateSyncPayloadProcessor
 {
     /// <summary>
-    /// Evaluates an incoming <c>CrdtSync</c> payload against the local replica's shard version vectors and journals.
+    /// Evaluates an incoming <c>CrdtSync</c> payload against the local replica's shard version vectors and journals,
+    /// replying with lightweight identity/DVV advisories or contiguous journal delta patches without pushing unsolicited snapshots.
     /// </summary>
     /// <param name="scope">The local CRDT replica scope.</param>
     /// <param name="meshId">The P2P mesh identifier.</param>

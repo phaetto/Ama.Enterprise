@@ -118,6 +118,7 @@ public sealed class CrdtMaintenanceService : BackgroundService
 
                         if (tombstonedPeers.Count > 0)
                         {
+                            scope.ServiceProvider.GetService<IDemotedShardHandoffRegistry>()?.EvictReplicas(tombstonedPeers);
                             evictedPeersCounter.Add(tombstonedPeers.Count, tag);
                             logger.LogInformation("[{ReplicaId}] Tombstoned {Count} dead peers based on TTL threshold ({TtlSeconds}s) preventing network log bound halts.", scope.ReplicaId, tombstonedPeers.Count, options.Value.PeerEvictionTtlSeconds);
                         }

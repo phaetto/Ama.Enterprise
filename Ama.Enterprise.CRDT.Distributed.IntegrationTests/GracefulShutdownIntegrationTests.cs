@@ -251,16 +251,88 @@ public sealed class GracefulShutdownIntegrationTests
         // Act
         await coordinator.FlushAllScopesAsync("ManualFullSyncTest", CancellationToken.None);
 
-        // Assert - Final anti-entropy CrdtSync was sent AND checkpoints/DVV/cluster state were saved
+        // Assert - Final departing DVV advisory CrdtSync was sent AND checkpoints/DVV/cluster state were saved
         capturedSends.Count.ShouldBe(1);
         var serializer = sp.GetRequiredService<ICrdtSerializer>();
         var wrapper = serializer.DeserializeFromBytes<CrdtMessageWrapper>(capturedSends[0].ToArray());
         wrapper.MessageType.ShouldBe("CrdtSync");
+        var syncMsg = serializer.DeserializeFromBytes<CrdtStateSyncMessage>(wrapper.Payload!);
+        syncMsg.IsAdvisoryReply.ShouldBeTrue();
+        syncMsg.IsDepartingNode.ShouldBeTrue();
 
         var compositeKey = CrdtRegistryEntry.GetRegistryKey("shutdown-doc", "doc-full-sync");
         var savedDoc = await innerStorage.LoadDocumentAsync<ShutdownTestState>("default", compositeKey, CancellationToken.None);
         savedDoc.ShouldNotBeNull();
         savedDoc!.Value.Data.DataMap.ShouldContainKeyAndValue("FullKey", "FullVal");
+    }
+
+    [IntegrationFact]
+    public async Task CrdtShutdownCoordinator_FullSyncAndCheckpoint_WhenMappedSurvivingPeerDoesNotPullEphemeralShard_ExecutesSingleTargetHandoff()
+    {
+        // Arrange - Ephemeral MemoryCrdtStorage node with 2 mapped surviving peers that do NOT respond to the departing pull advisory.
+        // Near deadline, the departing node must fall back to a single-target handoff (sending CrdtSnapshot to at most 1 surviving peer per shard).
+        var sentEnvelopes = new List<(PeerId TargetPeer, CrdtMessageWrapper Wrapper)>();
+        var mockSender = new Mock<IDirectMessageSender>();
+
+        IServiceProvider? spRef = null;
+        mockSender
+            .Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Callback<PeerId, ReadOnlyMemory<byte>, CancellationToken>((target, payload, _) =>
+            {
+                var serializer = spRef!.GetRequiredService<ICrdtSerializer>();
+                var env = serializer.DeserializeFromBytes<CrdtMessageWrapper>(payload.Span);
+                lock (sentEnvelopes)
+                {
+                    sentEnvelopes.Add((target, env));
+                }
+            })
+            .Returns(Task.CompletedTask);
+
+        var sp = BuildNode("ReplicaDepartingEphemeral", opt =>
+        {
+            opt.FlushModeOnShutdown = CrdtShutdownFlushMode.FullSyncAndCheckpoint;
+            opt.ShutdownTimeoutMilliseconds = 200; // Grace window = 50ms
+            opt.RpcRetryDelayMilliseconds = 10;
+        }, services =>
+        {
+            services.AddSingleton<MemoryCrdtStorage>();
+            services.Replace(ServiceDescriptor.Singleton(mockSender.Object));
+            services.Replace(ServiceDescriptor.Scoped<IDistributedCrdtStorage>(provider => provider.GetRequiredService<MemoryCrdtStorage>()));
+        });
+        spRef = sp;
+
+        var peerRegistry = sp.GetRequiredService<IPeerRegistry>();
+        var peer1 = new PeerId(Guid.NewGuid());
+        var peer2 = new PeerId(Guid.NewGuid());
+        await peerRegistry.AddOrUpdatePeerAsync(TestMeshId, new PeerNode(peer1, new TcpPeerEndpoint("127.0.0.1", 5061)), PeerStatus.Active, CancellationToken.None);
+        await peerRegistry.AddOrUpdatePeerAsync(TestMeshId, new PeerNode(peer2, new TcpPeerEndpoint("127.0.0.1", 5062)), PeerStatus.Active, CancellationToken.None);
+
+        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("ReplicaDepartingEphemeral");
+        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
+        scope.ClusterTracker.UpdatePeerState("SurvivorA", peer1.Value.ToString(), new ShardVersionVectorMap());
+        scope.ClusterTracker.UpdatePeerState("SurvivorB", peer2.Value.ToString(), new ShardVersionVectorMap());
+
+        await scope.Orchestrator.CreateDocumentAsync("ephemeral-doc-1", "shutdown-doc", CancellationToken.None);
+        await scope.Orchestrator.ApplyIntentAsync<ShutdownTestState>("ephemeral-doc-1", new MapSetIntent("EKey", "EVal"), nameof(ShutdownTestState.DataMap), CancellationToken.None);
+
+        lock (sentEnvelopes)
+        {
+            sentEnvelopes.Clear();
+        }
+
+        var coordinator = sp.GetRequiredService<ICrdtShutdownCoordinator>();
+
+        // Act
+        await coordinator.FlushAllScopesAsync("EphemeralDepartureTest", CancellationToken.None);
+
+        // Assert - Both peers received the lightweight departing CrdtSync advisory, while the last-resort ephemeral document snapshot was sent to ONLY 1 target peer!
+        var syncEnvelopes = sentEnvelopes.Where(e => e.Wrapper.MessageType == "CrdtSync").ToList();
+        syncEnvelopes.Count.ShouldBe(2);
+
+        var docSnapshots = sentEnvelopes
+            .Where(e => e.Wrapper.MessageType == "CrdtSnapshot" && e.Wrapper.DocumentId == "ephemeral-doc-1")
+            .ToList();
+        docSnapshots.Count.ShouldBe(1);
     }
 
     [IntegrationFact]

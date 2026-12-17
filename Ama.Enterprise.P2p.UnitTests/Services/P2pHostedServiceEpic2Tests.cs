@@ -71,7 +71,7 @@ public sealed class P2pHostedServiceEpic2Tests
             opt.HealthCheckInterval = TimeSpan.FromSeconds(30);
             opt.EnableGracefulGoodbye = false;
         });
-        services.AddKeyedSingleton<IPeerDiscovery>(MeshId, discoveryMock.Object);
+        services.AddKeyedSingleton(MeshId, discoveryMock.Object);
 
         await using var provider = services.BuildServiceProvider();
         var registry = provider.GetRequiredService<IPeerRegistry>();
@@ -131,7 +131,7 @@ public sealed class P2pHostedServiceEpic2Tests
                 fd.ConsecutiveSendFailuresForSuspect = 2;
                 fd.ConsecutiveSendFailuresForDead = 3;
             });
-        services.AddKeyedSingleton<ITransport>(MeshId, transportMock.Object);
+        services.AddKeyedSingleton(MeshId, transportMock.Object);
 
         await using var provider = services.BuildServiceProvider();
         var registry = provider.GetRequiredService<IPeerRegistry>();
@@ -279,7 +279,7 @@ public sealed class P2pHostedServiceEpic2Tests
                 tcp.SendTimeout = TimeSpan.FromMilliseconds(500);
             });
 
-        services.AddKeyedSingleton<IApplicationPayloadHandler>(MeshId, handlerMock.Object);
+        services.AddKeyedSingleton(MeshId, handlerMock.Object);
         return services.BuildServiceProvider();
     }
 

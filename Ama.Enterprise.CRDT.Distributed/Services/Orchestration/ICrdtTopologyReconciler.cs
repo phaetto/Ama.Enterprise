@@ -121,7 +121,8 @@ public interface ICrdtTopologyReconciler
 
     /// <summary>
     /// Evaluates consistent-hash ring shard ownership when the peer or cluster topology epoch advances,
-    /// promoting newly owned shards, demoting and pushing snapshots for unowned shards, and pruning stale shard version vectors.
+    /// promoting newly owned shards, checkpointing and recording handoff metadata for demoted shards without unsolicited snapshot pushes,
+    /// and pruning stale shard version vectors.
     /// If the ring epoch has not changed and <paramref name="forceRebalance"/> is <see langword="false"/>, degrades to catalog-only reconciliation or an O(1) no-op.
     /// </summary>
     /// <param name="registry">The system registry document.</param>
