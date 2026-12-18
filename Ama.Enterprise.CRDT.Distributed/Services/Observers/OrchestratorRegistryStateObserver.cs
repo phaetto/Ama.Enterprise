@@ -42,10 +42,10 @@ public sealed class OrchestratorRegistryStateObserver : IDocumentStateObserver<C
 
             if (orchestrator is CrdtDocumentOrchestrator concreteOrchestrator)
             {
-                return concreteOrchestrator.ReconcileRegistryCatalogAsync(IntentDeliveryMode.FireAndForget, cancellationToken);
+                return concreteOrchestrator.ReconcileRegistryCatalogAsync(IntentDeliveryMode.FireAndForget, CancellationToken.None);
             }
 
-            return orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.FireAndForget, cancellationToken);
+            return orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.FireAndForget, CancellationToken.None);
         }
         catch (Exception ex)
         {

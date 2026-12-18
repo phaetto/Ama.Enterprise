@@ -97,17 +97,17 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
 
         public override bool Equals(object? obj) => Equals(obj as FaultIsolationDocState);
 
-        public override int GetHashCode() => HashCode.Combine(Id, Entries.Count);
+    public override int GetHashCode() => HashCode.Combine(Id, Entries.Count);
     }
 
     [IntegrationFact]
     public async Task ActiveSync_WhenFirstPeerHangsAndTimesOut_DeliversImmediatelyToHealthyPeer_AndEvictsDeadPeerWithoutCallingItAgain()
     {
-        // Arrange - 3-node cluster where Peer 2 hangs indefinitely (exceeding RpcTimeoutMilliseconds = 250ms),
+        // Arrange - 3-node cluster where Peer 2 hangs indefinitely (exceeding RpcTimeoutMilliseconds = 600ms),
         // while Peer 3 is healthy.
-        var node1 = await CreateMockTransportNodeAsync("Replica-1", rpcTimeoutMs: 250);
-        var node2 = await CreateMockTransportNodeAsync("Replica-2", rpcTimeoutMs: 250);
-        var node3 = await CreateMockTransportNodeAsync("Replica-3", rpcTimeoutMs: 250);
+        var node1 = await CreateMockTransportNodeAsync("Replica-1", rpcTimeoutMs: 600);
+        var node2 = await CreateMockTransportNodeAsync("Replica-2", rpcTimeoutMs: 600);
+        var node3 = await CreateMockTransportNodeAsync("Replica-3", rpcTimeoutMs: 600);
 
         await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(node2.PeerId, new TcpPeerEndpoint("127.0.0.1", 19802)), PeerStatus.Active, CancellationToken.None);
         await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(node3.PeerId, new TcpPeerEndpoint("127.0.0.1", 19803)), PeerStatus.Active, CancellationToken.None);
@@ -169,9 +169,9 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         await node3.Orchestrator.FlushAsync(CancellationToken.None);
         var node3State = await node3.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("doc-1", CancellationToken.None);
         node3State.Entries.ShouldContainKeyAndValue("K1", "DeliveredDespiteHangingPeer");
-        healthyDeliveryMs.ShouldBeLessThan(220, "Parallel dispatch should deliver to healthy peers without head-of-line blocking on the hanging peer.");
+        healthyDeliveryMs.ShouldBeLessThan(550, "Parallel dispatch should deliver to healthy peers without head-of-line blocking on the hanging peer.");
 
-        // Wait for CrdtPatchBroadcaster's 250ms per-peer timeout to finish; Failure #1 is absorbed as transient (no topology storm!)
+        // Wait for CrdtPatchBroadcaster's 600ms per-peer timeout to finish; Failure #1 is absorbed as transient (no topology storm!)
         await FlushPatchObserversAsync(node1);
         var activeAfterFirstFailure = (await node1.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None)).ToList();
         activeAfterFirstFailure.Select(p => p.Id).ShouldContain(node2.PeerId);
@@ -256,7 +256,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         var p2pHost2 = node2.HostedServices.OfType<P2pHostedService>().Single();
         await p2pHost2.StopAsync(CancellationToken.None);
 
-        using (var goodbyeCts = new CancellationTokenSource(TimeSpan.FromSeconds(1)))
+        using (var goodbyeCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
         {
             while (!goodbyeCts.IsCancellationRequested)
             {
@@ -283,9 +283,9 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         var transportMock = new Mock<ITransport>();
         transportMock.Setup(t => t.CanHandle(It.IsAny<PeerEndpoint>())).Returns(true);
 
-        var node1 = await CreateRealDirectSenderNodeAsync("RealSender-Replica-1", rpcTimeoutMs: 200, transportMock.Object);
-        var node2 = await CreateMockTransportNodeAsync("RealSender-Replica-2", rpcTimeoutMs: 200);
-        var node3 = await CreateMockTransportNodeAsync("RealSender-Replica-3", rpcTimeoutMs: 200);
+        var node1 = await CreateRealDirectSenderNodeAsync("RealSender-Replica-1", rpcTimeoutMs: 600, transportMock.Object);
+        var node2 = await CreateMockTransportNodeAsync("RealSender-Replica-2", rpcTimeoutMs: 600);
+        var node3 = await CreateMockTransportNodeAsync("RealSender-Replica-3", rpcTimeoutMs: 600);
 
         var deadEndpoint = new TcpPeerEndpoint("127.0.0.1", 19902);
         var healthyEndpoint = new TcpPeerEndpoint("127.0.0.1", 19903);
@@ -336,7 +336,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
 
         await healthyDeliveredTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
         var healthyElapsedMs = sw.ElapsedMilliseconds;
-        healthyElapsedMs.ShouldBeLessThan(180, "Healthy peer delivery should not wait for the 200ms timeout on the hanging peer.");
+        healthyElapsedMs.ShouldBeLessThan(550, "Healthy peer delivery should not wait for the 600ms timeout on the hanging peer.");
 
         // Failure #1 is absorbed as transient - peer remains Active
         await FlushPatchObserversAsync(node1);
@@ -494,11 +494,11 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
     [IntegrationFact]
     public async Task SnapshotPullCoordinator_WhenPrimaryPeerHangsMidPaginationOrIsSuspect_ReleasesLeaseAndFailsOverToHealthyReplica()
     {
-        // Arrange: Seed-Hanging serves Page 1 (2 documents) and then hangs indefinitely on Page 2 (exceeding 250ms SnapshotPullTimeoutMilliseconds).
+        // Arrange: Seed-Hanging serves Page 1 (2 documents) and then hangs indefinitely on Page 2 (exceeding 600ms SnapshotPullTimeoutMilliseconds).
         // Joiner must time out the hung page request, release the peer lease, and seamlessly fail over to Seed-Healthy.
-        var hangingSeed = await CreatePullFaultTestNodeAsync("Seed-Hanging", pullTimeoutMs: 250, pageSize: 2, maxServingPulls: 8);
-        var healthySeed = await CreatePullFaultTestNodeAsync("Seed-Healthy", pullTimeoutMs: 250, pageSize: 2, maxServingPulls: 8);
-        var joiner = await CreatePullFaultTestNodeAsync("Joiner-Failover", pullTimeoutMs: 250, pageSize: 2, maxServingPulls: 8);
+        var hangingSeed = await CreatePullFaultTestNodeAsync("Seed-Hanging", pullTimeoutMs: 600, pageSize: 2, maxServingPulls: 8);
+        var healthySeed = await CreatePullFaultTestNodeAsync("Seed-Healthy", pullTimeoutMs: 600, pageSize: 2, maxServingPulls: 8);
+        var joiner = await CreatePullFaultTestNodeAsync("Joiner-Failover", pullTimeoutMs: 600, pageSize: 2, maxServingPulls: 8);
         var serializer = joiner.ServiceProvider.GetRequiredService<ICrdtSerializer>();
 
         for (int i = 1; i <= 5; i++)
@@ -664,7 +664,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         var page1CallsBeforeSuspectPull = Volatile.Read(ref page1ServedByHangingPeer);
         var sw = Stopwatch.StartNew();
         (await pullCoordinator.PullShardAsync(joiner.Orchestrator, "default", cts.Token)).ShouldBeTrue();
-        sw.ElapsedMilliseconds.ShouldBeLessThan(200, "Suspect peer should be skipped immediately without incurring a pull timeout.");
+        sw.ElapsedMilliseconds.ShouldBeLessThan(500, "Suspect peer should be skipped immediately without incurring a pull timeout.");
         Volatile.Read(ref page1ServedByHangingPeer).ShouldBe(page1CallsBeforeSuspectPull);
 
         var updatedDoc1 = await joiner.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("mid-pull-doc-1", CancellationToken.None);

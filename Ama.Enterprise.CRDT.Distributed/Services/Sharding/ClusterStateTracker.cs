@@ -8,6 +8,7 @@ using Ama.CRDT.Models;
 using Ama.CRDT.Services;
 using Ama.CRDT.Services.Pooling;
 using Ama.Enterprise.CRDT.Distributed.Models;
+using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 using Ama.Enterprise.CRDT.Distributed.Services.Observers;
 using Microsoft.Extensions.Logging;
 
@@ -17,10 +18,11 @@ using Microsoft.Extensions.Logging;
 /// </summary>
 public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
 {
-    private readonly IEnumerable<IClusterStateObserver> observers;
+    private readonly IClusterStateObserver[] observers;
     private readonly ILogger<ClusterStateTracker> logger;
     private readonly ICrdtStringPool stringPool;
     private readonly ReplicaContext? replicaContext;
+    private readonly IDocumentCommandStripePool? stripePool;
 
     private readonly Dictionary<string, PeerStateEntry> peerStates = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> networkIdToReplicaId = new(StringComparer.Ordinal);
@@ -40,12 +42,15 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
         ILogger<ClusterStateTracker> logger,
         IMeterFactory? meterFactory = null,
         ICrdtStringPool? stringPool = null,
-        ReplicaContext? replicaContext = null)
+        ReplicaContext? replicaContext = null,
+        IDocumentCommandStripePool? stripePool = null)
     {
-        this.observers = observers ?? throw new ArgumentNullException(nameof(observers));
+        ArgumentNullException.ThrowIfNull(observers);
+        this.observers = observers as IClusterStateObserver[] ?? new List<IClusterStateObserver>(observers).ToArray();
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
         this.stringPool = stringPool ?? CrdtStringPool.Shared;
         this.replicaContext = replicaContext;
+        this.stripePool = stripePool;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.CRDT.Distributed.ClusterStateTracker") ?? new Meter("Ama.Enterprise.CRDT.Distributed.ClusterStateTracker");
         this.stateUpdatesCounter = this.meter.CreateCounter<long>("crdt.cluster.state_updates", "updates", "Number of cluster state updates");
@@ -544,15 +549,24 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
 
     private void NotifyObservers()
     {
-        foreach (var observer in observers)
+        if (observers.Length == 0)
+        {
+            return;
+        }
+
+        using var observerScope = stripePool is not null
+            ? stripePool.EnterObserverCallbackScope()
+            : default;
+
+        for (int i = 0; i < observers.Length; i++)
         {
             try
             {
-                observer.OnClusterTopologyChanged();
+                observers[i].OnClusterTopologyChanged();
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "An error occurred executing cluster state topology observer explicitly mapped bounding limits cleanly.");
+                logger.LogError(ex, "An error occurred executing cluster state topology observer.");
             }
         }
     }

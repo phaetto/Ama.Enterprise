@@ -41,6 +41,7 @@ public sealed class CrdtMigrationBridgeService<TSourceState, TTargetState> : Bac
     private readonly ConcurrentDictionary<string, byte> propagatedTombstonesSet = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, CrdtDocument<TSourceState>> previousSourceSnapshots = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim drainLock = new(1, 1);
+    private readonly SemaphoreSlim registryScanLock = new(1, 1);
 
     private int stage = (int)CrdtMigrationStage.NotStarted;
     private int inFlightTranslations;
@@ -143,10 +144,11 @@ public sealed class CrdtMigrationBridgeService<TSourceState, TTargetState> : Bac
             // 1. Flush the source orchestrator so all in-flight source commands/observers have fired
             await sourceScope.Orchestrator.FlushAsync(cancellationToken).ConfigureAwait(false);
 
-            // 2. Run a full reconciliation scan of the source registry to catch anything not yet enqueued
+            // 2. Mark initial backfill as superseded by full drain and run a synchronized registry reconciliation scan
+            Volatile.Write(ref initialBackfillCompleted, true);
             await ScanSourceRegistryAsync(sourceScope, isInitialBackfill: false, cancellationToken).ConfigureAwait(false);
 
-            // 3. Process all queued items until the queue and in-flight workers are completely empty
+            // 3. Process all queued items until the queue, channel, in-flight workers, and target orchestrator are completely drained
             using var migratorScope = rootServiceProvider.CreateScope();
             var migrator = ResolveMigrator(migratorScope.ServiceProvider);
 
@@ -157,24 +159,29 @@ public sealed class CrdtMigrationBridgeService<TSourceState, TTargetState> : Bac
                     await ProcessSingleDocumentSafeAsync(docId, sourceScope, targetScope, migrator, cancellationToken).ConfigureAwait(false);
                 }
 
-                if (queuedDocuments.IsEmpty && Volatile.Read(ref inFlightTranslations) == 0)
+                if (queuedDocuments.IsEmpty && Volatile.Read(ref inFlightTranslations) == 0 && !dirtyDocumentChannel.Reader.TryPeek(out _))
                 {
-                    // Flush source one more time in case new commands arrived during processing
                     await sourceScope.Orchestrator.FlushAsync(cancellationToken).ConfigureAwait(false);
-                    if (queuedDocuments.IsEmpty && Volatile.Read(ref inFlightTranslations) == 0 && !dirtyDocumentChannel.Reader.TryPeek(out _))
+                    await targetScope.Orchestrator.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+                    await registryScanLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    try
                     {
-                        break;
+                        if (queuedDocuments.IsEmpty && Volatile.Read(ref inFlightTranslations) == 0 && !dirtyDocumentChannel.Reader.TryPeek(out _))
+                        {
+                            Volatile.Write(ref initialBackfillCompleted, true);
+                            Volatile.Write(ref stage, (int)CrdtMigrationStage.Drained);
+                            break;
+                        }
+                    }
+                    finally
+                    {
+                        registryScanLock.Release();
                     }
                 }
 
                 await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, options.BackfillBatchDelayMilliseconds)), cancellationToken).ConfigureAwait(false);
             }
-
-            // 4. Flush the target orchestrator so all translated intents and patch broadcasts are durable/sent
-            await targetScope.Orchestrator.FlushAsync(cancellationToken).ConfigureAwait(false);
-
-            Volatile.Write(ref initialBackfillCompleted, true);
-            Volatile.Write(ref stage, (int)CrdtMigrationStage.Drained);
         }
         finally
         {
@@ -335,86 +342,94 @@ public sealed class CrdtMigrationBridgeService<TSourceState, TTargetState> : Bac
         bool isInitialBackfill,
         CancellationToken cancellationToken)
     {
-        var registryDoc = sourceScope.Orchestrator.TryGetLocalDocument<CrdtRegistryState>(Constants.SystemRegistryDocumentId);
-        if (registryDoc is null)
+        await registryScanLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            return;
-        }
-
-        var registryData = await registryDoc.GetDataAsync(cancellationToken).ConfigureAwait(false);
-        if (registryData is null)
-        {
-            return;
-        }
-
-        var shardIdProvider = sourceScope.ServiceProvider.GetService<IShardIdProvider>();
-        var shardDistributionManager = sourceScope.ServiceProvider.GetService<IShardDistributionManager>();
-        var distributedOptions = sourceScope.ServiceProvider.GetService<DistributedCrdtOptions>();
-
-        var activeKeyPrefix = $"{options.SourceTypeAlias}:";
-        long discoveredCount = 0;
-
-        // Scan active and tombstoned documents matching SourceTypeAlias
-        foreach (var kvp in registryData.Documents)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var entry = kvp.Value;
-            if (!string.Equals(entry.TypeAlias, options.SourceTypeAlias, StringComparison.Ordinal))
+            var registryDoc = sourceScope.Orchestrator.TryGetLocalDocument<CrdtRegistryState>(Constants.SystemRegistryDocumentId);
+            if (registryDoc is null)
             {
-                if (!kvp.Key.StartsWith(activeKeyPrefix, StringComparison.Ordinal))
+                return;
+            }
+
+            var registryData = await registryDoc.GetDataAsync(cancellationToken).ConfigureAwait(false);
+            if (registryData is null)
+            {
+                return;
+            }
+
+            var shardIdProvider = sourceScope.ServiceProvider.GetService<IShardIdProvider>();
+            var shardDistributionManager = sourceScope.ServiceProvider.GetService<IShardDistributionManager>();
+            var distributedOptions = sourceScope.ServiceProvider.GetService<DistributedCrdtOptions>();
+
+            var activeKeyPrefix = $"{options.SourceTypeAlias}:";
+            long discoveredCount = 0;
+
+            // Scan active and tombstoned documents matching SourceTypeAlias
+            foreach (var kvp in registryData.Documents)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var entry = kvp.Value;
+                if (!string.Equals(entry.TypeAlias, options.SourceTypeAlias, StringComparison.Ordinal))
+                {
+                    if (!kvp.Key.StartsWith(activeKeyPrefix, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                }
+
+                var docId = !string.IsNullOrWhiteSpace(entry.DocumentId)
+                    ? entry.DocumentId
+                    : ExtractDocumentIdFromCompositeKey(kvp.Key, activeKeyPrefix);
+
+                if (string.IsNullOrWhiteSpace(docId) ||
+                    string.Equals(docId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
                 {
                     continue;
                 }
-            }
 
-            var docId = !string.IsNullOrWhiteSpace(entry.DocumentId)
-                ? entry.DocumentId
-                : ExtractDocumentIdFromCompositeKey(kvp.Key, activeKeyPrefix);
+                if (entry.IsDeleted)
+                {
+                    if (options.PropagateDocumentTombstones && !propagatedTombstonesSet.ContainsKey(docId))
+                    {
+                        EnqueueDirtyDocument(docId);
+                    }
 
-            if (string.IsNullOrWhiteSpace(docId) ||
-                string.Equals(docId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
-            {
-                continue;
-            }
+                    continue;
+                }
 
-            if (entry.IsDeleted)
-            {
-                if (options.PropagateDocumentTombstones && !propagatedTombstonesSet.ContainsKey(docId))
+                // If this document was previously tombstoned and later recreated, clear the tombstone tracking
+                propagatedTombstonesSet.TryRemove(docId, out _);
+
+                if (!await ShouldProcessBackfillDocumentAsync(
+                        docId,
+                        shardIdProvider,
+                        shardDistributionManager,
+                        distributedOptions,
+                        cancellationToken).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
+                discoveredCount++;
+
+                if (!backfilledDocumentsSet.ContainsKey(docId))
                 {
                     EnqueueDirtyDocument(docId);
-                }
 
-                continue;
-            }
-
-            // If this document was previously tombstoned and later recreated, clear the tombstone tracking
-            propagatedTombstonesSet.TryRemove(docId, out _);
-
-            if (!await ShouldProcessBackfillDocumentAsync(
-                    docId,
-                    shardIdProvider,
-                    shardDistributionManager,
-                    distributedOptions,
-                    cancellationToken).ConfigureAwait(false))
-            {
-                continue;
-            }
-
-            discoveredCount++;
-
-            if (isInitialBackfill || !backfilledDocumentsSet.ContainsKey(docId))
-            {
-                EnqueueDirtyDocument(docId);
-
-                if (options.BackfillBatchDelayMilliseconds > 0 && isInitialBackfill)
-                {
-                    await Task.Delay(TimeSpan.FromMilliseconds(options.BackfillBatchDelayMilliseconds), cancellationToken).ConfigureAwait(false);
+                    if (options.BackfillBatchDelayMilliseconds > 0 && isInitialBackfill && !Volatile.Read(ref initialBackfillCompleted))
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(options.BackfillBatchDelayMilliseconds), cancellationToken).ConfigureAwait(false);
+                    }
                 }
             }
+
+            Interlocked.Exchange(ref totalSourceDocumentsDiscovered, discoveredCount);
         }
-
-        Interlocked.Exchange(ref totalSourceDocumentsDiscovered, discoveredCount);
+        finally
+        {
+            registryScanLock.Release();
+        }
     }
 
     private async ValueTask<bool> ShouldProcessBackfillDocumentAsync(

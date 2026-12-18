@@ -101,9 +101,14 @@ public enum DocumentCommandType
     RebalanceShardRing,
 
     /// <summary>
-    /// Executes a high-priority reactive soft journal trim across the active scope shards.
+    /// Notifies registered orchestrator topology observers asynchronously on the orchestrator stripe after a fire-and-forget topology change.
     /// </summary>
-    TrimJournal,
+    NotifyTopologyChanged,
+
+    /// <summary>
+    /// Drains previously queued commands on the document's own stripe, flushes debounced patches, persists a checkpoint, and finalizes shard demotion.
+    /// </summary>
+    Demote,
 
     /// <summary>
     /// No-op barrier command used to wait until all previously queued commands in the pipeline have completed.
@@ -222,6 +227,56 @@ public sealed class PooledDocumentCommand : IValueTaskSource
     internal RegistryObserverTriggerMode RegistryTriggerMode { get; set; }
 
     /// <summary>
+    /// Gets or sets the zero-based nested command cascade depth inherited from the spawning stripe frame.
+    /// </summary>
+    internal int SpawnDepth { get; set; }
+
+    /// <summary>
+    /// Gets or sets the spawning worker stripe index, or <c>-1</c> when enqueued from an external caller.
+    /// </summary>
+    internal int ParentStripeIndex { get; set; } = -1;
+
+    /// <summary>
+    /// Gets or sets the parent command type when spawned from an active stripe frame.
+    /// </summary>
+    internal DocumentCommandType ParentCommandType { get; set; }
+
+    /// <summary>
+    /// Gets or sets the parent target document identifier when spawned from an active stripe frame.
+    /// </summary>
+    internal string? ParentDocumentId { get; set; }
+
+    /// <summary>
+    /// Gets or sets the parent target shard identifier when spawned from an active stripe frame.
+    /// </summary>
+    internal string? ParentShardId { get; set; }
+
+    /// <summary>
+    /// Gets or sets the parent scope replica identifier when spawned from an active stripe frame.
+    /// </summary>
+    internal string? ParentScopeReplicaId { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the parent frame was inside an observer callback when spawning this command.
+    /// </summary>
+    internal bool ParentWasInsideObserverCallback { get; set; }
+
+    /// <summary>
+    /// Gets or sets the multi-hop formatted ancestor lineage string (allocated lazily only for cascade depths of 2 or deeper).
+    /// </summary>
+    internal string? CommandLineage { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether this command acquired a bounded backpressure permit from a stripe queue's capacity limiter.
+    /// </summary>
+    internal bool AcquiredCapacityPermit { get; set; }
+
+    /// <summary>
+    /// Gets or sets the asynchronous finalizer callback invoked on the document's own stripe after a <see cref="DocumentCommandType.Demote"/> command flushes and checkpoints.
+    /// </summary>
+    internal Func<IDocumentCommandTarget, CancellationToken, ValueTask>? DemotionCallback { get; set; }
+
+    /// <summary>
     /// Gets or sets the cancellation token for the command.
     /// </summary>
     public CancellationToken CancellationToken { get; set; }
@@ -252,9 +307,10 @@ public sealed class PooledDocumentCommand : IValueTaskSource
             DocumentCommandType.ReconcileRegistryDelta => CrdtCommandPriority.High,
             DocumentCommandType.ReconcileRegistryCatalog => CrdtCommandPriority.High,
             DocumentCommandType.RebalanceShardRing => CrdtCommandPriority.High,
-            DocumentCommandType.TrimJournal => CrdtCommandPriority.High,
             DocumentCommandType.GetSnapshotData => CrdtCommandPriority.High,
             DocumentCommandType.Checkpoint => CrdtCommandPriority.High,
+            DocumentCommandType.NotifyTopologyChanged => CrdtCommandPriority.Normal,
+            DocumentCommandType.Demote => CrdtCommandPriority.Low,
             DocumentCommandType.FlushBarrier => CrdtCommandPriority.Low,
             DocumentCommandType.ApplyRemoteIntent => CrdtCommandPriority.Normal,
             DocumentCommandType.ApplyPatch => CrdtCommandPriority.Normal,
@@ -266,6 +322,51 @@ public sealed class PooledDocumentCommand : IValueTaskSource
             DocumentCommandType.ResetLocalState => CrdtCommandPriority.Low,
             _ => CrdtCommandPriority.Normal
         };
+    }
+
+    /// <summary>
+    /// Records the spawning stripe frame metadata onto this command, avoiding string allocations for depth-0 and depth-1 commands.
+    /// </summary>
+    /// <param name="parentFrame">The active execution frame spawning this command.</param>
+    /// <param name="nextSpawnDepth">The computed spawn depth for this child command.</param>
+    internal void RecordSpawnParent(in StripeExecutionFrame parentFrame, int nextSpawnDepth)
+    {
+        SpawnDepth = nextSpawnDepth;
+        ParentStripeIndex = parentFrame.StripeIndex;
+        ParentCommandType = parentFrame.CommandType;
+        ParentDocumentId = parentFrame.TargetDocumentId;
+        ParentShardId = parentFrame.TargetShardId;
+        ParentScopeReplicaId = parentFrame.ScopeReplicaId;
+        ParentWasInsideObserverCallback = parentFrame.IsInsideObserverCallback;
+        CommandLineage = nextSpawnDepth >= 2 ? parentFrame.FormatLineageChain() : null;
+    }
+
+    /// <summary>
+    /// Returns the formatted ancestor lineage string if this command was spawned from another stripe command, or <see langword="null"/> for root commands.
+    /// </summary>
+    /// <returns>The formatted parent lineage string, or <see langword="null"/> when <see cref="SpawnDepth"/> is zero.</returns>
+    internal string? GetEffectiveParentLineage()
+    {
+        if (SpawnDepth <= 0)
+        {
+            return null;
+        }
+
+        if (CommandLineage is not null)
+        {
+            return CommandLineage;
+        }
+
+        var singleParent = new StripeExecutionFrame(
+            StripeIndex: ParentStripeIndex,
+            SpawnDepth: 0,
+            CommandType: ParentCommandType,
+            TargetDocumentId: ParentDocumentId ?? string.Empty,
+            TargetShardId: ParentShardId ?? string.Empty,
+            IsInsideObserverCallback: ParentWasInsideObserverCallback,
+            ScopeReplicaId: ParentScopeReplicaId ?? string.Empty);
+
+        return singleParent.FormatSingleFrame();
     }
 
     /// <summary>
@@ -315,6 +416,16 @@ public sealed class PooledDocumentCommand : IValueTaskSource
         OldReplicaId = null;
         IsFireAndForget = false;
         RegistryTriggerMode = RegistryObserverTriggerMode.Default;
+        SpawnDepth = 0;
+        ParentStripeIndex = -1;
+        ParentCommandType = default;
+        ParentDocumentId = null;
+        ParentShardId = null;
+        ParentScopeReplicaId = null;
+        ParentWasInsideObserverCallback = false;
+        CommandLineage = null;
+        AcquiredCapacityPermit = false;
+        DemotionCallback = null;
         CancellationToken = default;
 
         ResultSnapshotData = null;

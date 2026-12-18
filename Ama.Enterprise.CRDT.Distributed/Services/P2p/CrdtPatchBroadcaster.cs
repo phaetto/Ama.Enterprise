@@ -63,31 +63,35 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
         this.perPeerSendTimeoutMs = options?.Value.RpcTimeoutMilliseconds is > 0 ? options.Value.RpcTimeoutMilliseconds : 5_000;
 
-        var capacity = options?.Value.ChannelCapacity is > 0 ? options.Value.ChannelCapacity : 32_768;
-        if (capacity > 0)
+        this.broadcastChannel = Channel.CreateUnbounded<OutboundPatchItem>(new UnboundedChannelOptions
         {
-            this.broadcastChannel = Channel.CreateBounded<OutboundPatchItem>(new BoundedChannelOptions(capacity)
-            {
-                SingleReader = true,
-                SingleWriter = false,
-                FullMode = BoundedChannelFullMode.Wait
-            });
-        }
-        else
-        {
-            this.broadcastChannel = Channel.CreateUnbounded<OutboundPatchItem>(new UnboundedChannelOptions
-            {
-                SingleReader = true,
-                SingleWriter = false
-            });
-        }
+            SingleReader = true,
+            SingleWriter = false
+        });
 
         this.meter = meterFactory?.Create("Ama.Enterprise.CRDT.Distributed.CrdtPatchBroadcaster") ?? new Meter("Ama.Enterprise.CRDT.Distributed.CrdtPatchBroadcaster");
         this.broadcastBytesCounter = this.meter.CreateCounter<long>("crdt.broadcaster.broadcast_bytes", "bytes", "Total bytes broadcasted for patches");
         this.patchesBroadcastedCounter = this.meter.CreateCounter<long>("crdt.broadcaster.patches_broadcasted", "patches", "Total patch payloads broadcasted");
         this.broadcastFailuresCounter = this.meter.CreateCounter<long>("crdt.broadcaster.broadcast_failures", "errors", "Total errors during patch broadcasting");
 
-        this.processingTask = Task.Run(ProcessBroadcastChannelAsync);
+        var restoreFlow = false;
+        try
+        {
+            if (!ExecutionContext.IsFlowSuppressed())
+            {
+                ExecutionContext.SuppressFlow();
+                restoreFlow = true;
+            }
+
+            this.processingTask = Task.Run(ProcessBroadcastChannelAsync);
+        }
+        finally
+        {
+            if (restoreFlow)
+            {
+                ExecutionContext.RestoreFlow();
+            }
+        }
     }
 
     /// <inheritdoc />

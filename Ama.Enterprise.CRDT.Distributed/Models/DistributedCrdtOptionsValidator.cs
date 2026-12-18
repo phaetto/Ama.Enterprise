@@ -257,6 +257,16 @@ public sealed class DistributedCrdtOptionsValidator : IValidateOptions<Distribut
             AddFailure(ref failures, "MaintenanceHardGcFragmentationPercent must be greater than or equal to MaintenanceSoftGcFragmentationPercent when both thresholds are enabled.");
         }
 
+        if (options.MaxCommandSpawnDepth <= 0)
+        {
+            AddFailure(ref failures, "MaxCommandSpawnDepth must be greater than zero.");
+        }
+
+        if (options.StripeWatchdogStallThresholdMilliseconds <= 0)
+        {
+            AddFailure(ref failures, "StripeWatchdogStallThresholdMilliseconds must be greater than zero.");
+        }
+
         return failures is { Count: > 0 }
             ? ValidateOptionsResult.Fail(failures)
             : ValidateOptionsResult.Success;

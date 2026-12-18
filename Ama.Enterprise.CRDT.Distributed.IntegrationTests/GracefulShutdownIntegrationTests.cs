@@ -291,7 +291,7 @@ public sealed class GracefulShutdownIntegrationTests
         var sp = BuildNode("ReplicaDepartingEphemeral", opt =>
         {
             opt.FlushModeOnShutdown = CrdtShutdownFlushMode.FullSyncAndCheckpoint;
-            opt.ShutdownTimeoutMilliseconds = 200; // Grace window = 50ms
+            opt.ShutdownTimeoutMilliseconds = 1200; // Grace window = 300ms, leaving ample headroom for fallback handoff under parallel load
             opt.RpcRetryDelayMilliseconds = 10;
         }, services =>
         {

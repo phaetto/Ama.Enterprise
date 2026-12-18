@@ -250,7 +250,7 @@ public sealed class AntiEntropyStateSyncIntegrationTests
             services.Configure<DistributedCrdtOptions>(opt =>
             {
                 opt.EnableSharding = true;
-                opt.TopologyStabilizationDelayMilliseconds = 250;
+                opt.TopologyStabilizationDelayMilliseconds = 600;
             });
             services.Replace(ServiceDescriptor.Singleton(mockSender.Object));
         });
@@ -284,8 +284,25 @@ public sealed class AntiEntropyStateSyncIntegrationTests
         phase1Messages.ShouldAllBe(x => x.Msg.IsTopologyAnnouncementOnly);
         phase1Messages.ShouldAllBe(x => x.Msg.State != null && x.Msg.State.ContainsKey(orchestrator.Registry.ShardId));
 
-        // Act 2 - Wait for the 250ms stabilization window to elapse
-        await Task.Delay(450);
+        // Act 2 - Wait deterministically for the 250ms stabilization window callback to complete under parallel test load
+        using (var stabCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        {
+            while (!stabCts.IsCancellationRequested)
+            {
+                int currentCount;
+                lock (capturedSends)
+                {
+                    currentCount = capturedSends.Count;
+                }
+
+                if (currentCount >= 4)
+                {
+                    break;
+                }
+
+                await Task.Delay(25, stabCts.Token);
+            }
+        }
 
         // Assert 2 - Stabilized window refreshes metadata-only topology announcements per joined peer without multi-peer full-sync fan-out
         List<(PeerId Peer, CrdtStateSyncMessage Msg)> phase2Messages;
@@ -557,7 +574,7 @@ public sealed class AntiEntropyStateSyncIntegrationTests
             services.Configure<DistributedCrdtOptions>(opt =>
             {
                 opt.ActiveSyncEnabled = true;
-                opt.ActiveSyncDebounceMilliseconds = 150;
+                opt.ActiveSyncDebounceMilliseconds = 500;
             });
             services.Replace(ServiceDescriptor.Singleton(mockP2p.Object));
         }, activeSync: true);
@@ -570,19 +587,38 @@ public sealed class AntiEntropyStateSyncIntegrationTests
         await orchestrator.InitializeAsync(CancellationToken.None);
         await orchestrator.CreateDocumentAsync("sync-doc-1", "sync-doc-1", CancellationToken.None);
 
-        // Wait for the registry creation debounce timer to flush and clear captured broadcasts
-        await Task.Delay(300);
+        // Flush the registry creation debounce buffer and background patch broadcaster before clearing captured broadcasts
+        await orchestrator.Registry.FlushAsync(CancellationToken.None);
+        foreach (var obs in scope.ServiceProvider.GetServices<IDocumentPatchObserver>())
+        {
+            await obs.FlushAsync(CancellationToken.None);
+        }
         capturedBroadcasts.Clear();
 
-        // Act - Apply 5 rapid mutations well within the 150ms debounce window
+        // Act - Apply 5 rapid mutations well within the 500ms debounce window
         for (int i = 0; i < 5; i++)
         {
             var intent = new MapSetIntent($"DebounceKey_{i}", $"Val_{i}");
             await orchestrator.ApplyIntentAsync<SyncTestState>("sync-doc-1", intent, nameof(SyncTestState.DataMap), CancellationToken.None);
         }
 
-        // Wait for the single debounced timer callback to fire
-        await Task.Delay(350);
+        // Wait deterministically for the single debounced timer callback to fire and drain through CrdtPatchBroadcaster
+        using (var debounceCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        {
+            while (!debounceCts.IsCancellationRequested)
+            {
+                var hasDocBroadcast = capturedBroadcasts
+                    .Select(b => serializer.DeserializeFromBytes<CrdtMessageWrapper>(b.ToArray()))
+                    .Any(w => w.DocumentId == "sync-doc-1" && w.MessageType == "CrdtPatch");
+
+                if (hasDocBroadcast)
+                {
+                    break;
+                }
+
+                await Task.Delay(25, debounceCts.Token);
+            }
+        }
 
         // Assert - All 5 operations were coalesced into a single CrdtPatch broadcast for sync-doc-1
         var docBroadcasts = capturedBroadcasts
@@ -1967,7 +2003,8 @@ public sealed class AntiEntropyStateSyncIntegrationTests
             .ToList();
         peerSentDocIds.ShouldNotContain("sync-doc-1");
 
-        // Act 2: Trim journals for both shards and send an incoming CrdtSync from a remote peer requesting both shards while "sync-doc-1" is still locked
+        // Act 2: Trim journals for registry and both data shards, then send an incoming CrdtSync requesting all shards while "sync-doc-1" is still locked
+        await scope.Storage.TrimAsync(orchestrator.Registry.ShardId, new Dictionary<string, long> { ["Replica1"] = 10 }, CancellationToken.None);
         await scope.Storage.TrimAsync("sync-doc-1", new Dictionary<string, long> { ["Replica1"] = 1 }, CancellationToken.None);
         await scope.Storage.TrimAsync("sync-doc-2", new Dictionary<string, long> { ["Replica1"] = 1 }, CancellationToken.None);
         capturedSends.Clear();

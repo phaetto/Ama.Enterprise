@@ -227,9 +227,27 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
             return;
         }
 
+        var trackedPeers = clusterStateTracker.GetTrackedPeerStates();
+        var hasAnyConnectedPeer = false;
+        for (int i = 0; i < trackedPeers.Count; i++)
+        {
+            var peer = trackedPeers[i];
+            if (!string.IsNullOrWhiteSpace(peer.ReplicaId) &&
+                !string.Equals(peer.ReplicaId, replicaContext.ReplicaId, StringComparison.Ordinal) &&
+                !string.IsNullOrWhiteSpace(peer.ActiveNetworkPeerId))
+            {
+                hasAnyConnectedPeer = true;
+                break;
+            }
+        }
+
+        if (!hasAnyConnectedPeer)
+        {
+            return;
+        }
+
         var registryShardId = orchestrator.Registry?.ShardId ?? Constants.SystemRegistryDocumentId;
         var recordedAny = false;
-        IReadOnlyList<TrackedClusterPeerStateDto>? trackedPeers = null;
 
         foreach (var rawShardId in shardIds)
         {
@@ -241,7 +259,6 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
 
             var pooledShardId = stringPool.GetOrAdd(rawShardId);
             recentlyPromotedShards[pooledShardId] = 1;
-            trackedPeers ??= clusterStateTracker.GetTrackedPeerStates();
             if (IsShardBehindAnyTrackedPeer(pooledShardId, preloadedLocalDvv: null, trackedPeers))
             {
                 pendingAdvisoryShards[pooledShardId] = 1;
@@ -249,7 +266,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
             }
         }
 
-        if (recordedAny || !recentlyPromotedShards.IsEmpty)
+        if (recordedAny)
         {
             TriggerBackgroundPullEvaluation(orchestrator);
         }
@@ -325,9 +342,17 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         var lease = new ShardPullLeaseState(shardId, ComputeNewLeaseExpirationTicks(isQueued: true));
         if (!activeShardLeases.TryAdd(shardId, lease))
         {
-            return false;
+            if (activeShardLeases.TryGetValue(shardId, out var existingLease))
+            {
+                EnsureStage2WorkersStarted();
+                var completedResult = await existingLease.CompletionTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+                return completedResult || !IsShardBehindAnyTrackedPeer(shardId);
+            }
+
+            return !IsShardBehindAnyTrackedPeer(shardId);
         }
 
+        var pulledResult = false;
         try
         {
             await pullConcurrencySemaphore.WaitAsync(ct).ConfigureAwait(false);
@@ -335,7 +360,8 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
             {
                 lease.IsExecuting = true;
                 lease.LeaseExpiresAtTicks = ComputeNewLeaseExpirationTicks(isQueued: false);
-                return await ExecuteSingleShardPullWithFailoverAsync(orchestrator, shardId, lease, ct).ConfigureAwait(false);
+                pulledResult = await ExecuteSingleShardPullWithFailoverAsync(orchestrator, shardId, lease, ct).ConfigureAwait(false);
+                return pulledResult;
             }
             finally
             {
@@ -346,6 +372,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         {
             lease.IsExecuting = false;
             activeShardLeases.TryRemove(new KeyValuePair<string, ShardPullLeaseState>(shardId, lease));
+            lease.CompletionTcs.TrySetResult(pulledResult);
         }
     }
 
@@ -486,6 +513,8 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
     {
         try
         {
+            var consecutiveBacklogDeferrals = 0;
+
             while (!cancellationToken.IsCancellationRequested && Volatile.Read(ref disposed) == 0)
             {
                 if (Interlocked.Exchange(ref evaluationRequested, 0) == 0)
@@ -493,10 +522,16 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                     break;
                 }
 
-                if (HasPendingInboundNetworkBacklog())
+                if (HasHeavyInboundNetworkBacklog() && consecutiveBacklogDeferrals < 4)
                 {
-                    break;
+                    consecutiveBacklogDeferrals++;
+                    Interlocked.Exchange(ref evaluationRequested, 1);
+                    var retryDelayMs = Math.Max(1, Math.Min(options.RpcRetryDelayMilliseconds > 0 ? options.RpcRetryDelayMilliseconds : options.SnapshotPullTimeoutMilliseconds, 50));
+                    await Task.Delay(TimeSpan.FromMilliseconds(retryDelayMs), cancellationToken).ConfigureAwait(false);
+                    continue;
                 }
+
+                consecutiveBacklogDeferrals = 0;
 
                 var orchestrator = Volatile.Read(ref lastKnownOrchestrator);
                 if (orchestrator == null || orchestrator.InitializationStage != OrchestratorInitializationStage.Initialized)
@@ -512,6 +547,10 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                 }
 
                 var trackedPeersSnapshot = clusterStateTracker.GetTrackedPeerStates();
+                if (trackedPeersSnapshot.Count == 0)
+                {
+                    break;
+                }
 
                 // Stage 1: Registry Bootstrap Pull (at most 1 active peer, blocks Stage 2 until catalog is reconciled)
                 var registryDoc = orchestrator.Registry;
@@ -523,6 +562,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                         var regLease = new ShardPullLeaseState(registryShardId, ComputeNewLeaseExpirationTicks(isQueued: true));
                         if (activeShardLeases.TryAdd(registryShardId, regLease))
                         {
+                            var regPulled = false;
                             Interlocked.Exchange(ref registryBootstrapActive, 1);
                             try
                             {
@@ -531,7 +571,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                                 {
                                     regLease.IsExecuting = true;
                                     regLease.LeaseExpiresAtTicks = ComputeNewLeaseExpirationTicks(isQueued: false);
-                                    await ExecuteSingleShardPullWithFailoverAsync(orchestrator, registryShardId, regLease, cancellationToken).ConfigureAwait(false);
+                                    regPulled = await ExecuteSingleShardPullWithFailoverAsync(orchestrator, registryShardId, regLease, cancellationToken).ConfigureAwait(false);
                                 }
                                 finally
                                 {
@@ -543,6 +583,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                                 regLease.IsExecuting = false;
                                 Interlocked.Exchange(ref registryBootstrapActive, 0);
                                 activeShardLeases.TryRemove(new KeyValuePair<string, ShardPullLeaseState>(registryShardId, regLease));
+                                regLease.CompletionTcs.TrySetResult(regPulled);
                             }
 
                             trackedPeersSnapshot = clusterStateTracker.GetTrackedPeerStates();
@@ -623,9 +664,11 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                 if (orchestrator == null)
                 {
                     activeShardLeases.TryRemove(new KeyValuePair<string, ShardPullLeaseState>(shardId, lease));
+                    lease.CompletionTcs.TrySetResult(false);
                     continue;
                 }
 
+                var pulled = false;
                 try
                 {
                     await pullConcurrencySemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -647,12 +690,13 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                                 recentlyPromotedShards.TryRemove(shardId, out _);
                             }
 
+                            pulled = true;
                             continue;
                         }
 
                         lease.IsExecuting = true;
                         lease.LeaseExpiresAtTicks = ComputeNewLeaseExpirationTicks(isQueued: false);
-                        await ExecuteSingleShardPullWithFailoverAsync(orchestrator, shardId, lease, cancellationToken).ConfigureAwait(false);
+                        pulled = await ExecuteSingleShardPullWithFailoverAsync(orchestrator, shardId, lease, cancellationToken).ConfigureAwait(false);
                     }
                     finally
                     {
@@ -663,6 +707,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                 {
                     lease.IsExecuting = false;
                     activeShardLeases.TryRemove(new KeyValuePair<string, ShardPullLeaseState>(shardId, lease));
+                    lease.CompletionTcs.TrySetResult(pulled);
                 }
             }
         }
@@ -781,6 +826,17 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                 continue;
             }
 
+            if (!ShouldPullShard(shardId, isRegistryShard: false, trackedPeers))
+            {
+                pendingAdvisoryShards.TryRemove(shardId, out _);
+                if (AnyTrackedPeerReportsShard(shardId, trackedPeers))
+                {
+                    recentlyPromotedShards.TryRemove(shardId, out _);
+                }
+
+                continue;
+            }
+
             if (!await distributionManager.IsShardLocalAsync(shardId, cancellationToken).ConfigureAwait(false))
             {
                 pendingAdvisoryShards.TryRemove(shardId, out _);
@@ -788,18 +844,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                 continue;
             }
 
-            if (ShouldPullShard(shardId, isRegistryShard: false, trackedPeers))
-            {
-                result.Add(shardId);
-            }
-            else
-            {
-                pendingAdvisoryShards.TryRemove(shardId, out _);
-                if (AnyTrackedPeerReportsShard(shardId, trackedPeers))
-                {
-                    recentlyPromotedShards.TryRemove(shardId, out _);
-                }
-            }
+            result.Add(shardId);
         }
 
         return result;
@@ -1112,17 +1157,12 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                 continue;
             }
 
-            // Final page reached: ensure shard DVV barrier completes even if the shard had 0 documents or an entry was tombstoned mid-pagination.
-            if (mergedCompositeKeys.Count == 0)
-            {
-                if (conservativeShardState != null && conservativeShardState.ContainsKey(shardId))
-                {
-                    versionVectorManager.MergeShardState(shardId, conservativeShardState);
-                }
-            }
-            else if (pinnedShardDocIds is { Count: > 1 } &&
-                     mergedCompositeKeys.Count < pinnedShardDocIds.Count &&
-                     conservativeShardState != null)
+            // Final page reached: always advance the shard DVV to the conservative floor across all pulled pages
+            // so multi-page pulls never leave the shard DVV empty if activity timeouts elapsed mid-pagination.
+            if (pinnedShardDocIds is { Count: > 1 } &&
+                mergedCompositeKeys.Count > 0 &&
+                mergedCompositeKeys.Count < pinnedShardDocIds.Count &&
+                conservativeShardState != null)
             {
                 for (int i = 0; i < pinnedShardDocIds.Count; i++)
                 {
@@ -1136,6 +1176,11 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                             (IReadOnlyList<string>)pinnedShardDocIds);
                     }
                 }
+            }
+
+            if (conservativeShardState != null && conservativeShardState.ContainsKey(shardId))
+            {
+                versionVectorManager.MergeShardState(shardId, conservativeShardState);
             }
 
             lease.RemainingEstimatedItems = 0;
@@ -1393,17 +1438,25 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         return hasAnyRegisteredPeer ? activePeersSet : null;
     }
 
-    private bool HasPendingInboundNetworkBacklog()
+    private bool HasHeavyInboundNetworkBacklog()
     {
         try
         {
+            var backlogThreshold = options.AntiEntropyBusyQueueThreshold > 0
+                ? options.AntiEntropyBusyQueueThreshold
+                : 100;
+            var totalPending = 0;
             var boundMeshIds = GetBoundMeshIds();
             foreach (var meshId in boundMeshIds)
             {
                 var inboundQueue = serviceProvider.GetKeyedService<IInboundMessageQueue<IMeshMessage>>(meshId);
-                if (inboundQueue is { PendingCount: > 0 })
+                if (inboundQueue is not null)
                 {
-                    return true;
+                    totalPending += inboundQueue.PendingCount;
+                    if (totalPending >= backlogThreshold)
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -1471,17 +1524,20 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         return Environment.TickCount64 + windowMs;
     }
 
-    private void PruneExpiredLeases()
-    {
-        var nowTicks = Environment.TickCount64;
-        foreach (var kvp in activeShardLeases)
+        private void PruneExpiredLeases()
         {
-            if (!kvp.Value.IsExecuting && nowTicks >= kvp.Value.LeaseExpiresAtTicks)
+            var nowTicks = Environment.TickCount64;
+            foreach (var kvp in activeShardLeases)
             {
-                activeShardLeases.TryRemove(kvp);
+                if (!kvp.Value.IsExecuting && nowTicks >= kvp.Value.LeaseExpiresAtTicks)
+                {
+                    if (activeShardLeases.TryRemove(kvp))
+                    {
+                        kvp.Value.CompletionTcs.TrySetResult(false);
+                    }
+                }
             }
         }
-    }
 
     private void IncrementPeerLeaseCount(string peerReplicaId)
     {
@@ -1643,6 +1699,8 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         }
 
         public string ShardId { get; }
+
+        public TaskCompletionSource<bool> CompletionTcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public string? AssignedPeerReplicaId
         {

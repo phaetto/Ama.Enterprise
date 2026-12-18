@@ -13,7 +13,6 @@ using Ama.CRDT.Services.Versioning;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
-using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Microsoft.Extensions.DependencyInjection;
@@ -25,14 +24,13 @@ using Microsoft.Extensions.Options;
 /// Ensures the active IJournalManager utilizes the shared registered storage backend implicitly.
 /// Intercepts operations to reactively enforce strict size-based trimming bounds seamlessly preventing IO blocks natively.
 /// </summary>
-internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDocumentCommandTarget, IDisposable
+internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposable
 {
     private readonly IDistributedCrdtStorage storage;
     private readonly IOptions<DistributedCrdtOptions> options;
     private readonly IServiceProvider serviceProvider;
     private readonly ILogger<StorageJournalForwarder> logger;
     private readonly CrdtTrimCoordinator trimCoordinator;
-    private readonly string scopeReplicaId;
     
     private readonly Meter meter;
     private readonly Counter<long> appendedOperationsCounter;
@@ -47,21 +45,6 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDocument
     private int activeHardTrims;
     private CancellationTokenSource? softTrimCts;
 
-    /// <inheritdoc />
-    string IDocumentCommandTarget.ScopeReplicaId => this.scopeReplicaId;
-
-    /// <inheritdoc />
-    string IDocumentCommandTarget.DocumentId => Constants.SystemRegistryDocumentId;
-
-    /// <inheritdoc />
-    string IDocumentCommandTarget.ShardId => Constants.SystemRegistryDocumentId;
-
-    /// <inheritdoc />
-    bool IDocumentCommandTarget.IsInitialized => true;
-
-    /// <inheritdoc />
-    ValueTask IDocumentCommandTarget.WaitForInitializationGateAsync() => ValueTask.CompletedTask;
-
     public StorageJournalForwarder(
         IDistributedCrdtStorage storage,
         IOptions<DistributedCrdtOptions> options,
@@ -75,12 +58,6 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDocument
         this.serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
         this.trimCoordinator = trimCoordinator ?? this.serviceProvider.GetService<CrdtTrimCoordinator>() ?? new CrdtTrimCoordinator();
-
-        var scopeContext = this.serviceProvider.GetService<CrdtScopeContext>();
-        var replicaContext = this.serviceProvider.GetService<ReplicaContext>();
-        this.scopeReplicaId = !string.IsNullOrWhiteSpace(scopeContext?.ReplicaId)
-            ? scopeContext.ReplicaId
-            : (replicaContext?.ReplicaId ?? "default-scope");
         
         this.meter = meterFactory?.Create("Ama.Enterprise.CRDT.Distributed.StorageJournalForwarder") ?? new Meter("Ama.Enterprise.CRDT.Distributed.StorageJournalForwarder");
         this.appendedOperationsCounter = this.meter.CreateCounter<long>("crdt.journal.forwarded_operations", "operations", "Total operations effectively forwarded towards explicit backend configurations naturally");
@@ -88,7 +65,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDocument
         this.trimFailuresCounter = this.meter.CreateCounter<long>("crdt.journal.aggressive_trim_failures", "failures", "Total failures encountered during reactive aggressive journal trims natively");
         this.backpressureBlocksCounter = this.meter.CreateCounter<long>("crdt.journal.backpressure_blocks", "blocks", "Total times the hard threshold applied natural backpressure yielding the active threads natively");
 
-        _ = Task.Run(async () =>
+        RunDetachedBackgroundTask(async () =>
         {
             try
             {
@@ -163,26 +140,23 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDocument
         if (shouldHardTrim)
         {
             this.backpressureBlocksCounter.Add(1);
-            await this.EnqueueAndWaitHardTrimCommandAsync(cancellationToken).ConfigureAwait(false);
+            await this.ExecuteHardTrimAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
     /// <summary>
-    /// Evaluates whether the hard journal threshold has been reached and enqueues a high-priority hard trim command to apply backpressure.
+    /// Evaluates whether the hard journal threshold is currently exceeded and awaits a coordinated hard trim
+    /// at the caller boundary without hopping across command stripes.
     /// </summary>
-    internal async Task WaitIfHardThresholdExceededAsync(int appendedCount, CancellationToken cancellationToken = default)
+    internal ValueTask WaitIfHardThresholdExceededAsync(CancellationToken cancellationToken = default)
     {
         var hardThreshold = this.options.Value.JournalHardTrimThreshold;
-        if (hardThreshold <= 0)
+        if (hardThreshold <= 0 || Volatile.Read(ref this.estimatedJournalCount) < hardThreshold)
         {
-            return;
+            return ValueTask.CompletedTask;
         }
 
-        if (Volatile.Read(ref this.estimatedJournalCount) >= hardThreshold)
-        {
-            this.backpressureBlocksCounter.Add(1);
-            await this.EnqueueAndWaitHardTrimCommandAsync(cancellationToken).ConfigureAwait(false);
-        }
+        return this.WaitForHardTrimSlowAsync(cancellationToken);
     }
 
     public IAsyncEnumerable<JournaledOperation> GetOperationsByRangeAsync(string shardId, string originReplicaId, long minShardClock, long maxShardClock, CancellationToken cancellationToken = default) 
@@ -191,28 +165,38 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDocument
     public IAsyncEnumerable<JournaledOperation> GetOperationsByDotsAsync(string shardId, string originReplicaId, IEnumerable<long> shardClocks, CancellationToken cancellationToken = default) 
         => this.storage.GetOperationsByDotsAsync(shardId, originReplicaId, shardClocks, cancellationToken);
 
-    /// <inheritdoc />
-    async Task IDocumentCommandTarget.ExecuteCommandInternalAsync(PooledDocumentCommand cmd)
-    {
-        ArgumentNullException.ThrowIfNull(cmd);
-
-        if (cmd.Type == DocumentCommandType.TrimJournal)
-        {
-            if (cmd.EffectivePriority == CrdtCommandPriority.High)
-            {
-                await this.ExecuteHardTrimCommandInternalAsync(cmd.CancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                await this.ExecuteSoftTrimCommandInternalAsync().ConfigureAwait(false);
-            }
-        }
-    }
-
     public void Dispose()
     {
         this.meter.Dispose();
         this.CancelSoftTrim();
+    }
+
+    private static void RunDetachedBackgroundTask(Func<Task> work)
+    {
+        var restoreFlow = false;
+        try
+        {
+            if (!ExecutionContext.IsFlowSuppressed())
+            {
+                ExecutionContext.SuppressFlow();
+                restoreFlow = true;
+            }
+
+            _ = Task.Run(work, CancellationToken.None);
+        }
+        finally
+        {
+            if (restoreFlow)
+            {
+                ExecutionContext.RestoreFlow();
+            }
+        }
+    }
+
+    private async ValueTask WaitForHardTrimSlowAsync(CancellationToken cancellationToken)
+    {
+        this.backpressureBlocksCounter.Add(1);
+        await this.ExecuteHardTrimAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private void EvaluateTriggersSync(int count)
@@ -221,7 +205,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDocument
         if (shouldHardTrim)
         {
             this.backpressureBlocksCounter.Add(1);
-            this.EnqueueAndWaitHardTrimCommandAsync(CancellationToken.None).GetAwaiter().GetResult();
+            RunDetachedBackgroundTask(() => this.ExecuteHardTrimAsync(CancellationToken.None));
         }
     }
 
@@ -287,34 +271,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDocument
         }
     }
 
-    private async Task EnqueueAndWaitHardTrimCommandAsync(CancellationToken cancellationToken)
-    {
-        this.CancelSoftTrim();
-
-        var stripePool = this.serviceProvider.GetService<IDocumentCommandStripePool>();
-        if (stripePool == null || stripePool.IsCurrentThreadProcessingTarget(this))
-        {
-            await this.ExecuteHardTrimCommandInternalAsync(cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        var cmd = stripePool.RentCommand();
-        cmd.Target = this;
-        cmd.Type = DocumentCommandType.TrimJournal;
-        cmd.PriorityOverride = CrdtCommandPriority.High;
-        cmd.CancellationToken = cancellationToken;
-
-        try
-        {
-            await stripePool.EnqueueAndWaitAsync(cmd, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            stripePool.ReturnCommand(cmd);
-        }
-    }
-
-    private async Task ExecuteHardTrimCommandInternalAsync(CancellationToken cancellationToken)
+    private async Task ExecuteHardTrimAsync(CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref this.activeHardTrims);
         try
@@ -400,38 +357,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDocument
     {
         var cts = new CancellationTokenSource();
         this.softTrimCts = cts;
-
-        var stripePool = this.serviceProvider.GetService<IDocumentCommandStripePool>();
-        if (stripePool != null)
-        {
-            var cmd = stripePool.RentCommand();
-            cmd.Target = this;
-            cmd.Type = DocumentCommandType.TrimJournal;
-            cmd.PriorityOverride = CrdtCommandPriority.Normal;
-            cmd.IsFireAndForget = true;
-            cmd.CancellationToken = CancellationToken.None;
-
-            if (stripePool.TryEnqueueFireAndForget(cmd))
-            {
-                return;
-            }
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await stripePool.EnqueueFireAndForgetAsync(cmd, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch
-                {
-                    stripePool.ReturnCommand(cmd);
-                    await this.ExecuteSoftTrimCommandInternalAsync().ConfigureAwait(false);
-                }
-            }, CancellationToken.None);
-            return;
-        }
-
-        _ = Task.Run(() => this.ExecuteSoftTrimCommandInternalAsync(), CancellationToken.None);
+        RunDetachedBackgroundTask(() => this.ExecuteSoftTrimCommandInternalAsync());
     }
 
     private async Task ExecuteSoftTrimCommandInternalAsync()

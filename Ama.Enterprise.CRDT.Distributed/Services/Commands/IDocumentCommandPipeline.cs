@@ -30,11 +30,38 @@ public interface IDocumentCommandPipeline
     bool IsCurrentThreadPipelineProcessor { get; }
 
     /// <summary>
+    /// Gets the active execution lineage frame when the current asynchronous control flow is running inside a worker stripe; otherwise, <see langword="null"/>.
+    /// </summary>
+    /// <example>
+    /// <code>
+    /// if (pipeline.CurrentExecutionFrame is { } frame)
+    /// {
+    ///     Console.WriteLine($"Active stripe {frame.StripeIndex}, spawn depth {frame.SpawnDepth}");
+    /// }
+    /// </code>
+    /// </example>
+    StripeExecutionFrame? CurrentExecutionFrame { get; }
+
+    /// <summary>
     /// Determines whether the current execution context is actively executing on the worker stripe assigned to the specified target's <c>(ScopeReplicaId, ShardId)</c>.
     /// </summary>
     /// <param name="target">The command target to check.</param>
     /// <returns><see langword="true"/> if the current thread owns the target's shard stripe; otherwise, <see langword="false"/>.</returns>
     bool IsCurrentThreadProcessingTarget(IDocumentCommandTarget target);
+
+    /// <summary>
+    /// Enters a tracked observer callback execution scope that marks <see cref="StripeExecutionFrame.IsInsideObserverCallback"/> as <see langword="true"/>
+    /// for the duration of the observer notification and forbids synchronous acknowledged pipeline re-entry.
+    /// </summary>
+    /// <param name="sourceTarget">The optional command target emitting the observer notification.</param>
+    /// <returns>A disposable <see cref="ObserverCallbackScope"/> that restores the previous execution frame upon disposal.</returns>
+    /// <example>
+    /// <code>
+    /// using var observerScope = pipeline.EnterObserverCallbackScope(documentTarget);
+    /// await observer.OnStateChangedAsync(documentId, cancellationToken);
+    /// </code>
+    /// </example>
+    ObserverCallbackScope EnterObserverCallbackScope(IDocumentCommandTarget? sourceTarget = null);
 
     /// <summary>
     /// Gets the number of commands currently queued or actively executing in the shared document pipeline.
@@ -67,7 +94,16 @@ public interface IDocumentCommandPipeline
     /// <param name="command">The configured command to execute.</param>
     /// <param name="cancellationToken">A cancellation token to cancel the operation.</param>
     /// <returns>A value task that completes when the command has been processed.</returns>
+    [ForbidFromStripeContext]
     ValueTask EnqueueAndWaitAsync(PooledDocumentCommand command, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Attempts to synchronously enqueue a fire-and-forget command onto its target's assigned shard stripe without awaiting execution.
+    /// The pipeline automatically returns the command to the pool after processing.
+    /// </summary>
+    /// <param name="command">The configured command to enqueue.</param>
+    /// <returns><see langword="true"/> if the command was immediately enqueued; otherwise, <see langword="false"/>.</returns>
+    bool TryEnqueueFireAndForget(PooledDocumentCommand command);
 
     /// <summary>
     /// Enqueues a fire-and-forget command to the shared processing channel without awaiting its execution.
@@ -83,5 +119,6 @@ public interface IDocumentCommandPipeline
     /// </summary>
     /// <param name="cancellationToken">A cancellation token to cancel the flush wait.</param>
     /// <returns>A task that completes when all commands queued prior to this call have been processed.</returns>
+    [ForbidFromStripeContext]
     Task FlushAsync(CancellationToken cancellationToken = default);
 }

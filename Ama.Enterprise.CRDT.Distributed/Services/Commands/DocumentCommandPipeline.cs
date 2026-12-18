@@ -20,10 +20,19 @@ public sealed class DocumentCommandPipeline : IDocumentCommandPipeline, IDisposa
     public bool IsCurrentThreadPipelineProcessor => stripePool.IsCurrentThreadStripeProcessor;
 
     /// <inheritdoc />
+    public StripeExecutionFrame? CurrentExecutionFrame => stripePool.CurrentExecutionFrame;
+
+    /// <inheritdoc />
     public bool IsCurrentThreadProcessingTarget(IDocumentCommandTarget target)
     {
         ArgumentNullException.ThrowIfNull(target);
         return stripePool.IsCurrentThreadProcessingTarget(target);
+    }
+
+    /// <inheritdoc />
+    public ObserverCallbackScope EnterObserverCallbackScope(IDocumentCommandTarget? sourceTarget = null)
+    {
+        return stripePool.EnterObserverCallbackScope(sourceTarget);
     }
 
     /// <inheritdoc />
@@ -49,6 +58,7 @@ public sealed class DocumentCommandPipeline : IDocumentCommandPipeline, IDisposa
     public void ReturnCommand(PooledDocumentCommand command) => stripePool.ReturnCommand(command);
 
     /// <inheritdoc />
+    [ForbidFromStripeContext]
     public async ValueTask EnqueueAndWaitAsync(PooledDocumentCommand command, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(command);
@@ -65,6 +75,13 @@ public sealed class DocumentCommandPipeline : IDocumentCommandPipeline, IDisposa
     }
 
     /// <inheritdoc />
+    public bool TryEnqueueFireAndForget(PooledDocumentCommand command)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        return stripePool.TryEnqueueFireAndForget(command);
+    }
+
+    /// <inheritdoc />
     public ValueTask EnqueueFireAndForgetAsync(PooledDocumentCommand command, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(command);
@@ -72,6 +89,7 @@ public sealed class DocumentCommandPipeline : IDocumentCommandPipeline, IDisposa
     }
 
     /// <inheritdoc />
+    [ForbidFromStripeContext]
     public Task FlushAsync(CancellationToken cancellationToken = default)
     {
         if (isDisposed)

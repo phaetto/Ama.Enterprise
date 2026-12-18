@@ -778,7 +778,14 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             {
                 for (int i = 0; i < unmappedPeers.Count; i++)
                 {
-                    await DispatchTopologyAnnouncementAsync(orchestrator, unmappedPeers[i], cancellationToken).ConfigureAwait(false);
+                    if (options.EnableSharding)
+                    {
+                        await DispatchTopologyAnnouncementAsync(orchestrator, unmappedPeers[i], cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await DispatchAntiEntropyStateAsync(orchestrator, unmappedPeers[i], allowedShards, cancellationToken).ConfigureAwait(false);
+                    }
                 }
             }
 

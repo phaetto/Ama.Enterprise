@@ -301,7 +301,7 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
         {
         }
 
-        _ = ExecuteStabilizedDataSyncAsync(delayMs, currentCts);
+        StartDetachedStabilizedDataSync(delayMs, currentCts);
     }
 
     private void RescheduleStabilizedDataSyncIfCurrent(int delayMs, CancellationTokenSource completedCts)
@@ -336,7 +336,29 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
         {
         }
 
-        _ = ExecuteStabilizedDataSyncAsync(delayMs, nextCts);
+        StartDetachedStabilizedDataSync(delayMs, nextCts);
+    }
+
+    private void StartDetachedStabilizedDataSync(int delayMs, CancellationTokenSource cts)
+    {
+        var restoreFlow = false;
+        try
+        {
+            if (!ExecutionContext.IsFlowSuppressed())
+            {
+                ExecutionContext.SuppressFlow();
+                restoreFlow = true;
+            }
+
+            _ = ExecuteStabilizedDataSyncAsync(delayMs, cts);
+        }
+        finally
+        {
+            if (restoreFlow)
+            {
+                ExecutionContext.RestoreFlow();
+            }
+        }
     }
 
     private async Task ExecuteStabilizedDataSyncAsync(int delayMs, CancellationTokenSource currentCts)

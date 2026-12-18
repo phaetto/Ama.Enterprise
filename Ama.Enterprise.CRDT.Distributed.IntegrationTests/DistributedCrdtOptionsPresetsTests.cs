@@ -236,6 +236,52 @@ public sealed class DistributedCrdtOptionsPresetsTests
             options.MaxServingConcurrentSnapshotPulls = -8;
             options.ValidateConfiguration();
         });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.MaxCommandSpawnDepth = 0;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.MaxCommandSpawnDepth = -3;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.StripeWatchdogStallThresholdMilliseconds = 0;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.StripeWatchdogStallThresholdMilliseconds = -250;
+            options.ValidateConfiguration();
+        });
+    }
+
+    [Fact]
+    public void StripePipelineGuardrailOptions_DefaultValues_ShouldMatchBuildConfigurationAndPassValidation()
+    {
+        var defaults = new DistributedCrdtOptions().ValidateConfiguration();
+
+        defaults.MaxCommandSpawnDepth.ShouldBe(8);
+        defaults.StripeWatchdogStallThresholdMilliseconds.ShouldBe(5_000);
+#if DEBUG
+        defaults.ThrowOnCrossStripeSynchronousWait.ShouldBeTrue();
+        defaults.ThrowOnMaxCommandSpawnDepthExceeded.ShouldBeTrue();
+        defaults.EnableStripeWatchdog.ShouldBeTrue();
+#else
+        defaults.ThrowOnCrossStripeSynchronousWait.ShouldBeFalse();
+        defaults.ThrowOnMaxCommandSpawnDepthExceeded.ShouldBeFalse();
+        defaults.EnableStripeWatchdog.ShouldBeFalse();
+#endif
     }
 
     [Fact]

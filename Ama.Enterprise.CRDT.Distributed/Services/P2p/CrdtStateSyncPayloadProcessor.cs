@@ -139,7 +139,7 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
             (!string.Equals(previousReplicaForSender, syncMsg.ReplicaId, StringComparison.Ordinal) ||
              !string.Equals(previousPeerForReplica, senderIdStr, StringComparison.Ordinal));
         var needsBidirectionalIdentityReply = isNewOrChangedPeerMapping || syncMsg.RequestIdentityReply;
-        var bypassIdentityReplyEchoSuppression = syncMsg.RequestIdentityReply && !isNewOrChangedPeerMapping;
+        var bypassIdentityReplyEchoSuppression = syncMsg.RequestIdentityReply;
 
         scope.ClusterTracker.UpdatePeerState(syncMsg.ReplicaId, senderIdStr, syncMsg.State);
         if (syncMsg.AvailableHandoffState is { Count: > 0 })

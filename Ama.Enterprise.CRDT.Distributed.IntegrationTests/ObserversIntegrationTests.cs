@@ -336,13 +336,17 @@ public sealed class ObserversIntegrationTests
         AssertAndClearSingleNotification(recordingObserver.Notifications, "doc-all-paths");
 
         // Path 6a: MergeSnapshotAsync (Acknowledged)
-        var snapApplied = await applicator.ApplyPatchAsync(remoteTemplateDoc, new CrdtPatch([remoteOp1]));
-        var snapshotBytes = serializer.SerializeToBytes(snapApplied.Document);
-        await doc2.MergeSnapshotAsync(snapshotBytes, new ShardVersionVectorMap(), IntentDeliveryMode.Acknowledged, CancellationToken.None);
+        var snapOpAck = generatedOp1 with { Id = Guid.NewGuid(), ReplicaId = "SnapshotPeer", Clock = 1, ShardId = "default", ShardClock = 1 };
+        var snapAppliedAck = await applicator.ApplyPatchAsync(remoteTemplateDoc, new CrdtPatch([snapOpAck]));
+        var snapshotBytesAck = serializer.SerializeToBytes(snapAppliedAck.Document);
+        await doc2.MergeSnapshotAsync(snapshotBytesAck, new ShardVersionVectorMap(), IntentDeliveryMode.Acknowledged, CancellationToken.None);
         AssertAndClearSingleNotification(recordingObserver.Notifications, "doc-all-paths");
 
         // Path 6b: MergeSnapshotAsync (FireAndForget)
-        await doc2.MergeSnapshotAsync(snapshotBytes, new ShardVersionVectorMap(), IntentDeliveryMode.FireAndForget, CancellationToken.None);
+        var snapOpFf = generatedOp2 with { Id = Guid.NewGuid(), ReplicaId = "SnapshotPeer", Clock = 2, ShardId = "default", ShardClock = 2 };
+        var snapAppliedFf = await applicator.ApplyPatchAsync(snapAppliedAck.Document, new CrdtPatch([snapOpFf]));
+        var snapshotBytesFf = serializer.SerializeToBytes(snapAppliedFf.Document);
+        await doc2.MergeSnapshotAsync(snapshotBytesFf, new ShardVersionVectorMap(), IntentDeliveryMode.FireAndForget, CancellationToken.None);
         await WaitForNotificationAsync(recordingObserver.Notifications, "doc-all-paths");
 
         // Path 7a: EvictReplicaAsync (Acknowledged)

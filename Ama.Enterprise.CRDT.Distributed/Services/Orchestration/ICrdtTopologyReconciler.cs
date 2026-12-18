@@ -36,6 +36,7 @@ public interface ICrdtTopologyReconciler
     /// var epoch = reconciler.CaptureCurrentEpoch(orchestrator.Registry);
     /// </code>
     /// </example>
+    [StripeExecutionContext]
     RingTopologyEpochDto CaptureCurrentEpoch(IDistributedCrdtDocument<CrdtRegistryState>? registry);
 
     /// <summary>
@@ -48,6 +49,7 @@ public interface ICrdtTopologyReconciler
     /// bool needsRebalance = reconciler.IsRingRebalanceRequired(orchestrator.Registry);
     /// </code>
     /// </example>
+    [StripeExecutionContext]
     bool IsRingRebalanceRequired(IDistributedCrdtDocument<CrdtRegistryState>? registry);
 
     /// <summary>
@@ -60,6 +62,7 @@ public interface ICrdtTopologyReconciler
     /// bool needsCatalogDiff = reconciler.IsCatalogDiffRequired(orchestrator.Registry);
     /// </code>
     /// </example>
+    [StripeExecutionContext]
     bool IsCatalogDiffRequired(IDistributedCrdtDocument<CrdtRegistryState>? registry);
 
     /// <summary>
@@ -82,6 +85,7 @@ public interface ICrdtTopologyReconciler
     ///     cancellationToken);
     /// </code>
     /// </example>
+    [StripeExecutionContext]
     Task<CrdtTopologyReconcileOutcomeDto> ReconcileRegistryDeltaAsync(
         IDistributedCrdtDocument<CrdtRegistryState> registry,
         ConcurrentQueue<string> pendingDeltaKeys,
@@ -111,6 +115,7 @@ public interface ICrdtTopologyReconciler
     ///     cancellationToken);
     /// </code>
     /// </example>
+    [StripeExecutionContext]
     Task<CrdtTopologyReconcileOutcomeDto> ReconcileRegistryCatalogDiffAsync(
         IDistributedCrdtDocument<CrdtRegistryState> registry,
         ConcurrentQueue<string> pendingDeltaKeys,
@@ -143,6 +148,7 @@ public interface ICrdtTopologyReconciler
     ///     cancellationToken);
     /// </code>
     /// </example>
+    [StripeExecutionContext]
     Task<CrdtTopologyReconcileOutcomeDto> RebalanceShardRingAsync(
         IDistributedCrdtDocument<CrdtRegistryState> registry,
         ConcurrentQueue<string> pendingDeltaKeys,
@@ -163,8 +169,57 @@ public interface ICrdtTopologyReconciler
     /// reconciler.TryMarkCatalogSynchronized(orchestrator.Registry, pendingKeys, registryVersion);
     /// </code>
     /// </example>
+    [StripeExecutionContext]
     void TryMarkCatalogSynchronized(
         IDistributedCrdtDocument<CrdtRegistryState>? registry,
         ConcurrentQueue<string> pendingDeltaKeys,
         long observedRegistryVersion);
+
+    /// <summary>
+    /// Atomically attempts to reclaim an in-flight demoting document instance back into active ownership when a shard ring flap
+    /// returns the shard to local ownership before the document's stripe has finalized disposal.
+    /// </summary>
+    /// <param name="compositeKey">The composite registry key (<c>typeAlias:documentId</c>) to reclaim.</param>
+    /// <param name="document">When this method returns <see langword="true"/>, contains the live reclaimed document instance.</param>
+    /// <returns><see langword="true"/> if an in-flight demoting document was reclaimed; otherwise, <see langword="false"/>.</returns>
+    /// <example>
+    /// <code>
+    /// if (reconciler.TryReclaimInFlightDemotedDocument("task:doc-1", out var liveDoc))
+    /// {
+    ///     activeDocuments.TryAdd("task:doc-1", liveDoc!);
+    /// }
+    /// </code>
+    /// </example>
+    [StripeExecutionContext]
+    bool TryReclaimInFlightDemotedDocument(string compositeKey, out IDistributedCrdtDocument? document);
+
+    /// <summary>
+    /// Waits from outside any active command stripe worker until all scheduled document demotions have finished draining,
+    /// persisting local checkpoints, recording handoff metadata, and disposing.
+    /// </summary>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task that completes once all currently scheduled demotions have finalized.</returns>
+    /// <example>
+    /// <code>
+    /// await reconciler.WaitForPendingDemotionsAsync(cancellationToken);
+    /// </code>
+    /// </example>
+    [ForbidFromStripeContext]
+    Task WaitForPendingDemotionsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Waits from outside any active command stripe worker if the specified document currently has an in-flight demotion
+    /// draining and checkpointing on its stripe, ensuring storage reads observe the latest persisted checkpoint.
+    /// </summary>
+    /// <param name="documentId">The document identifier.</param>
+    /// <param name="typeAlias">The optional document type alias.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task that completes once any matching in-flight demotion has finished checkpointing.</returns>
+    /// <example>
+    /// <code>
+    /// await reconciler.WaitForDocumentDemotionIfPendingAsync("doc-1", "fleet", cancellationToken);
+    /// </code>
+    /// </example>
+    [ForbidFromStripeContext]
+    Task WaitForDocumentDemotionIfPendingAsync(string documentId, string? typeAlias = null, CancellationToken cancellationToken = default);
 }

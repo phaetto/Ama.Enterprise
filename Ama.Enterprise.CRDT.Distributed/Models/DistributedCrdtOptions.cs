@@ -369,4 +369,51 @@ public sealed class DistributedCrdtOptions
     /// Defaults to true.
     /// </summary>
     public bool MaintenanceCompactLohOnHardGc { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the command stripe pool fails fast with an <see cref="System.InvalidOperationException"/>
+    /// whenever an active stripe worker synchronously awaits a command targeting a different worker stripe,
+    /// an observer callback synchronously awaits an acknowledged pipeline command, or either invokes a cross-stripe flush barrier.
+    /// Defaults to <see langword="true"/> in <c>DEBUG</c> builds and <see langword="false"/> in <c>RELEASE</c> builds.
+    /// </summary>
+#if DEBUG
+    public bool ThrowOnCrossStripeSynchronousWait { get; set; } = true;
+#else
+    public bool ThrowOnCrossStripeSynchronousWait { get; set; } = false;
+#endif
+
+    /// <summary>
+    /// Gets or sets the maximum allowed nested command cascade spawn depth before a runaway command loop diagnostic is triggered.
+    /// Defaults to 8. Must be greater than 0.
+    /// </summary>
+    public int MaxCommandSpawnDepth { get; set; } = 8;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether exceeding <see cref="MaxCommandSpawnDepth"/> throws an <see cref="System.InvalidOperationException"/>
+    /// in addition to logging a critical lineage diagnostic.
+    /// Defaults to <see langword="true"/> in <c>DEBUG</c> builds and <see langword="false"/> in <c>RELEASE</c> builds.
+    /// </summary>
+#if DEBUG
+    public bool ThrowOnMaxCommandSpawnDepthExceeded { get; set; } = true;
+#else
+    public bool ThrowOnMaxCommandSpawnDepthExceeded { get; set; } = false;
+#endif
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the lightweight background stripe deadlock watchdog timer is enabled
+    /// to inspect worker stripes stalled on a single command while stripe queues are non-empty.
+    /// Defaults to <see langword="true"/> in <c>DEBUG</c> builds and <see langword="false"/> in <c>RELEASE</c> builds.
+    /// </summary>
+#if DEBUG
+    public bool EnableStripeWatchdog { get; set; } = true;
+#else
+    public bool EnableStripeWatchdog { get; set; } = false;
+#endif
+
+    /// <summary>
+    /// Gets or sets the duration in milliseconds after which an actively executing stripe command is reported by the watchdog
+    /// when stripe queues are non-empty.
+    /// Defaults to 5,000 milliseconds (5 seconds). Must be greater than 0.
+    /// </summary>
+    public int StripeWatchdogStallThresholdMilliseconds { get; set; } = 5_000;
 }

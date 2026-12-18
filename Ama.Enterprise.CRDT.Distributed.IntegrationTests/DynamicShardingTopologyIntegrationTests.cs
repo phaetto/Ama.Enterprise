@@ -318,21 +318,33 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
             }
         })).ToArray();
 
-        // Let baseline load run on the 2-node cluster
-        await Task.Delay(100);
+        // Let baseline load run on the 2-node cluster until deterministic read/write progress is observed
+        await WaitForWorkloadProgressAsync(
+            () => Volatile.Read(ref totalWrites) >= 8 && Volatile.Read(ref totalReads) >= 4,
+            TimeSpan.FromSeconds(10));
 
         // Act - Dynamically add Replica-3 and Replica-4 while writes and reads are actively in-flight
         var node3 = await CreateAndStartNodeAsync("Replica-3", replicationFactor: 2);
         await fabric.JoinNodeAsync(node3);
         await SyncAllNodesAsync(fabric);
 
-        await Task.Delay(100);
+        var writesAfterNode3Join = Volatile.Read(ref totalWrites);
+        var readsAfterNode3Join = Volatile.Read(ref totalReads);
+        await WaitForWorkloadProgressAsync(
+            () => Volatile.Read(ref totalWrites) >= Math.Max(16, writesAfterNode3Join + 6) &&
+                  Volatile.Read(ref totalReads) >= Math.Max(8, readsAfterNode3Join + 3),
+            TimeSpan.FromSeconds(10));
 
         var node4 = await CreateAndStartNodeAsync("Replica-4", replicationFactor: 2);
         await fabric.JoinNodeAsync(node4);
         await SyncAllNodesAsync(fabric);
 
-        await Task.Delay(100);
+        var writesAfterNode4Join = Volatile.Read(ref totalWrites);
+        var readsAfterNode4Join = Volatile.Read(ref totalReads);
+        await WaitForWorkloadProgressAsync(
+            () => Volatile.Read(ref totalWrites) >= Math.Max(24, writesAfterNode4Join + 6) &&
+                  Volatile.Read(ref totalReads) >= Math.Max(12, readsAfterNode4Join + 3),
+            TimeSpan.FromSeconds(10));
 
         await workloadCts.CancelAsync();
         await Task.WhenAll(writerTasks);
@@ -462,17 +474,26 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
                 await Task.Delay(8);
             }
         });
-        await Task.Delay(500);
+
+        await WaitForWorkloadProgressAsync(
+            () => Volatile.Read(ref totalWrites) >= 10,
+            TimeSpan.FromSeconds(10));
 
         // Act Phase 1: Abruptly blackhole Replica-4's network while it is still listed as Active in IPeerRegistry.
         // Requests targeting shards where Replica-4 was primary must automatically fail over to the secondary replica.
         fabric.IsolateNodeNetwork(node4);
-        await Task.Delay(500);
+        var writesAtBlackhole = Volatile.Read(ref totalWrites);
+        await WaitForWorkloadProgressAsync(
+            () => Volatile.Read(ref totalWrites) >= writesAtBlackhole + 8,
+            TimeSpan.FromSeconds(10));
 
         // Act Phase 2: Failure detector marks Replica-4 departed so the consistent hash ring rebalances to [Replica-1, Replica-2, Replica-3].
         await fabric.DepartNodeAsync(node4);
         await SyncAllNodesAsync(fabric);
-        await Task.Delay(500);
+        var writesAfterRebalance = Volatile.Read(ref totalWrites);
+        await WaitForWorkloadProgressAsync(
+            () => Volatile.Read(ref totalWrites) >= Math.Max(25, writesAfterRebalance + 8),
+            TimeSpan.FromSeconds(10));
 
         await workloadCts.CancelAsync();
         await Task.WhenAll(writerTasks);
@@ -950,8 +971,8 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
             opt.CheckpointIntervalSeconds = 3600;
             opt.MaintenanceIntervalSeconds = 3600;
             opt.PeerEvictionTtlSeconds = 0;
-            opt.RpcTimeoutMilliseconds = 1500;
-            opt.RpcMaxRetries = 3;
+            opt.RpcTimeoutMilliseconds = 400;
+            opt.RpcMaxRetries = 4;
             opt.RpcRetryDelayMilliseconds = 20;
             opt.SnapshotPullTimeoutMilliseconds = 3000;
             opt.EnableGracefulShutdown = false;
@@ -1045,8 +1066,8 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
         services.AddSingleton(new P2pMeshMetadata(MeshId));
 
         var sp = services.BuildServiceProvider();
-        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
-        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
+        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
+        await initService.StartAsync(CancellationToken.None);
         return sp;
     }
 
@@ -1086,6 +1107,15 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
             }
 
             await fabric.DrainNetworkAndPullsAsync();
+        }
+    }
+
+    private static async Task WaitForWorkloadProgressAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        using var cts = new CancellationTokenSource(timeout);
+        while (!condition())
+        {
+            await Task.Delay(20, cts.Token);
         }
     }
 

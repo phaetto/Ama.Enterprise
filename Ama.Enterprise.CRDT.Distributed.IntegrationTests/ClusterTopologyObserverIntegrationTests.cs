@@ -502,7 +502,7 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
             "Backlog-Replica-1",
             replicationFactor: 2,
             enableSharding: true,
-            stabilizationDelayMs: 350,
+            stabilizationDelayMs: 500,
             configureExtra: services =>
             {
                 services.AddKeyedSingleton<IInboundMessageQueue<IMeshMessage>>(MeshId, inboundQueue1);
@@ -543,19 +543,23 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         await inboundQueue1.WriteAsync(heldMsg, CancellationToken.None);
         inboundQueue1.PendingCount.ShouldBe(1);
 
-        // Register peers (Node 1 has 350ms stabilization delay; Node 2 has 30000ms so only Node 1's stabilized timer drives data sync)
+        // Register peers (Node 1 has 500ms stabilization delay; Node 2 has 30000ms so only Node 1's stabilized timer drives data sync)
         await node2.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(node1.PeerId, new TcpPeerEndpoint("127.0.0.1", 9501)), PeerStatus.Active, CancellationToken.None);
         await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(node2.PeerId, new TcpPeerEndpoint("127.0.0.1", 9502)), PeerStatus.Active, CancellationToken.None);
         await fabric.DrainNetworkAsync();
 
-        // Wait 430ms (past the first 350ms tick, well within the 5 * 350ms = 1750ms max deferral cap)
-        await Task.Delay(430);
+        // Wait 600ms (past the first 500ms tick, well within the 5 * 500ms = 2500ms max deferral cap)
+        await Task.Delay(600);
         await fabric.DrainNetworkAsync();
 
-        // Verify Node 1 deferred the full data shard sync while backlog was active (only the initial topology announcement sent so far from Node 1)
-        var fullSyncsFromNode1WhileBacklogged = fabric.RecordedMessages
+        // Verify Node 1 deferred the full data shard sync while backlog was active (only metadata-only topology announcements sent so far from Node 1)
+        var fullDataSyncsFromNode1WhileBacklogged = fabric.RecordedMessages
+            .Count(m => m.Sender == node1.PeerId && m.MessageType == "CrdtSync" && !m.IsTopologyAnnouncementOnly);
+        fullDataSyncsFromNode1WhileBacklogged.ShouldBe(0);
+
+        var syncCountWhileBacklogged = fabric.RecordedMessages
             .Count(m => m.Sender == node1.PeerId && m.MessageType == "CrdtSync");
-        fullSyncsFromNode1WhileBacklogged.ShouldBe(1);
+        syncCountWhileBacklogged.ShouldBeGreaterThanOrEqualTo(1);
 
         var docWhileBacklogged = node1.Orchestrator.TryGetLocalDocument<TopologyObserverDocState>("backlog-doc-1");
         if (docWhileBacklogged != null)
@@ -584,7 +588,7 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
             await fabric.DrainNetworkAsync();
             var syncCount = fabric.RecordedMessages.Count(m => m.Sender == node1.PeerId && m.MessageType == "CrdtSync");
             var localDoc = node1.Orchestrator.TryGetLocalDocument<TopologyObserverDocState>("backlog-doc-1");
-            if (syncCount > fullSyncsFromNode1WhileBacklogged &&
+            if (syncCount > syncCountWhileBacklogged &&
                 localDoc != null &&
                 localDoc.ReadData().DataMap.TryGetValue("K1", out var val) &&
                 val == "RecoveredAfterBacklog")
@@ -598,8 +602,8 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         await node1.Orchestrator.FlushAsync(CancellationToken.None);
         var convergedData = await node1.Orchestrator.GetDocumentDataAsync<TopologyObserverDocState>("backlog-doc-1", CancellationToken.None);
         convergedData.DataMap.ShouldContainKeyAndValue("K1", "RecoveredAfterBacklog");
-        fabric.RecordedMessages.Count(m => m.Sender == node1.PeerId && m.MessageType == "CrdtSync")
-            .ShouldBeGreaterThan(fullSyncsFromNode1WhileBacklogged);
+        fabric.RecordedMessages.Count(m => m.Sender == node1.PeerId && m.MessageType == "CrdtSync" && !m.IsTopologyAnnouncementOnly)
+            .ShouldBeGreaterThanOrEqualTo(1);
     }
 
     [IntegrationFact]
@@ -1288,6 +1292,15 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
             ConcurrentQueue<string> pendingDeltaKeys,
             long observedRegistryVersion)
             => inner.TryMarkCatalogSynchronized(registry, pendingDeltaKeys, observedRegistryVersion);
+
+        public bool TryReclaimInFlightDemotedDocument(string compositeKey, out IDistributedCrdtDocument? document)
+            => inner.TryReclaimInFlightDemotedDocument(compositeKey, out document);
+
+        public Task WaitForPendingDemotionsAsync(CancellationToken cancellationToken = default)
+            => inner.WaitForPendingDemotionsAsync(cancellationToken);
+
+        public Task WaitForDocumentDemotionIfPendingAsync(string documentId, string? typeAlias = null, CancellationToken cancellationToken = default)
+            => inner.WaitForDocumentDemotionIfPendingAsync(documentId, typeAlias, cancellationToken);
     }
 
     private async Task<TopologyTestNode> CreateNodeAsync(
@@ -1403,7 +1416,12 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         }
     }
 
-    public readonly record struct RecordedWireMessageDto(PeerId Sender, PeerId Target, string DocumentId, string MessageType);
+    public readonly record struct RecordedWireMessageDto(
+        PeerId Sender,
+        PeerId Target,
+        string DocumentId,
+        string MessageType,
+        bool IsTopologyAnnouncementOnly = false);
 
     private sealed record TopologyTestNode(
         string ReplicaId,
@@ -1591,7 +1609,14 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
                         return Task.CompletedTask;
                     }
 
-                    RecordedMessages.Enqueue(new RecordedWireMessageDto(node.PeerId, targetPeerId, wrapper.DocumentId, wrapper.MessageType));
+                    var isTopologyAnnouncement = false;
+                    if (string.Equals(wrapper.MessageType, "CrdtSync", StringComparison.Ordinal) && wrapper.Payload != null)
+                    {
+                        var syncPayload = serializer.DeserializeFromBytes<CrdtStateSyncMessage>(wrapper.Payload);
+                        isTopologyAnnouncement = syncPayload?.IsTopologyAnnouncementOnly ?? false;
+                    }
+
+                    RecordedMessages.Enqueue(new RecordedWireMessageDto(node.PeerId, targetPeerId, wrapper.DocumentId, wrapper.MessageType, isTopologyAnnouncement));
 
                     inFlightPackets.Add(Task.Run(async () =>
                     {

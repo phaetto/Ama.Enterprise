@@ -190,7 +190,7 @@ public static class Program
                 options.ListenPort = currentPort;
                 options.ListenHost = "127.0.0.1";
                 options.MaxMessageSize = int.MaxValue;
-                options.SendTimeout = TimeSpan.FromSeconds(60);
+                //options.SendTimeout = TimeSpan.FromSeconds(60);
             })
             .AddUdpPeerDiscovery(options =>
             {

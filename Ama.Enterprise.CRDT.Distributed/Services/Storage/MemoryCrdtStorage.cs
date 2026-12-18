@@ -23,6 +23,7 @@ public sealed class MemoryCrdtStorage : IDistributedCrdtStorage, IDisposable
     private readonly Dictionary<string, ClusterStateSnapshotDto> clusterStates = new();
     private readonly Dictionary<string, ShardVersionVectorMap> globalVersionVectors = new();
     private readonly Dictionary<string, byte[]> serializedDocuments = new();
+    private readonly Dictionary<string, HashSet<string>> storageKeysByDocumentId = new(StringComparer.Ordinal);
     private readonly object syncRoot = new();
 
     private readonly ICrdtSerializer serializer;
@@ -321,19 +322,11 @@ public sealed class MemoryCrdtStorage : IDistributedCrdtStorage, IDisposable
             return Task.FromResult<CrdtDocument<TState>?>(null);
         }
 
-        var suffix = $"_{documentId}";
         byte[]? rawBytes = null;
 
         lock (syncRoot)
         {
-            foreach (var kvp in serializedDocuments)
-            {
-                if (kvp.Key.EndsWith(suffix, StringComparison.Ordinal))
-                {
-                    rawBytes = kvp.Value;
-                    break;
-                }
-            }
+            TryGetStoredDocumentFromAnyShardLocked(documentId, out rawBytes);
         }
 
         if (rawBytes is { Length: > 0 })
@@ -375,17 +368,13 @@ public sealed class MemoryCrdtStorage : IDistributedCrdtStorage, IDisposable
             return Task.FromResult<byte[]?>(null);
         }
 
-        var suffix = $"_{documentId}";
         lock (syncRoot)
         {
-            foreach (var kvp in serializedDocuments)
+            if (TryGetStoredDocumentFromAnyShardLocked(documentId, out var bytes) && bytes is not null)
             {
-                if (kvp.Key.EndsWith(suffix, StringComparison.Ordinal))
-                {
-                    var copy = new byte[kvp.Value.Length];
-                    Buffer.BlockCopy(kvp.Value, 0, copy, 0, kvp.Value.Length);
-                    return Task.FromResult<byte[]?>(copy);
-                }
+                var copy = new byte[bytes.Length];
+                Buffer.BlockCopy(bytes, 0, copy, 0, bytes.Length);
+                return Task.FromResult<byte[]?>(copy);
             }
         }
 
@@ -419,6 +408,7 @@ public sealed class MemoryCrdtStorage : IDistributedCrdtStorage, IDisposable
         lock (syncRoot)
         {
             serializedDocuments[key] = copy;
+            IndexDocumentStorageKeyLocked(documentId, key);
         }
         return Task.CompletedTask;
     }
@@ -441,6 +431,7 @@ public sealed class MemoryCrdtStorage : IDistributedCrdtStorage, IDisposable
                 var copy = new byte[item.SerializedDocument.Length];
                 Buffer.BlockCopy(item.SerializedDocument, 0, copy, 0, item.SerializedDocument.Length);
                 serializedDocuments[key] = copy;
+                IndexDocumentStorageKeyLocked(item.DocumentId, key);
             }
         }
 
@@ -496,6 +487,7 @@ public sealed class MemoryCrdtStorage : IDistributedCrdtStorage, IDisposable
             }
 
             serializedDocuments.Remove(key);
+            RemoveDocumentStorageKeyLocked(documentId, rawDocId, key);
         }
 
         return Task.CompletedTask;
@@ -504,6 +496,73 @@ public sealed class MemoryCrdtStorage : IDistributedCrdtStorage, IDisposable
     public void Dispose()
     {
         meter.Dispose();
+    }
+
+    private void IndexDocumentStorageKeyLocked(string documentId, string storageKey)
+    {
+        if (string.IsNullOrWhiteSpace(documentId))
+        {
+            return;
+        }
+
+        if (!storageKeysByDocumentId.TryGetValue(documentId, out var keySet))
+        {
+            keySet = new HashSet<string>(StringComparer.Ordinal);
+            storageKeysByDocumentId[documentId] = keySet;
+        }
+
+        keySet.Add(storageKey);
+
+        var rawDocId = ExtractRawDocumentId(documentId);
+        if (!string.Equals(rawDocId, documentId, StringComparison.Ordinal))
+        {
+            if (!storageKeysByDocumentId.TryGetValue(rawDocId, out var rawKeySet))
+            {
+                rawKeySet = new HashSet<string>(StringComparer.Ordinal);
+                storageKeysByDocumentId[rawDocId] = rawKeySet;
+            }
+
+            rawKeySet.Add(storageKey);
+        }
+    }
+
+    private void RemoveDocumentStorageKeyLocked(string documentId, string rawDocId, string storageKey)
+    {
+        if (storageKeysByDocumentId.TryGetValue(documentId, out var keySet))
+        {
+            keySet.Remove(storageKey);
+            if (keySet.Count == 0)
+            {
+                storageKeysByDocumentId.Remove(documentId);
+            }
+        }
+
+        if (!string.Equals(rawDocId, documentId, StringComparison.Ordinal) &&
+            storageKeysByDocumentId.TryGetValue(rawDocId, out var rawKeySet))
+        {
+            rawKeySet.Remove(storageKey);
+            if (rawKeySet.Count == 0)
+            {
+                storageKeysByDocumentId.Remove(rawDocId);
+            }
+        }
+    }
+
+    private bool TryGetStoredDocumentFromAnyShardLocked(string documentId, out byte[]? bytes)
+    {
+        if (storageKeysByDocumentId.TryGetValue(documentId, out var keySet))
+        {
+            foreach (var storageKey in keySet)
+            {
+                if (serializedDocuments.TryGetValue(storageKey, out bytes))
+                {
+                    return true;
+                }
+            }
+        }
+
+        bytes = null;
+        return false;
     }
 
     private static string ExtractRawDocumentId(string documentId)

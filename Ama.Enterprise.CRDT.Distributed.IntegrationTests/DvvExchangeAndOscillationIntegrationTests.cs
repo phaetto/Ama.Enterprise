@@ -785,6 +785,10 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
             await network.DrainAsync();
         }
 
+        var dvvManagerA = scopeA.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
+        var dvvManagerB = scopeB.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
+        var dvvManagerC = scopeC.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
+
         await WaitForConvergenceAsync(async () =>
         {
             foreach (var orch in new[] { orchA, orchB, orchC })
@@ -798,8 +802,21 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
                 }
             }
 
+            foreach (var vvm in new[] { dvvManagerA, dvvManagerB, dvvManagerC })
+            {
+                var snap = await vvm.GetFullSnapshotAsync(CancellationToken.None);
+                if (!snap.TryGetValue(Constants.SystemRegistryDocumentId, out var regDvv) ||
+                    !regDvv.Versions.TryGetValue("ReplicaA", out var verA) || verA < 1 ||
+                    !regDvv.Versions.TryGetValue("ReplicaB", out var verB) || verB < 1)
+                {
+                    return false;
+                }
+            }
+
             return true;
         }, TimeSpan.FromSeconds(5));
+
+        await network.DrainAsync();
 
         // Assert - Clear recorded messages and verify 4 full-mesh DVV exchange rounds produce zero oscillations
         recordedMessages.Clear();
@@ -2019,7 +2036,7 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         return node;
     }
 
-    private sealed class NetworkSimulationTracker : IDisposable
+    private sealed class NetworkSimulationTracker(IReadOnlyList<ICrdtDocumentOrchestrator> orchestrators) : IDisposable
     {
         private readonly ConcurrentBag<Task> inFlightTasks = new();
         private volatile bool isDisposed;
@@ -2046,9 +2063,25 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
 
         public async Task DrainAsync()
         {
-            while (inFlightTasks.TryTake(out var task))
+            for (int pass = 0; pass < 4; pass++)
             {
-                await task.ConfigureAwait(false);
+                while (inFlightTasks.TryTake(out var task))
+                {
+                    await task.ConfigureAwait(false);
+                }
+
+                for (int i = 0; i < orchestrators.Count; i++)
+                {
+                    if (orchestrators[i].InitializationStage == OrchestratorInitializationStage.Initialized)
+                    {
+                        await orchestrators[i].FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+
+                if (inFlightTasks.IsEmpty)
+                {
+                    break;
+                }
             }
         }
 
@@ -2063,7 +2096,10 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(recordedMessages);
         ArgumentNullException.ThrowIfNull(meshNodes);
 
-        var tracker = new NetworkSimulationTracker();
+        var orchestrators = meshNodes
+            .Select(n => n.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(n.ReplicaId).Orchestrator)
+            .ToArray();
+        var tracker = new NetworkSimulationTracker(orchestrators);
         var handlers = meshNodes.ToDictionary(
             n => n.PeerId,
             n => n.Sp.GetRequiredKeyedService<IApplicationPayloadHandler>("TestMesh")

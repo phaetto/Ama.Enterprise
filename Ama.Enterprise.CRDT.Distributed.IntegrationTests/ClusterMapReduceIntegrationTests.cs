@@ -27,6 +27,7 @@ using Ama.Enterprise.P2p.Services.Core;
 using Ama.Enterprise.Project.Tests.Common.Attributes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Moq;
 using Shouldly;
 
@@ -132,9 +133,9 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
             CancellationToken cancellationToken = default)
         {
             var list = new List<string>();
-            if (context.Document.Data?.Devices is not null)
+            if (context.Data?.Devices is not null)
             {
-                foreach (var kvp in context.Document.Data.Devices)
+                foreach (var kvp in context.Data.Devices)
                 {
                     if (kvp.Value.BatteryLevel <= input.MaxBattery)
                     {
@@ -187,7 +188,7 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
             BatteryStatsInputDto input,
             CancellationToken cancellationToken = default)
         {
-            var devices = context.Document.Data?.Devices;
+            var devices = context.Data?.Devices;
             if (devices is null || devices.Count == 0)
             {
                 return new ValueTask<BatteryStatsAccumulatorDto>(
@@ -273,12 +274,12 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
             PurgeOfflineCommandDto input,
             CancellationToken cancellationToken = default)
         {
-            if (!context.CanMutateInPlace || context.LiveDocumentHandle is null || context.Document.Data?.Devices is null)
+            if (!context.CanMutateInPlace || context.LiveDocumentHandle is null || context.Data?.Devices is null)
             {
                 return new PurgeOfflineResultDto(0, 0);
             }
 
-            var toRemove = context.Document.Data.Devices
+            var toRemove = context.Data.Devices
                 .Where(kvp => !kvp.Value.IsOnline && kvp.Value.BatteryLevel <= input.MaxBattery)
                 .Select(kvp => kvp.Key)
                 .ToList();
@@ -353,7 +354,7 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
             ConvergenceAuditInputDto input,
             CancellationToken cancellationToken = default)
         {
-            var count = context.Document.Data?.Devices?.Count ?? 0;
+            var count = context.Data?.Devices?.Count ?? 0;
             return new ValueTask<ConvergenceAuditAccumulatorDto>(
                 new ConvergenceAuditAccumulatorDto(new[] { new ReplicaDigestDto(context.DocumentId, context.ReplicaId, count) }));
         }
@@ -421,8 +422,8 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
             FindDeviceInputDto input,
             CancellationToken cancellationToken = default)
         {
-            if (context.Document.Data?.Devices is not null &&
-                context.Document.Data.Devices.ContainsKey(input.DeviceId))
+            if (context.Data?.Devices is not null &&
+                context.Data.Devices.ContainsKey(input.DeviceId))
             {
                 return new ValueTask<FindDeviceResultDto>(new FindDeviceResultDto(true, context.DocumentId));
             }
@@ -847,6 +848,199 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
         }
     }
 
+    [IntegrationFact]
+    public async Task ShardedMapReduce_WhenExecutedImmediatelyAfterClusterExpansionBeforeBackgroundPullsDrain_HydratesShardsOnDemandWithZeroDataLoss()
+    {
+        // Arrange - Reproduce the ShowCase gen-fleets + clone scenario (PackedMetadata + MemoryCrdtStorage + RF=2 -> 3 nodes)
+        // where Node 1 demotes shards owned solely by [Node 2, Node 3] and Map/Reduce runs BEFORE background Stage 2 pulls finish!
+        using var fabric = new TestMeshFabric();
+        var logCollector = new CriticalLogCollectorProvider();
+
+        var node1 = await CreateAndStartNodeAsync(
+            "Replica-1",
+            replicationFactor: 2,
+            opt =>
+            {
+                opt.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.PackedMetadata;
+                opt.MaxConcurrentSnapshotPulls = 1;
+                opt.SnapshotPullPageSize = 2;
+            },
+            logCollector);
+        await fabric.JoinNodeAsync(node1);
+
+        var docIds = Enumerable.Range(1, 24).Select(i => $"bucket-{(i % 8)}:fleet-{i}").ToArray();
+        for (var i = 0; i < docIds.Length; i++)
+        {
+            await node1.Orchestrator.CreateDocumentAsync(docIds[i], DocTypeAlias, CancellationToken.None);
+            await node1.Orchestrator.ApplyIntentAsync<FleetTestState>(
+                docIds[i],
+                new MapSetIntent("dev-low", new DeviceTestItem("dev-low", false, 10)),
+                nameof(FleetTestState.Devices),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+            await node1.Orchestrator.ApplyIntentAsync<FleetTestState>(
+                docIds[i],
+                new MapSetIntent("dev-high", new DeviceTestItem("dev-high", true, 90)),
+                nameof(FleetTestState.Devices),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+        }
+
+        await node1.Orchestrator.FlushAsync(CancellationToken.None);
+
+        // Join Node 2 and Node 3 simultaneously so some shards rebalance away from Node 1 onto [Node 2, Node 3]
+        var node2 = await CreateAndStartNodeAsync(
+            "Replica-2",
+            replicationFactor: 2,
+            opt =>
+            {
+                opt.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.PackedMetadata;
+                opt.MaxConcurrentSnapshotPulls = 1;
+                opt.SnapshotPullPageSize = 2;
+            },
+            logCollector);
+        var node3 = await CreateAndStartNodeAsync(
+            "Replica-3",
+            replicationFactor: 2,
+            opt =>
+            {
+                opt.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.PackedMetadata;
+                opt.MaxConcurrentSnapshotPulls = 1;
+                opt.SnapshotPullPageSize = 2;
+            },
+            logCollector);
+
+        await fabric.JoinNodeWithoutDrainingPullsAsync(node2);
+        await fabric.JoinNodeWithoutDrainingPullsAsync(node3);
+
+        // Exchange ONLY metadata-only topology announcements (advertising active + pre-recorded demoted handoff DVVs)
+        // and replicate the system registry snapshot so Node 2 and Node 3 promote cold empty FleetTestState documents,
+        // WITHOUT draining background Stage 2 data shard pulls!
+        var regSnap = await node1.Orchestrator.Registry.GetSnapshotDataAsync(CancellationToken.None);
+        foreach (var joining in new[] { node2, node3 })
+        {
+            await joining.Orchestrator.Registry.MergeSnapshotAsync(regSnap.SnapshotData, regSnap.GlobalState, CancellationToken.None);
+            await joining.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None);
+        }
+
+        foreach (var source in new[] { node1, node2, node3 })
+        {
+            foreach (var target in new[] { node1, node2, node3 })
+            {
+                if (source.PeerId == target.PeerId)
+                {
+                    continue;
+                }
+
+                await source.Orchestrator.DispatchTopologyAnnouncementAsync(target.PeerId, CancellationToken.None);
+            }
+        }
+
+        await fabric.DrainPacketsOnlyWithoutWaitingForPullsAsync();
+
+        // Act - Immediately execute Map/Reduce and Cluster Query from both a newly joined cold node (Node 2) and the demoting node (Node 1)
+        // while Stage 2 pulls are still pending/in-flight!
+        var statsFromColdNode = await node2.Orchestrator.ExecuteMapReduceAsync<FleetTestState, BatteryStatsInputDto, BatteryStatsAccumulatorDto, BatteryStatsReportDto>(
+            new BatteryStatsInputDto(OnlineOnly: false),
+            default,
+            CancellationToken.None);
+
+        var statsFromDemotingNode = await node1.Orchestrator.ExecuteMapReduceAsync<FleetTestState, BatteryStatsInputDto, BatteryStatsAccumulatorDto, BatteryStatsReportDto>(
+            new BatteryStatsInputDto(OnlineOnly: false),
+            default,
+            CancellationToken.None);
+
+        var queryFromNode3 = await node3.Orchestrator.QueryClusterAsync<FleetTestState, LowBatteryQueryDto, LowBatteryResultDto>(
+            new LowBatteryQueryDto(MaxBattery: 20),
+            default,
+            CancellationToken.None);
+
+        // Assert - Zero empty cold-promoted document reads, zero lost demoted shards, and zero critical stripe errors
+        statsFromColdNode.TotalDocumentsTargeted.ShouldBe(24);
+        statsFromColdNode.UnreachableDocumentIds.ShouldBeEmpty();
+        statsFromColdNode.Result.TotalCount.ShouldBe(48);
+        statsFromColdNode.Result.AverageBattery.ShouldBe(50.0d);
+
+        statsFromDemotingNode.TotalDocumentsTargeted.ShouldBe(24);
+        statsFromDemotingNode.UnreachableDocumentIds.ShouldBeEmpty();
+        statsFromDemotingNode.Result.ShouldBe(statsFromColdNode.Result);
+
+        queryFromNode3.TotalDocumentsTargeted.ShouldBe(24);
+        queryFromNode3.UnreachableDocumentIds.ShouldBeEmpty();
+        queryFromNode3.Result.MatchedDeviceKeys.Count.ShouldBe(24);
+
+        logCollector.CriticalMessages.ShouldBeEmpty();
+    }
+
+    [IntegrationFact]
+    public async Task LargeCatalogRebalance_WithCheckpointedMemoryStorageAndPackedMetadata_NeverStallsWatchdogOrLosesInFlightDemotedShards()
+    {
+        // Arrange - Populate 400 documents across 20 logical shards, checkpoint all of them into MemoryCrdtStorage
+        // so serializedDocuments is heavily populated, enable the stripe watchdog with a strict stall threshold,
+        // and rebalance across 3 nodes with ReplicationFactor = 1.
+        using var fabric = new TestMeshFabric();
+        var logCollector = new CriticalLogCollectorProvider();
+
+        Action<DistributedCrdtOptions> configureWatchdog = opt =>
+        {
+            opt.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.PackedMetadata;
+            opt.PackedDocumentLruCacheSize = 16;
+            opt.EnableStripeWatchdog = true;
+            opt.StripeWatchdogStallThresholdMilliseconds = 2500;
+        };
+
+        var node1 = await CreateAndStartNodeAsync("Replica-1", replicationFactor: 1, configureWatchdog, logCollector);
+        await fabric.JoinNodeAsync(node1);
+
+        const int documentCount = 400;
+        var docIds = Enumerable.Range(1, documentCount).Select(i => $"logical-{(i % 20)}:fleet-{i}").ToArray();
+
+        for (var i = 0; i < docIds.Length; i++)
+        {
+            await node1.Orchestrator.CreateDocumentAsync(docIds[i], DocTypeAlias, IntentDeliveryMode.FireAndForget, CancellationToken.None);
+        }
+
+        await node1.Orchestrator.FlushAsync(CancellationToken.None);
+
+        for (var i = 0; i < docIds.Length; i++)
+        {
+            await node1.Orchestrator.ApplyIntentAsync<FleetTestState>(
+                docIds[i],
+                new MapSetIntent("dev-1", new DeviceTestItem("dev-1", i % 2 == 0, 20)),
+                nameof(FleetTestState.Devices),
+                IntentDeliveryMode.FireAndForget,
+                CancellationToken.None);
+        }
+
+        await node1.Orchestrator.FlushAsync(CancellationToken.None);
+
+        // Force checkpoints into MemoryCrdtStorage to exercise LoadDocumentFromAnyShardAsync index performance under contention
+        foreach (var doc in node1.Orchestrator.GetActiveDocuments())
+        {
+            await doc.CheckpointAsync(CancellationToken.None);
+        }
+
+        // Act - Expand to 3 nodes with ReplicationFactor = 1 (demoting ~2/3 of shards from Node 1 and promoting them on Node 2 & Node 3)
+        var node2 = await CreateAndStartNodeAsync("Replica-2", replicationFactor: 1, configureWatchdog, logCollector);
+        var node3 = await CreateAndStartNodeAsync("Replica-3", replicationFactor: 1, configureWatchdog, logCollector);
+
+        await fabric.JoinNodeAsync(node2);
+        await fabric.JoinNodeAsync(node3);
+        await SyncAllNodesAsync(fabric);
+
+        var statsOutcome = await node2.Orchestrator.ExecuteMapReduceAsync<FleetTestState, BatteryStatsInputDto, BatteryStatsAccumulatorDto, BatteryStatsReportDto>(
+            new BatteryStatsInputDto(OnlineOnly: false),
+            default,
+            CancellationToken.None);
+
+        // Assert - Zero watchdog stall dumps and 100% of all 400 documents converged and evaluated
+        logCollector.CriticalMessages.ShouldBeEmpty();
+        statsOutcome.TotalDocumentsTargeted.ShouldBe(documentCount);
+        statsOutcome.UnreachableDocumentIds.ShouldBeEmpty();
+        statsOutcome.Result.TotalCount.ShouldBe(documentCount);
+        statsOutcome.Result.AverageBattery.ShouldBe(20.0d);
+    }
+
     public async ValueTask DisposeAsync()
     {
         foreach (var node in nodes)
@@ -867,14 +1061,24 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
         }
     }
 
-    private async Task<TestClusterNode> CreateAndStartNodeAsync(string replicaId, int replicationFactor)
+    private async Task<TestClusterNode> CreateAndStartNodeAsync(
+        string replicaId,
+        int replicationFactor,
+        Action<DistributedCrdtOptions>? configureExtra = null,
+        ILoggerProvider? extraLoggerProvider = null)
     {
         var senderMock = new Mock<IDirectMessageSender>();
         var gossipMock = new Mock<IP2pAlgorithm>();
         var peerId = new PeerId(Guid.NewGuid());
 
         var services = new ServiceCollection();
-        services.AddLogging();
+        services.AddLogging(b =>
+        {
+            if (extraLoggerProvider is not null)
+            {
+                b.AddProvider(extraLoggerProvider);
+            }
+        });
 
         services.AddDistributedCrdtCore(opt =>
         {
@@ -893,6 +1097,8 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
             opt.RpcMaxRetries = 3;
             opt.RpcRetryDelayMilliseconds = 25;
             opt.EnableGracefulShutdown = false;
+
+            configureExtra?.Invoke(opt);
         });
 
         services.AddCrdt()
@@ -1038,6 +1244,44 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
             }
         }
 
+        public async Task JoinNodeWithoutDrainingPullsAsync(TestClusterNode joiningNode)
+        {
+            isolatedPeers.TryRemove(joiningNode.PeerId, out _);
+            WireNodeTransport(joiningNode);
+            activeNodes[joiningNode.PeerId] = joiningNode;
+
+            var allNodes = activeNodes.Values.ToList();
+            var port = 7500;
+
+            foreach (var nodeA in allNodes)
+            {
+                foreach (var nodeB in allNodes)
+                {
+                    if (nodeA.PeerId == nodeB.PeerId)
+                    {
+                        continue;
+                    }
+
+                    var peerNodeB = new PeerNode(nodeB.PeerId, new TcpPeerEndpoint("127.0.0.1", ++port));
+                    await nodeA.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peerNodeB, PeerStatus.Active, CancellationToken.None);
+                    nodeA.ClusterTracker.UpdatePeerState(nodeB.ReplicaId, nodeB.PeerId.Value.ToString(), new ShardVersionVectorMap());
+                }
+            }
+
+            foreach (var node in allNodes)
+            {
+                await node.Orchestrator.ReevaluateTopologyAsync(IntentDeliveryMode.Acknowledged, CancellationToken.None);
+            }
+        }
+
+        public async Task DrainPacketsOnlyWithoutWaitingForPullsAsync()
+        {
+            while (inFlightPackets.TryTake(out var task))
+            {
+                await task.ConfigureAwait(false);
+            }
+        }
+
         public async Task DrainNetworkAsync()
         {
             for (var pass = 0; pass < 4; pass++)
@@ -1160,6 +1404,37 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
 
                     return Task.CompletedTask;
                 });
+        }
+    }
+
+    private sealed class CriticalLogCollectorProvider : ILoggerProvider
+    {
+        public ConcurrentQueue<string> CriticalMessages { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => new CriticalLogger(categoryName, CriticalMessages);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class CriticalLogger(string categoryName, ConcurrentQueue<string> criticalMessages) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Critical;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                if (logLevel >= LogLevel.Critical)
+                {
+                    criticalMessages.Enqueue($"[{categoryName}] {formatter(state, exception)}");
+                }
+            }
         }
     }
 }

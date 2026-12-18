@@ -97,6 +97,7 @@ public interface ICrdtDocumentOrchestrator
     /// <summary>
     /// Resolves a local active document or lazily instantiates and promotes it if the local node is an authoritative shard owner and the document is not tombstoned.
     /// </summary>
+    [ForbidFromStripeContext]
     ValueTask<IDistributedCrdtDocument?> ResolveOrPromoteLocalDocumentAsync(string documentId, string? typeAlias = null, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -122,16 +123,19 @@ public interface ICrdtDocumentOrchestrator
     /// var data = await orchestrator.GetDocumentDataAsync&lt;MyState&gt;("doc-1", cancellationToken);
     /// </code>
     /// </example>
+    [ForbidFromStripeContext]
     ValueTask<TState> GetDocumentDataAsync<TState>(string documentId, CancellationToken cancellationToken = default) where TState : class, new();
 
     /// <summary>
     /// Retrieves the materialized document state routing across local memory channels or out-of-bound RPC network fetches.
     /// </summary>
+    [ForbidFromStripeContext]
     ValueTask<CrdtDocument<TState>> GetDocumentStateAsync<TState>(string documentId, CancellationToken cancellationToken = default) where TState : class, new();
 
     /// <summary>
     /// Forwards an intent directly bounding execution on the remote authoritative shard mapped across the decentralized mesh topology.
     /// </summary>
+    [ForbidFromStripeContext]
     Task<bool> ApplyIntentAsync<TState>(string documentId, IOperationIntent intent, string targetProperty, CancellationToken cancellationToken = default) where TState : class, new();
 
     /// <summary>
@@ -142,6 +146,7 @@ public interface ICrdtDocumentOrchestrator
     /// <summary>
     /// Applies a locally generated patch intention resolving structural mutations traversing the local memory channel or remote proxy.
     /// </summary>
+    [ForbidFromStripeContext]
     Task ApplyPatchAsync<TState>(string documentId, CrdtPatch patch, CancellationToken cancellationToken = default) where TState : class, new();
 
     /// <summary>
@@ -152,6 +157,7 @@ public interface ICrdtDocumentOrchestrator
     /// <summary>
     /// Manually creates mapped distributed state models across the P2P network.
     /// </summary>
+    [ForbidFromStripeContext]
     Task CreateDocumentAsync(string documentId, string typeAlias, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -162,6 +168,7 @@ public interface ICrdtDocumentOrchestrator
     /// <summary>
     /// Issues a permanent cluster tombstone.
     /// </summary>
+    [ForbidFromStripeContext]
     Task DeleteDocumentAsync(string documentId, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -172,6 +179,7 @@ public interface ICrdtDocumentOrchestrator
     /// <summary>
     /// Issues a permanent cluster tombstone for a specific document type alias and identifier.
     /// </summary>
+    [ForbidFromStripeContext]
     Task DeleteDocumentAsync(string documentId, string typeAlias, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -182,6 +190,7 @@ public interface ICrdtDocumentOrchestrator
     /// <summary>
     /// Manually triggers a re-evaluation of the document topology, promoting or demoting dynamically based on the current cluster map.
     /// </summary>
+    [ForbidFromStripeContext]
     Task ReevaluateTopologyAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -200,6 +209,7 @@ public interface ICrdtDocumentOrchestrator
     /// await orchestrator.EnsureRingEpochRebalancedAsync(cancellationToken);
     /// </code>
     /// </example>
+    [ForbidFromStripeContext]
     Task EnsureRingEpochRebalancedAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -289,6 +299,7 @@ public interface ICrdtDocumentOrchestrator
     /// </summary>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task representing the asynchronous flush operation.</returns>
+    [ForbidFromStripeContext]
     Task FlushAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -302,6 +313,7 @@ public interface ICrdtDocumentOrchestrator
     /// <param name="input">The input parameters for the Map/Reduce job.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The final reduced result.</returns>
+    [ForbidFromStripeContext]
     Task<TResult> ExecuteMapReduceAsync<TState, TInput, TAccumulate, TResult>(
         TInput input,
         CancellationToken cancellationToken = default)
@@ -319,6 +331,7 @@ public interface ICrdtDocumentOrchestrator
     /// <param name="scope">The targeting filters and routing mode for the execution.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The final reduced result along with execution diagnostics.</returns>
+    [ForbidFromStripeContext]
     Task<CrdtMapReduceResultDto<TResult>> ExecuteMapReduceAsync<TState, TInput, TAccumulate, TResult>(
         TInput input,
         CrdtMapReduceScopeDto scope,
@@ -335,6 +348,7 @@ public interface ICrdtDocumentOrchestrator
     /// <param name="query">The query parameters.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The combined query result.</returns>
+    [ForbidFromStripeContext]
     Task<TResult> QueryClusterAsync<TState, TQuery, TResult>(
         TQuery query,
         CancellationToken cancellationToken = default)
@@ -351,6 +365,7 @@ public interface ICrdtDocumentOrchestrator
     /// <param name="scope">The targeting filters and routing mode for the execution.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The combined query result along with execution diagnostics.</returns>
+    [ForbidFromStripeContext]
     Task<CrdtMapReduceResultDto<TResult>> QueryClusterAsync<TState, TQuery, TResult>(
         TQuery query,
         CrdtMapReduceScopeDto scope,
