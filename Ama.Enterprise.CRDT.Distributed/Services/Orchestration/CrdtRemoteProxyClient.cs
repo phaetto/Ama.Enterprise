@@ -12,6 +12,7 @@ using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services.Documents;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
+using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Services.Core;
@@ -80,7 +81,7 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
         var maxRetries = Math.Max(1, options.RpcMaxRetries);
         var rpcTimeout = TimeSpan.FromMilliseconds(Math.Max(1, options.RpcTimeoutMilliseconds));
         var retryDelayMs = Math.Max(0, options.RpcRetryDelayMilliseconds);
-        var wireScopeId = GetWireScopeId();
+        var wireScopeId = ScopeMeshResolver.GetWireScopeId(serviceProvider);
         Exception? lastException = null;
 
         for (int attempt = 0; attempt < maxRetries; attempt++)
@@ -203,7 +204,7 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
 
         var intentTypeAlias = CrdtTypeRegistry.GetDiscriminator(intent.GetType());
         var serializedIntent = serializer.SerializeToBytes(intent);
-        var wireScopeId = GetWireScopeId();
+        var wireScopeId = ScopeMeshResolver.GetWireScopeId(serviceProvider);
 
         if (deliveryMode == IntentDeliveryMode.FireAndForget)
         {
@@ -384,7 +385,7 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
 
         var directSender = serviceProvider.GetRequiredService<IDirectMessageSender>();
         var p2pAlgorithm = serviceProvider.GetService<IP2pAlgorithm>();
-        var wireScopeId = GetWireScopeId();
+        var wireScopeId = ScopeMeshResolver.GetWireScopeId(serviceProvider);
 
         var patchMsg = new CrdtPatchMessage(replicaContext.ReplicaId, patch);
         var payload = serializer.SerializeToBytes(patchMsg);
@@ -469,18 +470,5 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
         }
 
         return candidates;
-    }
-
-    private string? GetWireScopeId()
-    {
-        var scopeContext = serviceProvider.GetService<CrdtScopeContext>();
-        if (scopeContext != null &&
-            !string.IsNullOrWhiteSpace(scopeContext.ScopeId) &&
-            !string.Equals(scopeContext.ScopeId, scopeContext.HostReplicaId, StringComparison.Ordinal))
-        {
-            return scopeContext.ScopeId;
-        }
-
-        return null;
     }
 }

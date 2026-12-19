@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Ama.CRDT.Models;
 using Ama.CRDT.Services.Pooling;
+using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.P2p.Models.Core;
 
 /// <summary>
@@ -104,7 +105,7 @@ public sealed record CrdtSnapshotPullResponseDto : IEquatable<CrdtSnapshotPullRe
                string.Equals(ResponderReplicaId, other.ResponderReplicaId, StringComparison.Ordinal) &&
                string.Equals(ShardId, other.ShardId, StringComparison.Ordinal) &&
                Status == other.Status &&
-               AreShardMapsEqual(ConsistentShardState, other.ConsistentShardState) &&
+               DottedVersionVectorExtensions.AreEqual(ConsistentShardState, other.ConsistentShardState) &&
                shardDocsEqual &&
                pulledDocsEqual &&
                NextPageCursor == other.NextPageCursor;
@@ -123,33 +124,5 @@ public sealed record CrdtSnapshotPullResponseDto : IEquatable<CrdtSnapshotPullRe
         hash.Add(Documents?.Count ?? 0);
         hash.Add(NextPageCursor);
         return hash.ToHashCode();
-    }
-
-    private static bool AreShardMapsEqual(ShardVersionVectorMap? left, ShardVersionVectorMap? right)
-    {
-        if (ReferenceEquals(left, right))
-        {
-            return true;
-        }
-
-        if (left is null || right is null || left.Count != right.Count)
-        {
-            return false;
-        }
-
-        if (left.Equals(right))
-        {
-            return true;
-        }
-
-        foreach (var kvp in left)
-        {
-            if (!right.TryGetValue(kvp.Key, out var rightValue) || !Equals(kvp.Value, rightValue))
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 }

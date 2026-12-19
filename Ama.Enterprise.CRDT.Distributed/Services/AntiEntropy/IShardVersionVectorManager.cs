@@ -8,10 +8,17 @@ using Ama.CRDT.Models;
 /// <summary>
 /// Thread-safe manager for reading and mutating per-shard <see cref="DottedVersionVector"/> states within a replica scope.
 /// </summary>
+/// <example>
+/// <code>
+/// versionVectorManager.EnsureShardRegistered("shard-0");
+/// var snapshot = await versionVectorManager.GetShardSnapshotAsync("shard-0", cancellationToken);
+/// versionVectorManager.MergeShardState("shard-0", incomingMap);
+/// </code>
+/// </example>
 public interface IShardVersionVectorManager
 {
     /// <summary>
-    /// Gets the Scope-level synchronization root used to protect all reads and mutations of the replica's shard version vector map.
+    /// Gets the scope-level synchronization root used to protect all reads and mutations of the replica's shard version vector map.
     /// </summary>
     object SyncRoot { get; }
 
@@ -22,8 +29,7 @@ public interface IShardVersionVectorManager
     IReadOnlyList<string> GetShardIds();
 
     /// <summary>
-    /// Gets a thread-safe cloned snapshot of the version vector for a single shard.
-    /// Creates a deep-copied snapshot of the version vector for a single shard.
+    /// Creates a thread-safe deep-copied snapshot of the version vector for a single shard.
     /// </summary>
     /// <param name="shardId">The identifier of the shard.</param>
     /// <returns>A map containing a copy of the requested shard's version vector if present.</returns>
@@ -82,8 +88,6 @@ public interface IShardVersionVectorManager
     /// </summary>
     /// <param name="shardId">The identifier of the shard.</param>
     /// <param name="documentId">The identifier of the document that merged its snapshot.</param>
-    /// <param name="incomingState">The incoming shard version vector map attached to the snapshot.</param>
-    /// <param name="activeShardDocumentIds">The list of all active document identifiers currently belonging to this shard.</param>
     /// <param name="incomingState">The incoming shard version vector map carried by the snapshot.</param>
     /// <param name="activeShardDocumentIds">The list of active composite document keys currently belonging to the shard.</param>
     void RecordDocumentSnapshotMerge(string shardId, string documentId, ShardVersionVectorMap incomingState, IReadOnlyList<string> activeShardDocumentIds);
@@ -116,8 +120,7 @@ public interface IShardVersionVectorManager
     }
 
     /// <summary>
-    /// Restores the entire shard version vector map from a persisted snapshot.
-    /// Replaces the entire local shard version vector map with a deep copy of the provided map.
+    /// Replaces the entire local shard version vector map with a deep copy of the persisted map.
     /// </summary>
     /// <param name="savedMap">The persisted shard version vector map to restore.</param>
     void RestoreFullState(ShardVersionVectorMap savedMap);

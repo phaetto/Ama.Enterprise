@@ -9,12 +9,12 @@ using System.Threading.Tasks;
 using Ama.CRDT.Models;
 using Ama.CRDT.Services;
 using Ama.CRDT.Services.Journaling;
-using Ama.CRDT.Services.Versioning;
+using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
+using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
-using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -65,7 +65,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         this.trimFailuresCounter = this.meter.CreateCounter<long>("crdt.journal.aggressive_trim_failures", "failures", "Total failures encountered during reactive aggressive journal trims natively");
         this.backpressureBlocksCounter = this.meter.CreateCounter<long>("crdt.journal.backpressure_blocks", "blocks", "Total times the hard threshold applied natural backpressure yielding the active threads natively");
 
-        RunDetachedBackgroundTask(async () =>
+        _ = DetachedTaskRunner.Run(async () =>
         {
             try
             {
@@ -171,28 +171,6 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         this.CancelSoftTrim();
     }
 
-    private static void RunDetachedBackgroundTask(Func<Task> work)
-    {
-        var restoreFlow = false;
-        try
-        {
-            if (!ExecutionContext.IsFlowSuppressed())
-            {
-                ExecutionContext.SuppressFlow();
-                restoreFlow = true;
-            }
-
-            _ = Task.Run(work, CancellationToken.None);
-        }
-        finally
-        {
-            if (restoreFlow)
-            {
-                ExecutionContext.RestoreFlow();
-            }
-        }
-    }
-
     private async ValueTask WaitForHardTrimSlowAsync(CancellationToken cancellationToken)
     {
         this.backpressureBlocksCounter.Add(1);
@@ -205,7 +183,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         if (shouldHardTrim)
         {
             this.backpressureBlocksCounter.Add(1);
-            RunDetachedBackgroundTask(() => this.ExecuteHardTrimAsync(CancellationToken.None));
+            _ = DetachedTaskRunner.Run(() => this.ExecuteHardTrimAsync(CancellationToken.None));
         }
     }
 
@@ -357,7 +335,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
     {
         var cts = new CancellationTokenSource();
         this.softTrimCts = cts;
-        RunDetachedBackgroundTask(() => this.ExecuteSoftTrimCommandInternalAsync());
+        _ = DetachedTaskRunner.Run(() => this.ExecuteSoftTrimCommandInternalAsync());
     }
 
     private async Task ExecuteSoftTrimCommandInternalAsync()
@@ -455,14 +433,12 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         var replicaContext = this.serviceProvider.GetRequiredService<ReplicaContext>();
         var versionVectorManager = this.serviceProvider.GetRequiredService<IShardVersionVectorManager>();
         var orchestrator = this.serviceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
-        var clusterTracker = this.serviceProvider.GetService<IClusterStateTracker>();
-        var syncService = this.serviceProvider.GetService<IVersionVectorSyncService>();
+        var journalTrimService = this.serviceProvider.GetService<ICrdtJournalTrimService>();
 
         var safelyPersistedMap = versionVectorManager.GetFullSnapshot();
         MergeActiveDocumentVersionVectors(orchestrator, safelyPersistedMap, this.observedJournalShardIds.Keys, this.observedMaxShardClocks);
 
-        var isMemoryStorage = this.storage is MemoryCrdtStorage
-            || (this.storage is BufferedDistributedCrdtStorageDecorator decorator && decorator.InnerStorage is MemoryCrdtStorage);
+        var isMemoryStorage = this.storage.IsPureMemoryStorage();
 
         // When backed purely by ephemeral MemoryCrdtStorage, live documents are already resident in RAM inside
         // CrdtDocumentOrchestrator. Serializing all active documents into byte[] arrays inside MemoryCrdtStorage
@@ -494,12 +470,16 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
             await this.storage.SaveShardVersionVectorMapAsync(replicaContext.ReplicaId, safelyPersistedMap, cancellationToken).ConfigureAwait(false);
         }
 
-        var clusterStates = clusterTracker?.GetClusterStates();
         var countBeforeUpdate = Volatile.Read(ref this.estimatedJournalCount);
         var softThreshold = this.options.Value.JournalSoftTrimThreshold;
         var hardThreshold = this.options.Value.JournalHardTrimThreshold;
         var isThresholdExceeded = (softThreshold > 0 && countBeforeUpdate >= softThreshold) ||
                                   (hardThreshold > 0 && countBeforeUpdate >= hardThreshold);
+
+        var registryShardId = orchestrator.Registry?.ShardId;
+        IReadOnlyList<TrackedClusterPeerStateDto> eligiblePeers = journalTrimService != null
+            ? await journalTrimService.GetEligibleGmvvPeersAsync(cancellationToken).ConfigureAwait(false)
+            : Array.Empty<TrackedClusterPeerStateDto>();
 
         var trimmedShards = new HashSet<string>(StringComparer.Ordinal);
         long remainingCount = 0;
@@ -508,26 +488,28 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
             trimmedShards.Add(shardKvp.Key);
             IReadOnlyDictionary<string, long> trimVector = shardKvp.Value.Versions.AsReadOnly();
 
-            // Prefer trimming up to the Cluster Global Minimum Version Vector (GMVV) when peers are known
-            // so lagging peers can still catch up via journaled patches instead of triggering full snapshot storms.
-            if (clusterStates != null && clusterStates.Count > 0 && syncService != null)
+            // Prefer trimming up to the unified topology- and shard-ring-aware Cluster GMVV when eligible peers exist
+            // so connected and temporarily offline peers can still catch up via journaled patches instead of snapshot storms.
+            if (journalTrimService != null && eligiblePeers.Count > 0)
             {
-                var shardVectors = new List<DottedVersionVector>(clusterStates.Count + 1) { shardKvp.Value };
-                for (int i = 0; i < clusterStates.Count; i++)
-                {
-                    if (clusterStates[i].TryGetValue(shardKvp.Key, out var peerDvv))
-                    {
-                        shardVectors.Add(peerDvv);
-                    }
-                }
+                var gmvvEvaluation = await journalTrimService.CalculateShardGmvvAsync(
+                    shardKvp.Key,
+                    shardKvp.Value,
+                    registryShardId,
+                    eligiblePeers,
+                    cancellationToken).ConfigureAwait(false);
 
-                if (shardVectors.Count > 1)
+                if (gmvvEvaluation.HasEligiblePeers)
                 {
-                    trimVector = syncService.CalculateGlobalMinimumVersionVector(shardVectors);
+                    trimVector = gmvvEvaluation.GlobalMinimumVersionVector;
                 }
             }
 
-            await this.storage.TrimAsync(shardKvp.Key, trimVector, cancellationToken).ConfigureAwait(false);
+            if (trimVector.Count > 0)
+            {
+                await this.storage.TrimAsync(shardKvp.Key, trimVector, cancellationToken).ConfigureAwait(false);
+            }
+
             var shardJournalCount = await this.storage.GetJournalCountAsync(shardKvp.Key, cancellationToken).ConfigureAwait(false);
 
             remainingCount += shardJournalCount;

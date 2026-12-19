@@ -9,6 +9,7 @@ using Ama.CRDT.Models;
 using Ama.CRDT.Services;
 using Ama.CRDT.Services.Pooling;
 using Ama.CRDT.Services.Versioning;
+using Ama.Enterprise.CRDT.Distributed.Extensions;
 
 /// <summary>
 /// Default implementation of <see cref="IShardVersionVectorManager"/> that synchronizes and isolates all mutations to <see cref="ReplicaContext.ShardVersionVectors"/>.
@@ -67,7 +68,7 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
             var map = new ShardVersionVectorMap();
             if (sourceMap.TryGetValue(shardId, out var dvv))
             {
-                map[shardId] = CloneDvv(dvv, stringPool);
+                map[shardId] = dvv.Clone(stringPool, lockSource: true);
             }
             return map;
         }
@@ -90,7 +91,7 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
                     continue;
                 }
 
-                map[stringPool.GetOrAdd(shardKvp.Key)] = CloneDvv(shardKvp.Value, stringPool);
+                map[stringPool.GetOrAdd(shardKvp.Key)] = shardKvp.Value.Clone(stringPool, lockSource: true);
             }
             return map;
         }
@@ -105,7 +106,7 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
             var map = new ShardVersionVectorMap();
             foreach (var shardKvp in sourceMap)
             {
-                map[stringPool.GetOrAdd(shardKvp.Key)] = CloneDvv(shardKvp.Value, stringPool);
+                map[stringPool.GetOrAdd(shardKvp.Key)] = shardKvp.Value.Clone(stringPool, lockSource: true);
             }
             return map;
         }
@@ -242,7 +243,7 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
         DottedVersionVector clonedIncoming;
         lock (SyncRoot)
         {
-            clonedIncoming = CloneDvv(incomingDvv, stringPool);
+            clonedIncoming = incomingDvv.Clone(stringPool, lockSource: true);
         }
 
         docMap.AddOrUpdate(
@@ -273,7 +274,7 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
         var dvvList = new List<DottedVersionVector>(docMap.Count);
         foreach (var docDvv in docMap.Values)
         {
-            dvvList.Add(CloneDvv(docDvv, stringPool));
+            dvvList.Add(docDvv.Clone(stringPool, lockSource: true));
         }
 
         if (dvvList.Count >= activeShardDocumentIds.Count)
@@ -398,7 +399,7 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
             foreach (var kvp in savedMap)
             {
                 var pooledKey = stringPool.GetOrAdd(kvp.Key);
-                sourceMap[pooledKey] = CloneDvv(kvp.Value, stringPool);
+                sourceMap[pooledKey] = kvp.Value.Clone(stringPool, lockSource: true);
             }
         }
     }
@@ -487,7 +488,7 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
         var sourceMap = replicaContext.ShardVersionVectors;
         lock (sourceMap)
         {
-            var clonedIncoming = CloneDvv(incomingDvv, stringPool);
+            var clonedIncoming = incomingDvv.Clone(stringPool, lockSource: true);
             if (!sourceMap.TryGetValue(shardId, out var dvv))
             {
                 dvv = new DottedVersionVector();
@@ -514,40 +515,6 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
                     dvv.Merge(clonedIncoming);
                 }
             }
-        }
-    }
-
-    private static DottedVersionVector CloneDvv(DottedVersionVector dvv, ICrdtStringPool stringPool)
-    {
-        lock (dvv)
-        {
-            var versionsCount = dvv.Versions?.Count ?? 0;
-            var copiedVersions = new Dictionary<string, long>(versionsCount, StringComparer.Ordinal);
-            if (versionsCount > 0)
-            {
-                foreach (var kvp in dvv.Versions!)
-                {
-                    if (kvp.Value > 0)
-                    {
-                        copiedVersions[stringPool.GetOrAdd(kvp.Key)] = kvp.Value;
-                    }
-                }
-            }
-
-            var dotsCount = dvv.Dots?.Count ?? 0;
-            var copiedDots = new Dictionary<string, ISet<long>>(dotsCount, StringComparer.Ordinal);
-            if (dotsCount > 0)
-            {
-                foreach (var kvp in dvv.Dots!)
-                {
-                    if (kvp.Value.Count > 0)
-                    {
-                        copiedDots[stringPool.GetOrAdd(kvp.Key)] = new HashSet<long>(kvp.Value);
-                    }
-                }
-            }
-
-            return new DottedVersionVector(copiedVersions, copiedDots);
         }
     }
 

@@ -10,9 +10,12 @@ using Ama.CRDT.Services;
 using Ama.CRDT.Services.Pooling;
 using Ama.CRDT.Services.Serialization;
 using Ama.CRDT.Services.Versioning;
+using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services.Documents;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
+using Ama.Enterprise.CRDT.Distributed.Services.Orchestration;
+using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
 using Ama.Enterprise.P2p.Models.Core;
@@ -465,7 +468,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
 
         foreach (var kvp in state)
         {
-            if (!string.IsNullOrWhiteSpace(kvp.Key) && !IsVersionVectorEmpty(kvp.Value))
+            if (!string.IsNullOrWhiteSpace(kvp.Key) && !kvp.Value.IsEmpty())
             {
                 pendingAdvisoryShards[stringPool.GetOrAdd(kvp.Key)] = 1;
             }
@@ -755,46 +758,49 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
             }
         }
 
-        if (orchestrator is CrdtDocumentOrchestrator concreteOrchestrator)
+        var shardCatalogIndex = (orchestrator as CrdtDocumentOrchestrator)?.ShardCatalogIndex
+            ?? serviceProvider.GetService<IShardCatalogIndex>();
+
+        if (shardCatalogIndex != null)
         {
-            foreach (var doc in concreteOrchestrator.EnumerateActiveDocuments())
+            await shardCatalogIndex.EnsureSynchronizedAsync(orchestrator, cancellationToken).ConfigureAwait(false);
+            foreach (var indexedShardId in shardCatalogIndex.GetIndexedShardIds())
             {
-                if (!string.Equals(doc.ShardId, registryShardId, StringComparison.Ordinal))
+                if (!string.IsNullOrWhiteSpace(indexedShardId) &&
+                    !string.Equals(indexedShardId, registryShardId, StringComparison.Ordinal))
                 {
-                    candidateSet.Add(doc.ShardId);
+                    candidateSet.Add(indexedShardId);
                 }
             }
         }
         else
         {
-            var activeDocs = orchestrator.GetActiveDocuments();
-            for (int i = 0; i < activeDocs.Count; i++)
+            foreach (var doc in orchestrator.EnumerateActiveDocuments(includeRegistry: false))
             {
-                var doc = activeDocs[i];
                 if (!string.Equals(doc.ShardId, registryShardId, StringComparison.Ordinal))
                 {
                     candidateSet.Add(doc.ShardId);
                 }
             }
-        }
 
-        if (orchestrator.Registry != null)
-        {
-            var registryData = orchestrator.Registry.ReadData();
-            if (registryData?.Documents is { Count: > 0 })
+            if (orchestrator.Registry != null)
             {
-                foreach (var entry in registryData.Documents.Values)
+                var registryData = orchestrator.Registry.ReadData();
+                if (registryData?.Documents is { Count: > 0 })
                 {
-                    if (entry == null || entry.IsDeleted)
+                    foreach (var entry in registryData.Documents.Values)
                     {
-                        continue;
-                    }
+                        if (entry == null || entry.IsDeleted)
+                        {
+                            continue;
+                        }
 
-                    var resolvedShardId = await orchestrator.TryGetShardIdAsync(entry.DocumentId, entry.TypeAlias, cancellationToken).ConfigureAwait(false);
-                    if (!string.IsNullOrWhiteSpace(resolvedShardId) &&
-                        !string.Equals(resolvedShardId, registryShardId, StringComparison.Ordinal))
-                    {
-                        candidateSet.Add(stringPool.GetOrAdd(resolvedShardId));
+                        var resolvedShardId = await orchestrator.TryGetShardIdAsync(entry.DocumentId, entry.TypeAlias, cancellationToken).ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(resolvedShardId) &&
+                            !string.Equals(resolvedShardId, registryShardId, StringComparison.Ordinal))
+                        {
+                            candidateSet.Add(stringPool.GetOrAdd(resolvedShardId));
+                        }
                     }
                 }
             }
@@ -859,7 +865,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         var isRecentlyPromoted = !isRegistryShard && recentlyPromotedShards.ContainsKey(shardId);
         var localSnap = versionVectorManager.GetShardSnapshot(shardId);
         localSnap.TryGetValue(shardId, out var localDvv);
-        var isLocalEmpty = localDvv == null || IsVersionVectorEmpty(localDvv);
+        var isLocalEmpty = localDvv.IsEmpty();
 
         if (!hasAdvisory && !isRecentlyPromoted && !isLocalEmpty)
         {
@@ -936,7 +942,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         DottedVersionVector peerDvv,
         string shardId)
     {
-        if (IsVersionVectorEmpty(peerDvv))
+        if (peerDvv.IsEmpty())
         {
             return false;
         }
@@ -953,7 +959,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         }
 
         // Cold-start or amnesia recovery where the remote peer holds causal history for our own replica ID while our local shard DVV is empty.
-        return IsVersionVectorEmpty(localDvv) && !IsVersionVectorEmpty(peerDvv);
+        return localDvv.IsEmpty() && !peerDvv.IsEmpty();
     }
 
     private async Task<bool> ExecuteSingleShardPullWithFailoverAsync(
@@ -1054,7 +1060,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         var pageSize = Math.Max(1, options.SnapshotPullPageSize);
         var maxPayloadBytes = Math.Max(1024, options.SnapshotPullMaxResponseBytes);
         var timeout = TimeSpan.FromMilliseconds(Math.Max(100, options.SnapshotPullTimeoutMilliseconds));
-        var wireScopeId = GetWireScopeId();
+        var wireScopeId = ScopeMeshResolver.GetWireScopeId(serviceProvider);
 
         IList<string>? pinnedShardDocIds = null;
         var mergedCompositeKeys = new HashSet<string>(StringComparer.Ordinal);
@@ -1104,7 +1110,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                     response.ConsistentShardState);
 
                 conservativeShardState = conservativeShardState == null
-                    ? CloneShardMap(response.ConsistentShardState)
+                    ? response.ConsistentShardState.Clone(stringPool)
                     : IntersectShardStateFloor(conservativeShardState, response.ConsistentShardState, shardId);
             }
 
@@ -1286,7 +1292,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
 
         var activeMeshPeerSet = await TryGetActiveMeshPeerSetAsync(cancellationToken).ConfigureAwait(false);
         var topologyProvider = serviceProvider.GetService<IScopeTopologyProvider>();
-        var logicalScopeId = GetLogicalScopeId();
+        var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
 
         var trackedPeers = clusterStateTracker.GetTrackedPeerStates();
         if (trackedPeers.Count == 0)
@@ -1411,7 +1417,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
             return null;
         }
 
-        var boundMeshIds = GetBoundMeshIds();
+        var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext.ReplicaId);
         if (boundMeshIds.Count == 0)
         {
             return null;
@@ -1446,7 +1452,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                 ? options.AntiEntropyBusyQueueThreshold
                 : 100;
             var totalPending = 0;
-            var boundMeshIds = GetBoundMeshIds();
+            var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext.ReplicaId);
             foreach (var meshId in boundMeshIds)
             {
                 var inboundQueue = serviceProvider.GetKeyedService<IInboundMessageQueue<IMeshMessage>>(meshId);
@@ -1467,56 +1473,6 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         return false;
     }
 
-    private HashSet<string> GetBoundMeshIds()
-    {
-        var meshIds = new HashSet<string>(StringComparer.Ordinal);
-        var scopeContext = serviceProvider.GetService<CrdtScopeContext>();
-        var hostReplicaId = scopeContext?.HostReplicaId;
-        var localReplicaId = replicaContext.ReplicaId;
-
-        foreach (var registration in serviceProvider.GetServices<DistributedCrdtP2pRegistration>())
-        {
-            if ((string.Equals(registration.ReplicaId, localReplicaId, StringComparison.Ordinal) ||
-                 (!string.IsNullOrWhiteSpace(hostReplicaId) && string.Equals(registration.ReplicaId, hostReplicaId, StringComparison.Ordinal))) &&
-                !string.IsNullOrWhiteSpace(registration.MeshId))
-            {
-                meshIds.Add(registration.MeshId);
-            }
-        }
-
-        if (meshIds.Count == 0)
-        {
-            foreach (var mesh in serviceProvider.GetServices<P2pMeshMetadata>())
-            {
-                if (!string.IsNullOrWhiteSpace(mesh.MeshId))
-                {
-                    meshIds.Add(mesh.MeshId);
-                }
-            }
-        }
-
-        return meshIds;
-    }
-
-    private string GetLogicalScopeId()
-    {
-        var scopeContext = serviceProvider.GetService<CrdtScopeContext>();
-        return !string.IsNullOrWhiteSpace(scopeContext?.ScopeId) ? scopeContext.ScopeId : replicaContext.ReplicaId;
-    }
-
-    private string? GetWireScopeId()
-    {
-        var scopeContext = serviceProvider.GetService<CrdtScopeContext>();
-        if (scopeContext != null &&
-            !string.IsNullOrWhiteSpace(scopeContext.ScopeId) &&
-            !string.Equals(scopeContext.ScopeId, scopeContext.HostReplicaId, StringComparison.Ordinal))
-        {
-            return scopeContext.ScopeId;
-        }
-
-        return null;
-    }
-
     private long ComputeNewLeaseExpirationTicks(bool isQueued)
     {
         var timeoutMs = Math.Max(1_000L, options.SnapshotPullTimeoutMilliseconds);
@@ -1524,20 +1480,20 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         return Environment.TickCount64 + windowMs;
     }
 
-        private void PruneExpiredLeases()
+    private void PruneExpiredLeases()
+    {
+        var nowTicks = Environment.TickCount64;
+        foreach (var kvp in activeShardLeases)
         {
-            var nowTicks = Environment.TickCount64;
-            foreach (var kvp in activeShardLeases)
+            if (!kvp.Value.IsExecuting && nowTicks >= kvp.Value.LeaseExpiresAtTicks)
             {
-                if (!kvp.Value.IsExecuting && nowTicks >= kvp.Value.LeaseExpiresAtTicks)
+                if (activeShardLeases.TryRemove(kvp))
                 {
-                    if (activeShardLeases.TryRemove(kvp))
-                    {
-                        kvp.Value.CompletionTcs.TrySetResult(false);
-                    }
+                    kvp.Value.CompletionTcs.TrySetResult(false);
                 }
             }
         }
+    }
 
     private void IncrementPeerLeaseCount(string peerReplicaId)
     {
@@ -1560,60 +1516,6 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                 return;
             }
         }
-    }
-
-    private static bool IsVersionVectorEmpty(DottedVersionVector dvv)
-    {
-        if (dvv.Versions != null)
-        {
-            foreach (var v in dvv.Versions.Values)
-            {
-                if (v > 0)
-                {
-                    return false;
-                }
-            }
-        }
-
-        if (dvv.Dots != null)
-        {
-            foreach (var dots in dvv.Dots.Values)
-            {
-                if (dots != null && dots.Count > 0)
-                {
-                    return false;
-                }
-            }
-        }
-
-        return true;
-    }
-
-    private static ShardVersionVectorMap CloneShardMap(ShardVersionVectorMap source)
-    {
-        var copy = new ShardVersionVectorMap();
-        foreach (var kvp in source)
-        {
-            var versions = kvp.Value.Versions != null
-                ? new Dictionary<string, long>(kvp.Value.Versions, StringComparer.Ordinal)
-                : new Dictionary<string, long>(StringComparer.Ordinal);
-
-            var dots = new Dictionary<string, ISet<long>>(StringComparer.Ordinal);
-            if (kvp.Value.Dots != null)
-            {
-                foreach (var dotKvp in kvp.Value.Dots)
-                {
-                    if (dotKvp.Value is { Count: > 0 })
-                    {
-                        dots[dotKvp.Key] = new HashSet<long>(dotKvp.Value);
-                    }
-                }
-            }
-
-            copy[kvp.Key] = new DottedVersionVector(versions, dots);
-        }
-
-        return copy;
     }
 
     private static ShardVersionVectorMap IntersectShardStateFloor(

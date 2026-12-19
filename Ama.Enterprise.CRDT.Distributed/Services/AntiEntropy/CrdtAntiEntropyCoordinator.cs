@@ -12,11 +12,14 @@ using Ama.CRDT.Services.Pooling;
 using Ama.CRDT.Services.Serialization;
 using Ama.CRDT.Services.Versioning;
 using Ama.Enterprise.CRDT.Distributed;
+using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 using Ama.Enterprise.CRDT.Distributed.Services.Documents;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
+using Ama.Enterprise.CRDT.Distributed.Services.Orchestration;
+using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
 using Ama.Enterprise.P2p.Models.Core;
@@ -77,9 +80,8 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         var versionVectorManager = serviceProvider.GetService<IShardVersionVectorManager>();
         var pullCoordinator = serviceProvider.GetService<ICrdtSnapshotPullCoordinator>();
 
-        var orchestratorPending = (orchestrator as CrdtDocumentOrchestrator)?.PendingCommandCount ?? 0;
         var inboundNetworkDepth = GetPendingInboundNetworkQueueDepth();
-        var queueDepth = orchestratorPending + (commandPipeline?.PendingCommandCount ?? 0) + inboundNetworkDepth;
+        var queueDepth = GetScopePendingCommandCount(orchestrator, commandPipeline) + inboundNetworkDepth;
         var busyThreshold = options.AntiEntropyBusyQueueThreshold;
         var isPipelineOverloaded = (busyThreshold > 0 && queueDepth >= busyThreshold) || inboundNetworkDepth > 0;
         if (!isPipelineOverloaded)
@@ -194,8 +196,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             }
         }
 
-        var postOrchestratorPending = (orchestrator as CrdtDocumentOrchestrator)?.PendingCommandCount ?? 0;
-        var postQueueDepth = postOrchestratorPending + (commandPipeline?.PendingCommandCount ?? 0) + GetPendingInboundNetworkQueueDepth();
+        var postQueueDepth = GetScopePendingCommandCount(orchestrator, commandPipeline) + GetPendingInboundNetworkQueueDepth();
         return new CrdtAntiEntropyWorkLoadDto(
             isBusy: false,
             pendingQueueDepth: Math.Max(queueDepth, postQueueDepth),
@@ -235,8 +236,8 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         try
         {
             var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-            var logicalScopeId = GetLogicalScopeId(replicaContext.ReplicaId);
-            if (!await CanCommunicateScopeWithPeerAsync(logicalScopeId, targetPeerId.Value.ToString(), "CrdtSync", cancellationToken).ConfigureAwait(false))
+            var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
+            if (!await ScopeMeshResolver.CanCommunicateScopeWithPeerAsync(serviceProvider, logicalScopeId, targetPeerId.Value.ToString(), null, "CrdtSync", cancellationToken).ConfigureAwait(false))
             {
                 return;
             }
@@ -275,7 +276,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 "CrdtSync",
                 payload,
                 replicaContext.ReplicaId,
-                ScopeId: GetWireScopeId());
+                ScopeId: ScopeMeshResolver.GetWireScopeId(serviceProvider));
             var finalBytes = serializer.SerializeToBytes(wrapper);
 
             RecordOutboundIdentityAnnouncement(targetPeerId);
@@ -311,33 +312,37 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         }
 
         var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-        var logicalScopeId = GetLogicalScopeId(replicaContext.ReplicaId);
-        var isExpected = await CanReplicateScopeToPeerAsync(logicalScopeId, targetPeerId.Value.ToString(), "CrdtSnapshot", cancellationToken).ConfigureAwait(false);
+        var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
+        var isExpected = await ScopeMeshResolver.CanReplicateScopeToPeerAsync(serviceProvider, logicalScopeId, targetPeerId.Value.ToString(), null, "CrdtSnapshot", cancellationToken).ConfigureAwait(false);
         if (!isExpected)
         {
             logger.LogWarning("Rejected snapshot request for document {DocumentId} from excluded peer {PeerId}.", documentId, targetPeerId.Value);
             return;
         }
 
-        if (!IsPeerConnectedInBoundMeshes(replicaContext.ReplicaId, targetPeerId, cancellationToken))
+        if (!await IsPeerConnectedInBoundMeshesAsync(replicaContext.ReplicaId, targetPeerId, cancellationToken).ConfigureAwait(false))
         {
             logger.LogWarning("Rejected snapshot request for document {DocumentId} from peer {PeerId} not connected in replica {ReplicaId} bound meshes.", documentId, targetPeerId.Value, replicaContext.ReplicaId);
             return;
         }
 
-        var activeDocs = orchestrator.GetActiveDocuments();
         IDistributedCrdtDocument? targetDoc = null;
-
-        for (int i = 0; i < activeDocs.Count; i++)
+        if (orchestrator is CrdtDocumentOrchestrator concreteOrchestrator)
         {
-            var doc = activeDocs[i];
-            if (string.Equals(doc.DocumentId, documentId, StringComparison.Ordinal) &&
-                (string.IsNullOrWhiteSpace(typeAlias) ||
-                 string.Equals(doc.TypeAlias, typeAlias, StringComparison.Ordinal) ||
-                 string.Equals(documentId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal)))
+            targetDoc = concreteOrchestrator.TryGetActiveOrDemotingDocument(documentId, typeAlias);
+        }
+        else
+        {
+            foreach (var doc in orchestrator.EnumerateActiveDocuments())
             {
-                targetDoc = doc;
-                break;
+                if (string.Equals(doc.DocumentId, documentId, StringComparison.Ordinal) &&
+                    (string.IsNullOrWhiteSpace(typeAlias) ||
+                     string.Equals(doc.TypeAlias, typeAlias, StringComparison.Ordinal) ||
+                     string.Equals(documentId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal)))
+                {
+                    targetDoc = doc;
+                    break;
+                }
             }
         }
 
@@ -433,7 +438,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 payload,
                 replicaContext.ReplicaId,
                 documentTypeAlias,
-                GetWireScopeId());
+                ScopeMeshResolver.GetWireScopeId(serviceProvider));
             var finalBytes = serializer.SerializeToBytes(wrapper);
 
             RecordOutboundIdentityAnnouncement(targetPeerId);
@@ -452,7 +457,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
     public IDisposable? TryAcquireAntiEntropyWorkScope(int orchestratorPendingCommandCount)
     {
         var commandPipeline = serviceProvider.GetService<IDocumentCommandPipeline>();
-        var queueDepth = orchestratorPendingCommandCount + (commandPipeline?.PendingCommandCount ?? 0) + GetPendingInboundNetworkQueueDepth();
+        var queueDepth = Math.Max(orchestratorPendingCommandCount, commandPipeline?.PendingCommandCount ?? 0) + GetPendingInboundNetworkQueueDepth();
         var busyThreshold = options.AntiEntropyBusyQueueThreshold;
         if (busyThreshold > 0 && queueDepth >= busyThreshold)
         {
@@ -476,7 +481,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         }
 
         var commandPipeline = serviceProvider.GetService<IDocumentCommandPipeline>();
-        var queueDepth = orchestratorPendingCommandCount + (commandPipeline?.PendingCommandCount ?? 0) + GetPendingInboundNetworkQueueDepth();
+        var queueDepth = Math.Max(orchestratorPendingCommandCount, commandPipeline?.PendingCommandCount ?? 0) + GetPendingInboundNetworkQueueDepth();
         var busyThreshold = options.AntiEntropyBusyQueueThreshold;
         if (busyThreshold > 0 && queueDepth >= busyThreshold)
         {
@@ -569,10 +574,10 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             }
 
             var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-            var logicalScopeId = GetLogicalScopeId(replicaContext.ReplicaId);
+            var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
             var versionVectorManager = serviceProvider.GetRequiredService<IShardVersionVectorManager>();
             var serializer = serviceProvider.GetRequiredService<ICrdtSerializer>();
-            var boundMeshIds = GetBoundMeshIds(replicaContext.ReplicaId);
+            var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext.ReplicaId);
 
             var activeAuthorizedPeers = new List<PeerId>();
             var seenPeerGuids = new HashSet<Guid>();
@@ -587,7 +592,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                         continue;
                     }
 
-                    if (await CanCommunicateScopeWithPeerAsync(logicalScopeId, peer.Id.Value.ToString(), "CrdtSync", cancellationToken).ConfigureAwait(false))
+                    if (await ScopeMeshResolver.CanCommunicateScopeWithPeerAsync(serviceProvider, logicalScopeId, peer.Id.Value.ToString(), null, "CrdtSync", cancellationToken).ConfigureAwait(false))
                     {
                         activeAuthorizedPeers.Add(peer.Id);
                     }
@@ -628,7 +633,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 "CrdtSync",
                 payload,
                 replicaContext.ReplicaId,
-                ScopeId: GetWireScopeId());
+                ScopeId: ScopeMeshResolver.GetWireScopeId(serviceProvider));
             var finalBytes = serializer.SerializeToBytes(wrapper);
 
             for (int i = 0; i < activeAuthorizedPeers.Count; i++)
@@ -643,7 +648,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             var clusterTracker = serviceProvider.GetService<IClusterStateTracker>();
             var syncService = serviceProvider.GetService<IVersionVectorSyncService>();
 
-            if (storage == null || !IsPureMemoryStorage(storage) || clusterTracker == null || syncService == null)
+            if (storage == null || !storage.IsPureMemoryStorage() || clusterTracker == null || syncService == null)
             {
                 return;
             }
@@ -733,7 +738,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         try
         {
             var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-            var logicalScopeId = GetLogicalScopeId(replicaContext.ReplicaId);
+            var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
             var peerRegistry = serviceProvider.GetService<IPeerRegistry>();
             if (peerRegistry == null)
             {
@@ -741,7 +746,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             }
 
             var clusterTracker = serviceProvider.GetService<IClusterStateTracker>();
-            var boundMeshIds = GetBoundMeshIds(replicaContext.ReplicaId);
+            var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext.ReplicaId);
 
             var validPeers = new List<PeerId>();
             List<PeerId>? unmappedPeers = null;
@@ -758,7 +763,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                     }
 
                     var networkIdStr = peer.Id.Value.ToString();
-                    var isExpected = await CanCommunicateScopeWithPeerAsync(logicalScopeId, networkIdStr, "CrdtSync", cancellationToken).ConfigureAwait(false);
+                    var isExpected = await ScopeMeshResolver.CanCommunicateScopeWithPeerAsync(serviceProvider, logicalScopeId, networkIdStr, null, "CrdtSync", cancellationToken).ConfigureAwait(false);
                     if (isExpected)
                     {
                         if (clusterTracker != null && string.IsNullOrWhiteSpace(clusterTracker.GetReplicaIdByPeerId(networkIdStr)))
@@ -814,8 +819,8 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         try
         {
             var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-            var logicalScopeId = GetLogicalScopeId(replicaContext.ReplicaId);
-            var isExpected = await CanCommunicateScopeWithPeerAsync(logicalScopeId, targetPeerId.Value.ToString(), "CrdtSync", cancellationToken).ConfigureAwait(false);
+            var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
+            var isExpected = await ScopeMeshResolver.CanCommunicateScopeWithPeerAsync(serviceProvider, logicalScopeId, targetPeerId.Value.ToString(), null, "CrdtSync", cancellationToken).ConfigureAwait(false);
             if (!isExpected)
             {
                 return;
@@ -859,7 +864,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 "CrdtSync",
                 payload,
                 replicaContext.ReplicaId,
-                ScopeId: GetWireScopeId());
+                ScopeId: ScopeMeshResolver.GetWireScopeId(serviceProvider));
             var finalBytes = serializer.SerializeToBytes(wrapper);
 
             RecordOutboundIdentityAnnouncement(targetPeerId);
@@ -879,7 +884,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         try
         {
             var replicaContext = serviceProvider.GetService<ReplicaContext>();
-            var boundMeshIds = GetBoundMeshIds(replicaContext?.ReplicaId);
+            var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext?.ReplicaId);
             var total = 0;
 
             foreach (var meshId in boundMeshIds)
@@ -899,99 +904,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         }
     }
 
-    private HashSet<string> GetBoundMeshIds(string? localReplicaId)
-    {
-        var meshIds = new HashSet<string>(StringComparer.Ordinal);
-        var scopeContext = serviceProvider.GetService<CrdtScopeContext>();
-        var hostReplicaId = scopeContext?.HostReplicaId;
-
-        if (!string.IsNullOrWhiteSpace(localReplicaId) || !string.IsNullOrWhiteSpace(hostReplicaId))
-        {
-            var p2pRegistrations = serviceProvider.GetServices<DistributedCrdtP2pRegistration>();
-            foreach (var registration in p2pRegistrations)
-            {
-                if ((string.Equals(registration.ReplicaId, localReplicaId, StringComparison.Ordinal) ||
-                     (!string.IsNullOrWhiteSpace(hostReplicaId) && string.Equals(registration.ReplicaId, hostReplicaId, StringComparison.Ordinal))) &&
-                    !string.IsNullOrWhiteSpace(registration.MeshId))
-                {
-                    meshIds.Add(registration.MeshId);
-                }
-            }
-        }
-
-        if (meshIds.Count == 0)
-        {
-            var meshes = serviceProvider.GetServices<P2pMeshMetadata>();
-            foreach (var mesh in meshes)
-            {
-                if (!string.IsNullOrWhiteSpace(mesh.MeshId))
-                {
-                    meshIds.Add(mesh.MeshId);
-                }
-            }
-        }
-
-        return meshIds;
-    }
-
-    private string GetLogicalScopeId(string fallbackReplicaId)
-    {
-        var scopeContext = serviceProvider.GetService<CrdtScopeContext>();
-        return !string.IsNullOrWhiteSpace(scopeContext?.ScopeId) ? scopeContext.ScopeId : fallbackReplicaId;
-    }
-
-    private string? GetWireScopeId()
-    {
-        var scopeContext = serviceProvider.GetService<CrdtScopeContext>();
-        if (scopeContext != null &&
-            !string.IsNullOrWhiteSpace(scopeContext.ScopeId) &&
-            !string.Equals(scopeContext.ScopeId, scopeContext.HostReplicaId, StringComparison.Ordinal))
-        {
-            return scopeContext.ScopeId;
-        }
-
-        return null;
-    }
-
-    private async ValueTask<bool> CanReplicateScopeToPeerAsync(
-        string scopeId,
-        string peerNetworkId,
-        string messageType,
-        CancellationToken cancellationToken)
-    {
-        var topologyProvider = serviceProvider.GetService<IScopeTopologyProvider>();
-        if (topologyProvider != null)
-        {
-            return await topologyProvider.CanReplicateScopeToPeerAsync(
-                new ScopeAccessContext(scopeId, peerNetworkId, null, messageType),
-                cancellationToken).ConfigureAwait(false);
-        }
-
-        return true;
-    }
-
-    private async ValueTask<bool> CanCommunicateScopeWithPeerAsync(
-        string scopeId,
-        string peerNetworkId,
-        string messageType,
-        CancellationToken cancellationToken)
-    {
-        var topologyProvider = serviceProvider.GetService<IScopeTopologyProvider>();
-        if (topologyProvider != null)
-        {
-            var ctx = new ScopeAccessContext(scopeId, peerNetworkId, null, messageType);
-            if (await topologyProvider.CanReplicateScopeToPeerAsync(ctx, cancellationToken).ConfigureAwait(false))
-            {
-                return true;
-            }
-
-            return await topologyProvider.CanAcceptScopeFromPeerAsync(ctx, cancellationToken).ConfigureAwait(false);
-        }
-
-        return true;
-    }
-
-    private bool IsPeerConnectedInBoundMeshes(string localReplicaId, PeerId targetPeerId, CancellationToken cancellationToken)
+    private async ValueTask<bool> IsPeerConnectedInBoundMeshesAsync(string localReplicaId, PeerId targetPeerId, CancellationToken cancellationToken)
     {
         var peerRegistry = serviceProvider.GetService<IPeerRegistry>();
         if (peerRegistry == null)
@@ -999,7 +912,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             return true;
         }
 
-        var boundMeshIds = GetBoundMeshIds(localReplicaId);
+        var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, localReplicaId);
         if (boundMeshIds.Count == 0)
         {
             return true;
@@ -1008,7 +921,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         var hasAnyRegisteredPeers = false;
         foreach (var meshId in boundMeshIds)
         {
-            var peers = peerRegistry.GetPeersByStatusAsync(meshId, PeerStatus.Active, cancellationToken).GetAwaiter().GetResult();
+            var peers = await peerRegistry.GetPeersByStatusAsync(meshId, PeerStatus.Active, cancellationToken).ConfigureAwait(false);
             foreach (var peer in peers)
             {
                 hasAnyRegisteredPeers = true;
@@ -1031,15 +944,15 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         }
 
         var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-        var logicalScopeId = GetLogicalScopeId(replicaContext.ReplicaId);
-        var boundMeshIds = GetBoundMeshIds(replicaContext.ReplicaId);
+        var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
+        var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext.ReplicaId);
 
         foreach (var meshId in boundMeshIds)
         {
             var activePeers = await peerRegistry.GetPeersByStatusAsync(meshId, PeerStatus.Active, cancellationToken).ConfigureAwait(false);
             foreach (var peer in activePeers)
             {
-                if (await CanCommunicateScopeWithPeerAsync(logicalScopeId, peer.Id.Value.ToString(), "CrdtSync", cancellationToken).ConfigureAwait(false))
+                if (await ScopeMeshResolver.CanCommunicateScopeWithPeerAsync(serviceProvider, logicalScopeId, peer.Id.Value.ToString(), null, "CrdtSync", cancellationToken).ConfigureAwait(false))
                 {
                     return true;
                 }
@@ -1062,20 +975,9 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 
         if (versionVectorManager == null)
         {
-            if (orchestrator is CrdtDocumentOrchestrator concreteOrchestrator)
+            foreach (var doc in orchestrator.EnumerateActiveDocuments(includeRegistry: false))
             {
-                foreach (var doc in concreteOrchestrator.EnumerateActiveDocuments())
-                {
-                    activeShardIds.Add(doc.ShardId);
-                }
-            }
-            else
-            {
-                var activeDocs = orchestrator.GetActiveDocuments();
-                for (int i = 0; i < activeDocs.Count; i++)
-                {
-                    activeShardIds.Add(activeDocs[i].ShardId);
-                }
+                activeShardIds.Add(doc.ShardId);
             }
         }
 
@@ -1107,7 +1009,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             var versionVectorManager = serviceProvider.GetService<IShardVersionVectorManager>();
             var clusterTracker = serviceProvider.GetService<IClusterStateTracker>();
             var replicaContext = serviceProvider.GetService<ReplicaContext>();
-            var logicalScopeId = GetLogicalScopeId(replicaContext?.ReplicaId ?? string.Empty);
+            var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext?.ReplicaId);
             if (versionVectorManager == null || clusterTracker == null)
             {
                 return 0;
@@ -1125,7 +1027,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 var peerNetworkId = clusterTracker.GetPeerIdByReplicaId(replicaId);
                 if (!string.IsNullOrWhiteSpace(peerNetworkId))
                 {
-                    var isExpected = await CanReplicateScopeToPeerAsync(logicalScopeId, peerNetworkId, "CrdtSync", cancellationToken).ConfigureAwait(false);
+                    var isExpected = await ScopeMeshResolver.CanReplicateScopeToPeerAsync(serviceProvider, logicalScopeId, peerNetworkId, null, "CrdtSync", cancellationToken).ConfigureAwait(false);
                     if (!isExpected)
                     {
                         continue;
@@ -1224,21 +1126,6 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         return snapshot.Count > 0 ? snapshot : null;
     }
 
-    private static bool IsPureMemoryStorage(IDistributedCrdtStorage candidate)
-    {
-        if (candidate is BufferedDistributedCrdtStorageDecorator buffered)
-        {
-            candidate = buffered.InnerStorage;
-        }
-
-        if (candidate is SeedFallbackDistributedCrdtStorageDecorator seedFallback)
-        {
-            candidate = seedFallback.PrimaryStorage;
-        }
-
-        return candidate is MemoryCrdtStorage;
-    }
-
     private static List<MappedSurvivingPeerDto> GetMappedActivePeers(
         IClusterStateTracker clusterTracker,
         string localReplicaId,
@@ -1274,7 +1161,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         var combined = new ShardVersionVectorMap();
         foreach (var kvp in activeState)
         {
-            if (!IsVersionVectorEmpty(kvp.Value))
+            if (!kvp.Value.IsEmpty())
             {
                 combined[kvp.Key] = kvp.Value;
             }
@@ -1284,7 +1171,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         {
             foreach (var kvp in handoffState)
             {
-                if (!combined.ContainsKey(kvp.Key) && !IsVersionVectorEmpty(kvp.Value))
+                if (!combined.ContainsKey(kvp.Key) && !kvp.Value.IsEmpty())
                 {
                     combined[kvp.Key] = kvp.Value;
                 }
@@ -1358,8 +1245,64 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         CancellationToken cancellationToken)
     {
         var handoffRegistry = serviceProvider.GetService<IDemotedShardHandoffRegistry>();
+        var concreteOrchestrator = orchestrator as CrdtDocumentOrchestrator;
+        var shardCatalogIndex = concreteOrchestrator?.ShardCatalogIndex
+            ?? serviceProvider.GetService<IShardCatalogIndex>();
         var registryDoc = orchestrator.Registry;
         var registryEntries = registryDoc?.ReadData()?.Documents;
+
+        Dictionary<string, List<EphemeralDocKeyDto>>? fallbackDocsByShard = null;
+        if (shardCatalogIndex != null)
+        {
+            await shardCatalogIndex.EnsureSynchronizedAsync(orchestrator, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            var targetShardSet = new HashSet<string>(unpulledShards, StringComparer.Ordinal);
+            fallbackDocsByShard = new Dictionary<string, List<EphemeralDocKeyDto>>(StringComparer.Ordinal);
+
+            foreach (var doc in orchestrator.EnumerateActiveDocuments(includeRegistry: false))
+            {
+                if (!targetShardSet.Contains(doc.ShardId) ||
+                    string.Equals(doc.DocumentId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (!fallbackDocsByShard.TryGetValue(doc.ShardId, out var list))
+                {
+                    list = new List<EphemeralDocKeyDto>();
+                    fallbackDocsByShard[doc.ShardId] = list;
+                }
+
+                var cKey = CrdtRegistryEntry.GetRegistryKey(doc.TypeAlias, doc.DocumentId);
+                list.Add(new EphemeralDocKeyDto(cKey, doc.DocumentId, doc.TypeAlias));
+            }
+
+            if (registryEntries != null)
+            {
+                foreach (var entry in registryEntries.Values)
+                {
+                    if (entry == null || entry.IsDeleted)
+                    {
+                        continue;
+                    }
+
+                    var resolvedShard = await orchestrator.TryGetShardIdAsync(entry.DocumentId, entry.TypeAlias, cancellationToken).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(resolvedShard) && targetShardSet.Contains(resolvedShard))
+                    {
+                        if (!fallbackDocsByShard.TryGetValue(resolvedShard, out var list))
+                        {
+                            list = new List<EphemeralDocKeyDto>();
+                            fallbackDocsByShard[resolvedShard] = list;
+                        }
+
+                        var cKey = CrdtRegistryEntry.GetRegistryKey(entry.TypeAlias, entry.DocumentId);
+                        list.Add(new EphemeralDocKeyDto(cKey, entry.DocumentId, entry.TypeAlias));
+                    }
+                }
+            }
+        }
 
         for (int s = 0; s < unpulledShards.Count; s++)
         {
@@ -1399,17 +1342,45 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             var docEntries = new List<EphemeralDocKeyDto>();
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
 
-            var activeDocs = orchestrator.GetActiveDocuments();
-            for (int i = 0; i < activeDocs.Count; i++)
+            if (shardCatalogIndex != null)
             {
-                var doc = activeDocs[i];
-                if (string.Equals(doc.ShardId, shardId, StringComparison.Ordinal) &&
-                    !string.Equals(doc.DocumentId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
+                foreach (var cKey in shardCatalogIndex.GetDocumentKeysForShard(shardId))
                 {
-                    var cKey = CrdtRegistryEntry.GetRegistryKey(doc.TypeAlias, doc.DocumentId);
-                    if (seenKeys.Add(cKey))
+                    if (string.IsNullOrWhiteSpace(cKey) || !seenKeys.Add(cKey))
                     {
-                        docEntries.Add(new EphemeralDocKeyDto(cKey, doc.DocumentId, doc.TypeAlias));
+                        continue;
+                    }
+
+                    CompositeDocumentKey.Split(cKey, out var parsedAlias, out var parsedDocId);
+                    if (registryEntries != null &&
+                        (registryEntries.TryGetValue(cKey, out var regEntry) || registryEntries.TryGetValue(parsedDocId, out regEntry)) &&
+                        regEntry != null)
+                    {
+                        if (regEntry.IsDeleted)
+                        {
+                            seenKeys.Remove(cKey);
+                            continue;
+                        }
+
+                        docEntries.Add(new EphemeralDocKeyDto(cKey, regEntry.DocumentId, regEntry.TypeAlias));
+                    }
+                    else
+                    {
+                        var liveDoc = concreteOrchestrator?.TryGetActiveOrDemotingDocument(parsedDocId, parsedAlias);
+                        docEntries.Add(new EphemeralDocKeyDto(
+                            cKey,
+                            liveDoc?.DocumentId ?? parsedDocId,
+                            liveDoc?.TypeAlias ?? parsedAlias));
+                    }
+                }
+            }
+            else if (fallbackDocsByShard != null && fallbackDocsByShard.TryGetValue(shardId, out var pregroupedList))
+            {
+                for (int i = 0; i < pregroupedList.Count; i++)
+                {
+                    if (seenKeys.Add(pregroupedList[i].CompositeKey))
+                    {
+                        docEntries.Add(pregroupedList[i]);
                     }
                 }
             }
@@ -1421,31 +1392,15 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                     var cKey = handoffEntry.DocumentKeys[i];
                     if (seenKeys.Add(cKey))
                     {
-                        SplitCompositeKey(cKey, out var alias, out var docId);
+                        CompositeDocumentKey.Split(cKey, out var alias, out var docId);
+                        if (registryEntries != null &&
+                            (registryEntries.TryGetValue(cKey, out var regEntry) || registryEntries.TryGetValue(docId, out regEntry)) &&
+                            regEntry is { IsDeleted: true })
+                        {
+                            continue;
+                        }
+
                         docEntries.Add(new EphemeralDocKeyDto(cKey, docId, alias));
-                    }
-                }
-            }
-
-            if (registryEntries != null)
-            {
-                foreach (var entry in registryEntries.Values)
-                {
-                    if (entry == null || entry.IsDeleted)
-                    {
-                        continue;
-                    }
-
-                    var cKey = CrdtRegistryEntry.GetRegistryKey(entry.TypeAlias, entry.DocumentId);
-                    if (seenKeys.Contains(cKey))
-                    {
-                        continue;
-                    }
-
-                    var resolvedShard = await orchestrator.TryGetShardIdAsync(entry.DocumentId, entry.TypeAlias, cancellationToken).ConfigureAwait(false);
-                    if (string.Equals(resolvedShard, shardId, StringComparison.Ordinal) && seenKeys.Add(cKey))
-                    {
-                        docEntries.Add(new EphemeralDocKeyDto(cKey, entry.DocumentId, entry.TypeAlias));
                     }
                 }
             }
@@ -1497,7 +1452,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 for (int p = 0; p < mappedSurvivingPeers.Count; p++)
                 {
                     if (string.Equals(mappedSurvivingPeers[p].ReplicaId, candidateReplica, StringComparison.Ordinal) &&
-                        await CanReplicateScopeToPeerAsync(logicalScopeId, mappedSurvivingPeers[p].PeerId.Value.ToString(), "CrdtSnapshot", cancellationToken).ConfigureAwait(false))
+                        await ScopeMeshResolver.CanReplicateScopeToPeerAsync(serviceProvider, logicalScopeId, mappedSurvivingPeers[p].PeerId.Value.ToString(), null, "CrdtSnapshot", cancellationToken).ConfigureAwait(false))
                     {
                         return mappedSurvivingPeers[p];
                     }
@@ -1509,7 +1464,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         for (int offset = 0; offset < mappedSurvivingPeers.Count; offset++)
         {
             var candidate = mappedSurvivingPeers[(startIndex + offset) % mappedSurvivingPeers.Count];
-            if (await CanReplicateScopeToPeerAsync(logicalScopeId, candidate.PeerId.Value.ToString(), "CrdtSnapshot", cancellationToken).ConfigureAwait(false))
+            if (await ScopeMeshResolver.CanReplicateScopeToPeerAsync(serviceProvider, logicalScopeId, candidate.PeerId.Value.ToString(), null, "CrdtSnapshot", cancellationToken).ConfigureAwait(false))
             {
                 return candidate;
             }
@@ -1518,45 +1473,18 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         return null;
     }
 
-    private static void SplitCompositeKey(string compositeKey, out string? typeAlias, out string documentId)
+    private static int GetScopePendingCommandCount(
+        ICrdtDocumentOrchestrator orchestrator,
+        IDocumentCommandPipeline? commandPipeline)
     {
-        var colonIdx = compositeKey.IndexOf(':', StringComparison.Ordinal);
-        if (colonIdx > 0 && colonIdx < compositeKey.Length - 1)
+        var pipelinePending = commandPipeline?.PendingCommandCount ?? 0;
+        if (orchestrator is CrdtDocumentOrchestrator concreteOrchestrator &&
+            !concreteOrchestrator.SharesCommandPipeline(commandPipeline))
         {
-            typeAlias = compositeKey[..colonIdx];
-            documentId = compositeKey[(colonIdx + 1)..];
-            return;
+            return concreteOrchestrator.PendingCommandCount + pipelinePending;
         }
 
-        typeAlias = null;
-        documentId = compositeKey;
-    }
-
-    private static bool IsVersionVectorEmpty(DottedVersionVector dvv)
-    {
-        if (dvv.Versions != null)
-        {
-            foreach (var v in dvv.Versions.Values)
-            {
-                if (v > 0)
-                {
-                    return false;
-                }
-            }
-        }
-
-        if (dvv.Dots != null)
-        {
-            foreach (var dots in dvv.Dots.Values)
-            {
-                if (dots is { Count: > 0 })
-                {
-                    return false;
-                }
-            }
-        }
-
-        return true;
+        return pipelinePending;
     }
 
     private readonly record struct MappedSurvivingPeerDto(string ReplicaId, PeerId PeerId);

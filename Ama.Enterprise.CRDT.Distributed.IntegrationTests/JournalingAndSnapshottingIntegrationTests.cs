@@ -1819,4 +1819,225 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         seedDocAfterNewNodeWrite.ShouldNotBeNull();
         seedDocAfterNewNodeWrite.Value.Data.DataMap.ShouldNotContainKey("NewNodeOnlyKey");
     }
+
+    [IntegrationFact]
+    public async Task DistributedCrdtStorageExtensions_IsPureMemoryStorage_UnwrapsAllDecorators_AndCheckpointServiceSkipsSeededMemoryStorage()
+    {
+        // Arrange
+        using var sp = (ServiceProvider)BuildNode("SeededMemNode", services =>
+        {
+            services.Configure<DistributedCrdtOptions>(opt =>
+            {
+                opt.CheckpointIntervalSeconds = 1;
+                opt.JournalMode = CrdtJournalMode.InMemoryBuffer;
+            });
+            services.AddDistributedCrdtStorage<MemoryCrdtStorage>();
+            services.AddDistributedCrdtSeedStorage<ReadOnlyEmptySeedStorage>();
+        });
+
+        var serializer = sp.GetRequiredService<ICrdtSerializer>();
+        var rawMemory = new MemoryCrdtStorage(serializer);
+        var seedAdapter = new ReadOnlyEmptySeedStorage();
+        var seededMemory = new SeedFallbackDistributedCrdtStorageDecorator(rawMemory, seedAdapter);
+        using var walBuffer = new InMemoryWriteAheadBuffer(
+            Microsoft.Extensions.Options.Options.Create(new DistributedCrdtOptions()));
+        var bufferedSeededMemory = new BufferedDistributedCrdtStorageDecorator(seededMemory, walBuffer);
+        var mockDurable = Mock.Of<IDistributedCrdtStorage>();
+        var seededDurable = new SeedFallbackDistributedCrdtStorageDecorator(mockDurable, seedAdapter);
+
+        // Assert - Extension unwraps every combination of Buffered and SeedFallback decorators accurately
+        ((IDistributedCrdtStorage?)null).IsPureMemoryStorage().ShouldBeFalse();
+        rawMemory.IsPureMemoryStorage().ShouldBeTrue();
+        seededMemory.IsPureMemoryStorage().ShouldBeTrue();
+        bufferedSeededMemory.IsPureMemoryStorage().ShouldBeTrue();
+        mockDurable.IsPureMemoryStorage().ShouldBeFalse();
+        seededDurable.IsPureMemoryStorage().ShouldBeFalse();
+
+        // Act - Boot a node using MemoryCrdtStorage paired with read-only seed storage and run CrdtCheckpointService
+        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
+        await initService.StartAsync(CancellationToken.None);
+
+        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("SeededMemNode");
+        scope.Storage.IsPureMemoryStorage().ShouldBeTrue();
+
+        await scope.Orchestrator.CreateDocumentAsync("ephemeral-seeded-doc", "journal-doc", CancellationToken.None);
+        await scope.Orchestrator.ApplyIntentAsync<JournalTestState>(
+            "ephemeral-seeded-doc",
+            new MapSetIntent("k1", "v1"),
+            nameof(JournalTestState.DataMap),
+            CancellationToken.None);
+
+        var checkpointService = sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().Single();
+        await checkpointService.StartAsync(CancellationToken.None);
+        await Task.Delay(1300);
+        await checkpointService.StopAsync(CancellationToken.None);
+
+        // Assert - Checkpoint service recognized the seeded MemoryCrdtStorage as ephemeral RAM and did not serialize duplicate checkpoints into it
+        var primaryMemory = scope.ServiceProvider.GetRequiredService<MemoryCrdtStorage>();
+        var savedBytes = await primaryMemory.LoadSerializedDocumentAsync(
+            "default",
+            CrdtRegistryEntry.GetRegistryKey("journal-doc", "ephemeral-seeded-doc"),
+            CancellationToken.None);
+        savedBytes.ShouldBeNull();
+    }
+
+    [IntegrationFact]
+    public async Task CrdtWalCapacityLimiter_IsolatesWalCapacityAcrossIndependentHosts()
+    {
+        // Arrange - Two independent DI hosts with identical WalChannelCapacity = 2
+        using var hostA = (ServiceProvider)BuildNode("HostWalA", services =>
+        {
+            services.Configure<DistributedCrdtOptions>(opt =>
+            {
+                opt.JournalMode = CrdtJournalMode.InMemoryBuffer;
+                opt.WalChannelCapacity = 2;
+            });
+        });
+
+        using var hostB = (ServiceProvider)BuildNode("HostWalB", services =>
+        {
+            services.Configure<DistributedCrdtOptions>(opt =>
+            {
+                opt.JournalMode = CrdtJournalMode.InMemoryBuffer;
+                opt.WalChannelCapacity = 2;
+            });
+        });
+
+        var scopeA = hostA.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("HostWalA");
+        var scopeB = hostB.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("HostWalB");
+
+        using var bufferA = scopeA.ServiceProvider.GetRequiredService<InMemoryWriteAheadBuffer>();
+        using var bufferB = scopeB.ServiceProvider.GetRequiredService<InMemoryWriteAheadBuffer>();
+
+        var opsA = new[]
+        {
+            new JournaledOperation("doc-a", default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "HostWalA", ShardId = "default", ShardClock = 1 }),
+            new JournaledOperation("doc-a", default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "HostWalA", ShardId = "default", ShardClock = 2 })
+        };
+
+        var opsB = new[]
+        {
+            new JournaledOperation("doc-b", default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "HostWalB", ShardId = "default", ShardClock = 1 }),
+            new JournaledOperation("doc-b", default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "HostWalB", ShardId = "default", ShardClock = 2 })
+        };
+
+        // Act - Fill Host A's WAL capacity completely (2 / 2 permits consumed)
+        await bufferA.EnqueueAsync(opsA, CancellationToken.None);
+        bufferA.PendingCount.ShouldBe(2);
+
+        // Act - Host B must still be able to enqueue immediately without blocking on Host A's exhausted limiter
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        await bufferB.EnqueueAsync(opsB, timeoutCts.Token);
+
+        // Assert
+        bufferB.PendingCount.ShouldBe(2);
+    }
+
+    [IntegrationFact]
+    public async Task StorageJournalForwarder_UnifiedGmvvTrim_IgnoresTopologyExcludedPeersAndPreservesOfflinePeerDeltaOps()
+    {
+        // Arrange - Local node has 6 operations on "default" with soft threshold = 5 and hard threshold = 100.
+        // An excluded peer (denied by IScopeTopologyProvider) lags at v0, while an authorized offline peer is at v3.
+        // With unified ICrdtJournalTrimService:
+        // - The excluded peer at v0 is ignored (otherwise GMVV would be 0 and force aggressive local trim to 0 remaining!).
+        // - The authorized offline peer at v3 sets GMVV = 3, trimming ops 1..3 and leaving ops 4..6 (count = 3 < soft threshold 5) intact!
+        var excludedPeerNetworkId = Guid.NewGuid().ToString();
+        var offlineAuthorizedPeerNetworkId = Guid.NewGuid().ToString();
+
+        var topologyProviderMock = new Mock<Ama.Enterprise.CRDT.Distributed.Services.Sharding.IScopeTopologyProvider>();
+        topologyProviderMock
+            .Setup(p => p.CanAcceptScopeFromPeerAsync(It.IsAny<ScopeAccessContext>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        topologyProviderMock
+            .Setup(p => p.CanReplicateScopeToPeerAsync(It.IsAny<ScopeAccessContext>(), It.IsAny<CancellationToken>()))
+            .Returns((ScopeAccessContext ctx, CancellationToken _) =>
+                new ValueTask<bool>(!string.Equals(ctx.PeerNetworkId, excludedPeerNetworkId, StringComparison.Ordinal)));
+
+        using var sp = (ServiceProvider)BuildNode("UnifiedTrimNode", services =>
+        {
+            services.Configure<DistributedCrdtOptions>(opt =>
+            {
+                opt.ActiveSyncEnabled = false;
+                opt.JournalSoftTrimThreshold = 5;
+                opt.JournalHardTrimThreshold = 100;
+                opt.MaintenanceIntervalSeconds = 3600;
+                opt.CheckpointIntervalSeconds = 3600;
+                opt.PeerEvictionTtlSeconds = 0;
+            });
+
+            services.Replace(ServiceDescriptor.Scoped(_ => topologyProviderMock.Object));
+            services.AddSingleton<MemoryCrdtStorage>();
+            services.Replace(ServiceDescriptor.Singleton<IDistributedCrdtStorage>(provider => provider.GetRequiredService<MemoryCrdtStorage>()));
+        });
+
+        var sharedStorage = sp.GetRequiredService<MemoryCrdtStorage>();
+        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("UnifiedTrimNode");
+        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
+        await scope.Orchestrator.CreateDocumentAsync("unified-trim-doc", "journal-doc", CancellationToken.None);
+
+        // Register excluded connected peer at v0 and authorized offline peer at v3
+        scope.ClusterTracker.UpdatePeerState(
+            "ExcludedPeer",
+            excludedPeerNetworkId,
+            new ShardVersionVectorMap { ["default"] = new DottedVersionVector() });
+
+        scope.ClusterTracker.UpdatePeerState(
+            "OfflineAuthorizedPeer",
+            offlineAuthorizedPeerNetworkId,
+            new ShardVersionVectorMap
+            {
+                ["default"] = new DottedVersionVector(
+                    new Dictionary<string, long> { ["UnifiedTrimNode"] = 3 },
+                    new Dictionary<string, ISet<long>>())
+            });
+        scope.ClusterTracker.RemovePeerByNetworkId(offlineAuthorizedPeerNetworkId);
+
+        // Act - Apply 6 operations to cross the soft threshold (5) and trigger StorageJournalForwarder's unified GMVV trim
+        for (int i = 1; i <= 6; i++)
+        {
+            await scope.Orchestrator.ApplyIntentAsync<JournalTestState>(
+                "unified-trim-doc",
+                new MapSetIntent($"k-{i}", $"v-{i}"),
+                nameof(JournalTestState.DataMap),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+        }
+
+        // Wait for background soft trim to complete
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!cts.IsCancellationRequested)
+        {
+            if (await sharedStorage.GetJournalCountAsync("default", CancellationToken.None) == 3L)
+            {
+                break;
+            }
+
+            await Task.Delay(25);
+        }
+
+        // Assert - Ops 1..3 were trimmed by GMVV=3, while ops 4..6 remain preserved for OfflineAuthorizedPeer
+        var remainingOps = await sharedStorage.GetOperationsByRangeAsync("default", "UnifiedTrimNode", 0, 100, CancellationToken.None).ToListAsync();
+        remainingOps.Count.ShouldBe(3);
+        remainingOps.Select(o => o.Operation.ShardClock).ShouldBe([4L, 5L, 6L]);
+    }
+
+    private sealed class ReadOnlyEmptySeedStorage : IDistributedCrdtReadOnlyStorage
+    {
+        public Task<ShardVersionVectorMap?> LoadShardVersionVectorMapAsync(string replicaId, CancellationToken cancellationToken = default)
+            => Task.FromResult<ShardVersionVectorMap?>(null);
+
+        public Task<ClusterStateSnapshotDto?> LoadClusterStateAsync(string replicaId, CancellationToken cancellationToken = default)
+            => Task.FromResult<ClusterStateSnapshotDto?>(null);
+
+        public Task<CrdtDocument<TState>?> LoadDocumentAsync<TState>(string shardId, string documentId, CancellationToken cancellationToken = default)
+            where TState : class, new()
+            => Task.FromResult<CrdtDocument<TState>?>(null);
+
+        public async IAsyncEnumerable<JournaledOperation> GetAllJournaledOperationsAsync(
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await Task.CompletedTask;
+            yield break;
+        }
+    }
 }

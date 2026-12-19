@@ -3,9 +3,11 @@ namespace Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Threading;
 using Ama.CRDT.Models;
 using Ama.CRDT.Services.Pooling;
 using Ama.CRDT.Services.Versioning;
+using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 
 /// <summary>
@@ -42,7 +44,7 @@ public sealed class DemotedShardHandoffRegistry : IDemotedShardHandoffRegistry
         ArgumentNullException.ThrowIfNull(documentKeys);
 
         shardId = stringPool.GetOrAdd(shardId);
-        var clonedDvv = CloneDvv(finalDvv, stringPool);
+        var clonedDvv = finalDvv.Clone(stringPool, lockSource: true);
         var nowTicks = Environment.TickCount64;
 
         entries.AddOrUpdate(
@@ -156,10 +158,10 @@ public sealed class DemotedShardHandoffRegistry : IDemotedShardHandoffRegistry
             lock (kvp.Value.SyncRoot)
             {
                 hasDocs = kvp.Value.DocumentKeys.Count > 0;
-                clonedDvv = CloneDvvUnlocked(kvp.Value.FinalDvv, stringPool);
+                clonedDvv = kvp.Value.FinalDvv.Clone(stringPool);
             }
 
-            if (hasDocs || !IsVersionVectorEmpty(clonedDvv))
+            if (hasDocs || !clonedDvv.IsEmpty())
             {
                 map[stringPool.GetOrAdd(kvp.Key)] = clonedDvv;
             }
@@ -193,7 +195,7 @@ public sealed class DemotedShardHandoffRegistry : IDemotedShardHandoffRegistry
             lock (kvp.Value.SyncRoot)
             {
                 var cleaned = syncService.RemoveEvictedReplicas(kvp.Value.FinalDvv, replicaIds);
-                kvp.Value.FinalDvv = CloneDvvUnlocked(cleaned, stringPool);
+                kvp.Value.FinalDvv = cleaned.Clone(stringPool);
             }
         }
     }
@@ -237,79 +239,13 @@ public sealed class DemotedShardHandoffRegistry : IDemotedShardHandoffRegistry
         }
     }
 
-    private static DottedVersionVector CloneDvv(DottedVersionVector dvv, ICrdtStringPool pool)
-    {
-        lock (dvv)
-        {
-            return CloneDvvUnlocked(dvv, pool);
-        }
-    }
-
-    private static DottedVersionVector CloneDvvUnlocked(DottedVersionVector dvv, ICrdtStringPool pool)
-    {
-        var versionsCount = dvv.Versions?.Count ?? 0;
-        var copiedVersions = new Dictionary<string, long>(versionsCount, StringComparer.Ordinal);
-        if (versionsCount > 0)
-        {
-            foreach (var kvp in dvv.Versions!)
-            {
-                if (kvp.Value > 0)
-                {
-                    copiedVersions[pool.GetOrAdd(kvp.Key)] = kvp.Value;
-                }
-            }
-        }
-
-        var dotsCount = dvv.Dots?.Count ?? 0;
-        var copiedDots = new Dictionary<string, ISet<long>>(dotsCount, StringComparer.Ordinal);
-        if (dotsCount > 0)
-        {
-            foreach (var kvp in dvv.Dots!)
-            {
-                if (kvp.Value is { Count: > 0 })
-                {
-                    copiedDots[pool.GetOrAdd(kvp.Key)] = new HashSet<long>(kvp.Value);
-                }
-            }
-        }
-
-        return new DottedVersionVector(copiedVersions, copiedDots);
-    }
-
-    private static bool IsVersionVectorEmpty(DottedVersionVector dvv)
-    {
-        if (dvv.Versions != null)
-        {
-            foreach (var v in dvv.Versions.Values)
-            {
-                if (v > 0)
-                {
-                    return false;
-                }
-            }
-        }
-
-        if (dvv.Dots != null)
-        {
-            foreach (var dots in dvv.Dots.Values)
-            {
-                if (dots is { Count: > 0 })
-                {
-                    return false;
-                }
-            }
-        }
-
-        return true;
-    }
-
     private sealed class RetainedShardState(
         string shardId,
         DottedVersionVector finalDvv,
         HashSet<string> documentKeys,
         long recordedAtTicks)
     {
-        public object SyncRoot { get; } = new();
+        public Lock SyncRoot { get; } = new();
         public string ShardId { get; } = shardId;
         public DottedVersionVector FinalDvv { get; set; } = finalDvv;
         public HashSet<string> DocumentKeys { get; } = documentKeys;
@@ -328,7 +264,7 @@ public sealed class DemotedShardHandoffRegistry : IDemotedShardHandoffRegistry
                 keysCopy.Sort(StringComparer.Ordinal);
                 return new DemotedShardHandoffEntryDto(
                     ShardId,
-                    CloneDvvUnlocked(FinalDvv, pool),
+                    FinalDvv.Clone(pool),
                     keysCopy,
                     RecordedAtTicks);
             }

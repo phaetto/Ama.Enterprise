@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Ama.CRDT.Models;
 using Ama.CRDT.Services;
 using Ama.CRDT.Services.Serialization;
+using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
@@ -92,29 +93,36 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
         if (senderId.Value != Guid.Empty)
         {
             var senderIdStr = senderId.Value.ToString();
-            var topologyProvider = authScope.ServiceProvider.GetService<IScopeTopologyProvider>();
-            if (topologyProvider != null)
+            var isAllowed = await ScopeMeshResolver.CanAcceptScopeFromPeerAsync(
+                authScope.ServiceProvider,
+                targetScopeId,
+                senderIdStr,
+                meshId,
+                wrapper.MessageType,
+                cancellationToken).ConfigureAwait(false);
+            if (!isAllowed &&
+                (string.Equals(wrapper.MessageType, "CrdtSync", StringComparison.Ordinal) ||
+                 string.Equals(wrapper.MessageType, "CrdtSnapshotPullReq", StringComparison.Ordinal)))
             {
-                var accessCtx = new ScopeAccessContext(targetScopeId, senderIdStr, meshId, wrapper.MessageType);
-                var isAllowed = await topologyProvider.CanAcceptScopeFromPeerAsync(accessCtx, cancellationToken).ConfigureAwait(false);
-                if (!isAllowed &&
-                    (string.Equals(wrapper.MessageType, "CrdtSync", StringComparison.Ordinal) ||
-                     string.Equals(wrapper.MessageType, "CrdtSnapshotPullReq", StringComparison.Ordinal)))
-                {
-                    // Allow a downstream peer to send a CrdtSync or CrdtSnapshotPullReq pull request if we are allowed to replicate this scope to that peer
-                    isAllowed = await topologyProvider.CanReplicateScopeToPeerAsync(accessCtx, cancellationToken).ConfigureAwait(false);
-                }
+                // Allow a downstream peer to send a CrdtSync or CrdtSnapshotPullReq pull request if we are allowed to replicate this scope to that peer
+                isAllowed = await ScopeMeshResolver.CanReplicateScopeToPeerAsync(
+                    authScope.ServiceProvider,
+                    targetScopeId,
+                    senderIdStr,
+                    meshId,
+                    wrapper.MessageType,
+                    cancellationToken).ConfigureAwait(false);
+            }
 
-                if (!isAllowed)
-                {
-                    logger.LogWarning(
-                        "[{ReplicaId}] Dropped inbound {MessageType} payload for scope '{ScopeId}' from unauthorized peer '{PeerId}'.",
-                        authScope.ReplicaId,
-                        wrapper.MessageType,
-                        targetScopeId,
-                        senderId.Value);
-                    return;
-                }
+            if (!isAllowed)
+            {
+                logger.LogWarning(
+                    "[{ReplicaId}] Dropped inbound {MessageType} payload for scope '{ScopeId}' from unauthorized peer '{PeerId}'.",
+                    authScope.ReplicaId,
+                    wrapper.MessageType,
+                    targetScopeId,
+                    senderId.Value);
+                return;
             }
         }
 
@@ -232,7 +240,7 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
 
             var preApplyState = targetDoc.GetLocalState();
             preApplyState.TryGetValue(targetDoc.ShardId, out var preShardDvv);
-            var preDvvSnapshot = CloneDvv(preShardDvv);
+            var preDvvSnapshot = preShardDvv.Clone();
 
             patchesProcessedCounter.Add(1, new KeyValuePair<string, object?>("replica_id", scope.ReplicaId));
             var versionVectorManager = scope.ServiceProvider.GetService<IShardVersionVectorManager>();
@@ -384,7 +392,6 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
 
         var rejectionMsg = new CrdtEvictionRejectionMessage(evictedReplicaId);
         var payload = serializer.SerializeToBytes(rejectionMsg);
-        var logicalScopeId = !string.IsNullOrWhiteSpace(scope.ScopeId) ? scope.ScopeId : scope.ReplicaId;
         var replicaContext = scope.ServiceProvider.GetRequiredService<ReplicaContext>();
 
         var wrapper = new CrdtMessageWrapper(
@@ -392,7 +399,7 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
             "CrdtEviction",
             payload,
             replicaContext.ReplicaId,
-            ScopeId: GetWireScopeId(scope));
+            ScopeId: ScopeMeshResolver.GetWireScopeId(scope));
         var wrapperBytes = serializer.SerializeToBytes(wrapper);
 
         var p2pProtocol = scope.ServiceProvider.GetService<IP2pAlgorithm>();
@@ -400,32 +407,6 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
         {
             await p2pProtocol.BroadcastAsync(wrapperBytes, cancellationToken).ConfigureAwait(false);
         }
-    }
-
-    private static DottedVersionVector CloneDvv(DottedVersionVector? source)
-    {
-        if (source == null)
-        {
-            return new DottedVersionVector();
-        }
-
-        var versions = source.Versions != null
-            ? new Dictionary<string, long>(source.Versions, StringComparer.Ordinal)
-            : new Dictionary<string, long>(StringComparer.Ordinal);
-
-        var dots = new Dictionary<string, ISet<long>>(StringComparer.Ordinal);
-        if (source.Dots != null)
-        {
-            foreach (var kvp in source.Dots)
-            {
-                if (kvp.Value != null && kvp.Value.Count > 0)
-                {
-                    dots[kvp.Key] = new HashSet<long>(kvp.Value);
-                }
-            }
-        }
-
-        return new DottedVersionVector(versions, dots);
     }
 
     private static bool DidDvvAdvance(DottedVersionVector previous, DottedVersionVector current)
@@ -484,18 +465,8 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
         }
 
         var hostId = !string.IsNullOrWhiteSpace(scope.HostReplicaId) ? scope.HostReplicaId : replicaId;
-        var logicalScopeId = !string.IsNullOrWhiteSpace(scope.ScopeId) ? scope.ScopeId : scope.ReplicaId;
-
-        var boundMeshes = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var reg in scope.ServiceProvider.GetServices<DistributedCrdtP2pRegistration>())
-        {
-            if ((string.Equals(reg.ReplicaId, scope.ReplicaId, StringComparison.Ordinal) ||
-                 string.Equals(reg.ReplicaId, hostId, StringComparison.Ordinal)) &&
-                !string.IsNullOrWhiteSpace(reg.MeshId))
-            {
-                boundMeshes.Add(reg.MeshId);
-            }
-        }
+        var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(scope);
+        var boundMeshes = ScopeMeshResolver.GetBoundMeshIds(scope.ServiceProvider, scope.ReplicaId, hostId, fallbackToAllMeshes: false);
 
         if (boundMeshes.Count == 0)
         {
@@ -503,7 +474,7 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
         }
 
         var replicaContext = scope.ServiceProvider.GetRequiredService<ReplicaContext>();
-        var wireScopeId = GetWireScopeId(scope);
+        var wireScopeId = ScopeMeshResolver.GetWireScopeId(scope);
         var relayWrapper = wrapper with
         {
             SenderReplicaId = replicaContext.ReplicaId,
@@ -513,7 +484,6 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
         };
         byte[]? serializedRelayBytes = null;
 
-        var topologyProvider = scope.ServiceProvider.GetService<IScopeTopologyProvider>();
         var seenPeers = new HashSet<Guid>();
         if (senderId.Value != Guid.Empty)
         {
@@ -532,14 +502,13 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
                     continue;
                 }
 
-                var peerIdStr = peer.Id.Value.ToString();
-                var isAllowed = true;
-                if (topologyProvider != null)
-                {
-                    isAllowed = await topologyProvider.CanReplicateScopeToPeerAsync(
-                        new ScopeAccessContext(logicalScopeId, peerIdStr, boundMeshId, "CrdtPatch"),
-                        cancellationToken).ConfigureAwait(false);
-                }
+                var isAllowed = await ScopeMeshResolver.CanReplicateScopeToPeerAsync(
+                    scope.ServiceProvider,
+                    logicalScopeId,
+                    peer.Id.Value.ToString(),
+                    boundMeshId,
+                    "CrdtPatch",
+                    cancellationToken).ConfigureAwait(false);
 
                 if (isAllowed)
                 {
@@ -554,116 +523,38 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
             serializedRelayBytes ??= serializer.SerializeToBytes(relayWrapper);
             var options = scope.ServiceProvider.GetService<Microsoft.Extensions.Options.IOptions<DistributedCrdtOptions>>()?.Value;
             var relayTimeoutMs = options?.RpcTimeoutMilliseconds is > 0 ? options.RpcTimeoutMilliseconds : 5_000;
+            var peerDispatcher = scope.ServiceProvider.GetService<IIsolatedPeerDispatcher>();
 
             var relayTasks = new Task[relayTargets.Count];
             for (int i = 0; i < relayTargets.Count; i++)
             {
-                relayTasks[i] = RelayToSinglePeerIsolatedAsync(
-                    scope.ServiceProvider,
-                    directSender,
-                    peerRegistry,
-                    relayTargets[i],
-                    serializedRelayBytes,
-                    relayTimeoutMs,
-                    cancellationToken);
+                var target = relayTargets[i];
+                relayTasks[i] = peerDispatcher is not null
+                    ? peerDispatcher.SendToPeerIsolatedAsync(
+                        directSender,
+                        peerRegistry,
+                        target.MeshId,
+                        target.Peer,
+                        serializedRelayBytes,
+                        relayTimeoutMs,
+                        useExplicitMeshOverload: true,
+                        operationDescription: "relay CrdtPatch",
+                        cancellationToken)
+                    : IsolatedPeerDispatcher.SendToPeerIsolatedCoreAsync(
+                        scope.ServiceProvider,
+                        logger,
+                        directSender,
+                        peerRegistry,
+                        target.MeshId,
+                        target.Peer,
+                        serializedRelayBytes,
+                        relayTimeoutMs,
+                        useExplicitMeshOverload: true,
+                        operationDescription: "relay CrdtPatch",
+                        cancellationToken);
             }
 
             await Task.WhenAll(relayTasks).ConfigureAwait(false);
-        }
-    }
-
-    private async Task RelayToSinglePeerIsolatedAsync(
-        IServiceProvider scopeServiceProvider,
-        IDirectMessageSender directSender,
-        IPeerRegistry peerRegistry,
-        RelayPeerTarget target,
-        byte[] relayBytes,
-        int timeoutMs,
-        CancellationToken cancellationToken)
-    {
-        var timeoutSpan = TimeSpan.FromMilliseconds(timeoutMs);
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(timeoutSpan);
-
-        Task? sendTask = null;
-        try
-        {
-            sendTask = directSender.SendDirectAsync(target.MeshId, target.Peer.Id, relayBytes, timeoutCts.Token);
-            await sendTask.WaitAsync(timeoutSpan, cancellationToken).ConfigureAwait(false);
-
-            if (directSender is not DirectMessageSender)
-            {
-                var failureDetector = scopeServiceProvider.GetKeyedService<IFailureDetector>(target.MeshId);
-                if (failureDetector is not null)
-                {
-                    await failureDetector.RecordSendSuccessAsync(target.Peer.Id, CancellationToken.None).ConfigureAwait(false);
-                }
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "[{ReplicaId}] Failed to relay CrdtPatch to peer {PeerId} in mesh {MeshId}. Isolating failure so healthy peers continue receiving updates.",
-                replicaId,
-                target.Peer.Id.Value,
-                target.MeshId);
-
-            var timedOutBeforeSendCompleted = sendTask is { IsCompleted: false } || timeoutCts.IsCancellationRequested;
-            if (timedOutBeforeSendCompleted || directSender is not DirectMessageSender)
-            {
-                await ReportPeerSendFailureAsync(scopeServiceProvider, peerRegistry, target.MeshId, target.Peer).ConfigureAwait(false);
-            }
-        }
-    }
-
-    private async Task ReportPeerSendFailureAsync(
-        IServiceProvider scopeServiceProvider,
-        IPeerRegistry peerRegistry,
-        string meshId,
-        PeerNode peer)
-    {
-        try
-        {
-            var failureDetector = scopeServiceProvider.GetKeyedService<IFailureDetector>(meshId);
-            if (failureDetector is null)
-            {
-                if (peerRegistry is InMemoryPeerRegistry inMemoryRegistry)
-                {
-                    await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
-                }
-                else
-                {
-                    await peerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
-                }
-
-                return;
-            }
-
-            var status = await failureDetector.RecordSendFailureAsync(peer.Id, CancellationToken.None).ConfigureAwait(false);
-            if (status == PeerStatus.Dead)
-            {
-                await peerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
-            }
-            else if (status == PeerStatus.Suspect)
-            {
-                if (peerRegistry is InMemoryPeerRegistry inMemoryRegistry)
-                {
-                    await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
-                }
-                else
-                {
-                    await peerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
-                }
-            }
-        }
-        catch (Exception reportEx)
-        {
-            logger.LogDebug(reportEx, "Failed to report relay send failure for peer {PeerId} in mesh {MeshId}.", peer.Id.Value, meshId);
         }
     }
 
@@ -773,17 +664,6 @@ public sealed class CrdtP2pPayloadHandler : IApplicationPayloadHandler, IDisposa
         {
             logger.LogDebug(ex, "[{ReplicaId}] Failed to record barrier progress for skipped snapshot {DocumentId}.", scope.ReplicaId, wrapper.DocumentId);
         }
-    }
-
-    private static string? GetWireScopeId(IDistributedCrdtScope scope)
-    {
-        if (!string.IsNullOrWhiteSpace(scope.ScopeId) &&
-            !string.Equals(scope.ScopeId, scope.HostReplicaId, StringComparison.Ordinal))
-        {
-            return scope.ScopeId;
-        }
-
-        return null;
     }
 
     private string ResolveTargetScopeId(CrdtMessageWrapper wrapper)

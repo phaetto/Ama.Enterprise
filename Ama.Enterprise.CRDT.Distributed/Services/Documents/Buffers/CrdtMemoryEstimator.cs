@@ -3,6 +3,7 @@ namespace Ama.Enterprise.CRDT.Distributed.Services.Documents.Buffers;
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Threading;
 using Ama.CRDT.Models;
 using Ama.CRDT.Models.Aot;
 using Ama.Enterprise.CRDT.Distributed.Models;
@@ -12,7 +13,7 @@ using Ama.Enterprise.CRDT.Distributed.Models;
 /// </summary>
 public sealed class CrdtMemoryEstimator : ICrdtMemoryEstimator
 {
-    private readonly object syncRoot = new();
+    private readonly Lock syncRoot = new();
     private readonly HashSet<object> visitedSet = new(ReferenceEqualityComparer.Instance);
 
     /// <inheritdoc />

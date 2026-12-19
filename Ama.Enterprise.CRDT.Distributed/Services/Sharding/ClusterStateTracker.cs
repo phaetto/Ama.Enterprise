@@ -7,6 +7,7 @@ using System.Threading;
 using Ama.CRDT.Models;
 using Ama.CRDT.Services;
 using Ama.CRDT.Services.Pooling;
+using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 using Ama.Enterprise.CRDT.Distributed.Services.Observers;
@@ -28,7 +29,7 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
     private readonly Dictionary<string, string> networkIdToReplicaId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> replicaIdToNetworkId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTime> tombstonedReplicas = new(StringComparer.Ordinal);
-    private readonly object syncRoot = new();
+    private readonly Lock syncRoot = new();
     private long topologyVersion = 1;
 
     private readonly Meter meter;
@@ -119,7 +120,7 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
                 foreach (var incomingShardKvp in globalState)
                 {
                     var pooledShardKey = stringPool.GetOrAdd(incomingShardKvp.Key);
-                    var sanitizedIncomingDvv = CloneDvv(incomingShardKvp.Value);
+                    var sanitizedIncomingDvv = incomingShardKvp.Value.Clone(stringPool);
                     if (targetState.TryGetValue(pooledShardKey, out var existingDvv))
                     {
                         existingDvv.Merge(sanitizedIncomingDvv);
@@ -132,7 +133,7 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
             }
             else
             {
-                targetState = CloneShardVersionVectorMap(globalState);
+                targetState = globalState.Clone(stringPool);
             }
 
             peerStates[peerReplicaId] = new PeerStateEntry(targetState, DateTime.UtcNow);
@@ -166,7 +167,7 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
             var result = new List<ShardVersionVectorMap>(peerStates.Count);
             foreach (var entry in peerStates.Values)
             {
-                result.Add(CloneShardVersionVectorMap(entry.State));
+                result.Add(entry.State.Clone(stringPool));
             }
 
             return result;
@@ -196,7 +197,7 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
                 result.Add(new TrackedClusterPeerStateDto(
                     replicaId,
                     activePeerId,
-                    CloneShardVersionVectorMap(kvp.Value.State),
+                    kvp.Value.State.Clone(stringPool),
                     kvp.Value.LastSeen));
             }
 
@@ -215,7 +216,7 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
         lock (syncRoot)
         {
             return peerStates.TryGetValue(replicaId, out var entry)
-                ? CloneShardVersionVectorMap(entry.State)
+                ? entry.State.Clone(stringPool)
                 : null;
         }
     }
@@ -473,17 +474,9 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
 
             foreach (var kvp in peerStates)
             {
-                var safeMap = new ShardVersionVectorMap();
-
-                foreach (var shardKvp in kvp.Value.State)
-                {
-                    var pooledShardKey = stringPool.GetOrAdd(shardKvp.Key);
-                    safeMap[pooledShardKey] = CloneDvv(shardKvp.Value);
-                }
-
                 dto.PeerStates[stringPool.GetOrAdd(kvp.Key)] = new ClusterPeerStateDto
                 {
-                    State = safeMap,
+                    State = kvp.Value.State.Clone(stringPool),
                     LastSeen = kvp.Value.LastSeen
                 };
             }
@@ -519,16 +512,8 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
                     continue;
                 }
 
-                var safeMap = new ShardVersionVectorMap();
-
-                foreach (var shardKvp in kvp.Value.State)
-                {
-                    var pooledShardKey = stringPool.GetOrAdd(shardKvp.Key);
-                    safeMap[pooledShardKey] = CloneDvv(shardKvp.Value);
-                }
-
                 peerStates[stringPool.GetOrAdd(kvp.Key)] = new PeerStateEntry(
-                    safeMap,
+                    kvp.Value.State.Clone(stringPool),
                     kvp.Value.LastSeen);
             }
 
@@ -569,48 +554,6 @@ public sealed class ClusterStateTracker : IClusterStateTracker, IDisposable
                 logger.LogError(ex, "An error occurred executing cluster state topology observer.");
             }
         }
-    }
-
-    private ShardVersionVectorMap CloneShardVersionVectorMap(ShardVersionVectorMap source)
-    {
-        var map = new ShardVersionVectorMap();
-        foreach (var shardKvp in source)
-        {
-            map[stringPool.GetOrAdd(shardKvp.Key)] = CloneDvv(shardKvp.Value);
-        }
-
-        return map;
-    }
-
-    private DottedVersionVector CloneDvv(DottedVersionVector dvv)
-    {
-        var versionsCount = dvv.Versions?.Count ?? 0;
-        var safeVersions = new Dictionary<string, long>(versionsCount, StringComparer.Ordinal);
-        if (versionsCount > 0)
-        {
-            foreach (var kvp in dvv.Versions!)
-            {
-                if (kvp.Value > 0)
-                {
-                    safeVersions[stringPool.GetOrAdd(kvp.Key)] = kvp.Value;
-                }
-            }
-        }
-
-        var dotsCount = dvv.Dots?.Count ?? 0;
-        var safeDots = new Dictionary<string, ISet<long>>(dotsCount, StringComparer.Ordinal);
-        if (dotsCount > 0)
-        {
-            foreach (var kvp in dvv.Dots!)
-            {
-                if (kvp.Value.Count > 0)
-                {
-                    safeDots[stringPool.GetOrAdd(kvp.Key)] = new HashSet<long>(kvp.Value);
-                }
-            }
-        }
-
-        return new DottedVersionVector(safeVersions, safeDots);
     }
 
     private readonly record struct PeerStateEntry : IEquatable<PeerStateEntry>

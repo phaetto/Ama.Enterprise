@@ -124,6 +124,7 @@ public sealed class PooledDocumentCommand : IValueTaskSource
     private ManualResetValueTaskSourceCore<bool> core;
     private short capturedVersion;
     private int pendingLifecycleRefs;
+    private DocumentCommandPipeline? scopePendingOwner;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PooledDocumentCommand"/> class.
@@ -387,6 +388,32 @@ public sealed class PooledDocumentCommand : IValueTaskSource
     }
 
     /// <summary>
+    /// Associates this command with the specified scoped <see cref="DocumentCommandPipeline"/> and increments its pending command counter
+    /// until the command finishes executing or fails to enqueue.
+    /// </summary>
+    /// <param name="owner">The scoped command pipeline tracking this fire-and-forget command.</param>
+    internal void TrackScopePending(DocumentCommandPipeline owner)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        scopePendingOwner = owner;
+        owner.IncrementPendingCount();
+    }
+
+    /// <summary>
+    /// Idempotently detaches any tracked <see cref="DocumentCommandPipeline"/> and decrements its pending command counter once.
+    /// </summary>
+    internal void ReleaseScopePendingTracking()
+    {
+        if (scopePendingOwner is null)
+        {
+            return;
+        }
+
+        var owner = Interlocked.Exchange(ref scopePendingOwner, null);
+        owner?.DecrementPendingCount();
+    }
+
+    /// <summary>
     /// Releases one lifecycle reference and resets the command state only when the final reference is released.
     /// </summary>
     /// <returns><see langword="true"/> if this call released the final reference and reset the command for pool reuse; otherwise, <see langword="false"/>.</returns>
@@ -397,6 +424,7 @@ public sealed class PooledDocumentCommand : IValueTaskSource
             return false;
         }
 
+        ReleaseScopePendingTracking();
         Volatile.Write(ref pendingLifecycleRefs, 0);
         core.Reset();
         Target = null;

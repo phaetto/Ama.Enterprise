@@ -6,8 +6,8 @@ using System.Threading.Tasks;
 using Ama.Enterprise.CRDT.Distributed.Models;
 
 /// <summary>
-/// Lightweight scoped facade over the shared node-wide <see cref="IDocumentCommandStripePool"/>.
-/// Eliminates per-scope channels, background worker tasks, object pools, and telemetry gauge registrations.
+/// Lightweight scoped facade over the shared node-wide <see cref="IDocumentCommandStripePool"/>
+/// unifying pending command accounting and cross-stripe flush barriers across all documents and the orchestrator in a scope.
 /// </summary>
 public sealed class DocumentCommandPipeline : IDocumentCommandPipeline, IDisposable
 {
@@ -15,6 +15,11 @@ public sealed class DocumentCommandPipeline : IDocumentCommandPipeline, IDisposa
     private readonly string scopeReplicaId;
     private int scopePendingCommandCount;
     private volatile bool isDisposed;
+
+    /// <summary>
+    /// Gets the underlying node-wide command stripe pool backing this scoped pipeline.
+    /// </summary>
+    internal IDocumentCommandStripePool StripePool => stripePool;
 
     /// <inheritdoc />
     public bool IsCurrentThreadPipelineProcessor => stripePool.IsCurrentThreadStripeProcessor;
@@ -63,14 +68,14 @@ public sealed class DocumentCommandPipeline : IDocumentCommandPipeline, IDisposa
     {
         ArgumentNullException.ThrowIfNull(command);
 
-        Interlocked.Increment(ref scopePendingCommandCount);
+        IncrementPendingCount();
         try
         {
             await stripePool.EnqueueAndWaitAsync(command, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            Interlocked.Decrement(ref scopePendingCommandCount);
+            DecrementPendingCount();
         }
     }
 
@@ -78,14 +83,48 @@ public sealed class DocumentCommandPipeline : IDocumentCommandPipeline, IDisposa
     public bool TryEnqueueFireAndForget(PooledDocumentCommand command)
     {
         ArgumentNullException.ThrowIfNull(command);
-        return stripePool.TryEnqueueFireAndForget(command);
+
+        command.TrackScopePending(this);
+        try
+        {
+            if (stripePool.TryEnqueueFireAndForget(command))
+            {
+                return true;
+            }
+
+            command.ReleaseScopePendingTracking();
+            return false;
+        }
+        catch
+        {
+            command.ReleaseScopePendingTracking();
+            throw;
+        }
     }
 
     /// <inheritdoc />
     public ValueTask EnqueueFireAndForgetAsync(PooledDocumentCommand command, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(command);
-        return stripePool.EnqueueFireAndForgetAsync(command, cancellationToken);
+
+        command.TrackScopePending(this);
+        ValueTask enqueueTask;
+        try
+        {
+            enqueueTask = stripePool.EnqueueFireAndForgetAsync(command, cancellationToken);
+        }
+        catch
+        {
+            command.ReleaseScopePendingTracking();
+            throw;
+        }
+
+        if (enqueueTask.IsCompletedSuccessfully)
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        return AwaitEnqueueFireAndForgetAsync(enqueueTask, command);
     }
 
     /// <inheritdoc />
@@ -104,5 +143,22 @@ public sealed class DocumentCommandPipeline : IDocumentCommandPipeline, IDisposa
     public void Dispose()
     {
         isDisposed = true;
+    }
+
+    internal void IncrementPendingCount() => Interlocked.Increment(ref scopePendingCommandCount);
+
+    internal void DecrementPendingCount() => Interlocked.Decrement(ref scopePendingCommandCount);
+
+    private static async ValueTask AwaitEnqueueFireAndForgetAsync(ValueTask enqueueTask, PooledDocumentCommand command)
+    {
+        try
+        {
+            await enqueueTask.ConfigureAwait(false);
+        }
+        catch
+        {
+            command.ReleaseScopePendingTracking();
+            throw;
+        }
     }
 }

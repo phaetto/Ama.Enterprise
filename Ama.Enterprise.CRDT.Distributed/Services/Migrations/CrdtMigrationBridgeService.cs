@@ -380,7 +380,7 @@ public sealed class CrdtMigrationBridgeService<TSourceState, TTargetState> : Bac
 
                 var docId = !string.IsNullOrWhiteSpace(entry.DocumentId)
                     ? entry.DocumentId
-                    : ExtractDocumentIdFromCompositeKey(kvp.Key, activeKeyPrefix);
+                    : CompositeDocumentKey.ExtractRawDocumentId(kvp.Key, activeKeyPrefix);
 
                 if (string.IsNullOrWhiteSpace(docId) ||
                     string.Equals(docId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
@@ -731,18 +731,5 @@ public sealed class CrdtMigrationBridgeService<TSourceState, TTargetState> : Bac
         }
 
         return scopedProvider.GetRequiredService<ICrdtDocumentMigrator<TSourceState, TTargetState>>();
-    }
-
-    private static string ExtractDocumentIdFromCompositeKey(string compositeKey, string prefix)
-    {
-        if (compositeKey.StartsWith(prefix, StringComparison.Ordinal))
-        {
-            return compositeKey.Substring(prefix.Length);
-        }
-
-        var colonIndex = compositeKey.IndexOf(':');
-        return colonIndex >= 0 && colonIndex + 1 < compositeKey.Length
-            ? compositeKey.Substring(colonIndex + 1)
-            : compositeKey;
     }
 }

@@ -8,6 +8,8 @@ using Ama.CRDT.Models;
 using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
+using Ama.Enterprise.CRDT.Distributed.Services;
+using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -82,6 +84,10 @@ public sealed class DistributedCrdtOptionsPresetsTests
             options.PeerEvictionTtlSeconds.ShouldBeGreaterThan(0);
             options.PeerEvictionTtlSeconds.ShouldBeLessThan(options.CompactionTtlSeconds);
         }
+
+        // Stripe guardrail and watchdog thresholds must always be positive across every preset
+        options.MaxCommandSpawnDepth.ShouldBeGreaterThan(0);
+        options.StripeWatchdogStallThresholdMilliseconds.ShouldBeGreaterThan(0);
     }
 
     [Fact]
@@ -425,5 +431,36 @@ public sealed class DistributedCrdtOptionsPresetsTests
         await readerTask;
 
         collected.Count.ShouldBe(operations.Count);
+    }
+
+    [Fact]
+    public void CrdtDocumentOrchestrator_InDiScope_ShouldShareSingleScopedDocumentCommandPipeline()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddDistributedCrdtCore(o => o.UseDevelopment());
+        services.AddDistributedCrdtReplica("replica-unified-pipeline");
+
+        using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+
+        var pipeline = scope.ServiceProvider.GetRequiredService<IDocumentCommandPipeline>();
+        var orchestrator = scope.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>() as CrdtDocumentOrchestrator;
+
+        orchestrator.ShouldNotBeNull();
+        orchestrator!.SharesCommandPipeline(pipeline).ShouldBeTrue();
+        orchestrator.PendingCommandCount.ShouldBe(pipeline.PendingCommandCount);
+    }
+
+    [Fact]
+    public void UseDevelopment_ShouldEnableFailFastStripeGuardrailsAndWatchdog()
+    {
+        var devOptions = new DistributedCrdtOptions().UseDevelopment().ValidateConfiguration();
+
+        devOptions.ThrowOnCrossStripeSynchronousWait.ShouldBeTrue();
+        devOptions.ThrowOnMaxCommandSpawnDepthExceeded.ShouldBeTrue();
+        devOptions.EnableStripeWatchdog.ShouldBeTrue();
+        devOptions.MaxCommandSpawnDepth.ShouldBe(8);
+        devOptions.StripeWatchdogStallThresholdMilliseconds.ShouldBe(5_000);
     }
 }

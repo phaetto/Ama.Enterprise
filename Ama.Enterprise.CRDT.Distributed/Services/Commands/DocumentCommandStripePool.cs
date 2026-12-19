@@ -110,15 +110,8 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
         this.activeInitGateAbortSignals = new TaskCompletionSource<Exception>?[this.StripeCount];
 
         var capacity = opts.ChannelCapacity;
-        var restoreFlow = false;
-        try
+        DetachedTaskRunner.RunWithSuppressedFlow(() =>
         {
-            if (!ExecutionContext.IsFlowSuppressed())
-            {
-                ExecutionContext.SuppressFlow();
-                restoreFlow = true;
-            }
-
             for (int i = 0; i < this.StripeCount; i++)
             {
                 this.stripes[i] = new PriorityStripeQueue(capacity);
@@ -126,23 +119,16 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
                 var stripeIndex = i;
                 this.processingTasks[i] = Task.Run(() => ProcessStripeChannelAsync(stripeIndex));
             }
+        });
 
-            if (opts.EnableStripeWatchdog)
-            {
-                var pollIntervalMs = Math.Max(250, Math.Min(1_000, this.watchdogStallThresholdMs / 2));
-                this.watchdogTimer = new Timer(
-                    static state => ((DocumentCommandStripePool)state!).OnWatchdogTimerTick(),
-                    this,
-                    pollIntervalMs,
-                    pollIntervalMs);
-            }
-        }
-        finally
+        if (opts.EnableStripeWatchdog)
         {
-            if (restoreFlow)
-            {
-                ExecutionContext.RestoreFlow();
-            }
+            var pollIntervalMs = Math.Max(250, Math.Min(1_000, this.watchdogStallThresholdMs / 2));
+            this.watchdogTimer = DetachedTaskRunner.RunWithSuppressedFlow(() => new Timer(
+                static state => ((DocumentCommandStripePool)state!).OnWatchdogTimerTick(),
+                this,
+                pollIntervalMs,
+                pollIntervalMs));
         }
 
         this.documentTelemetryRegistration = this.telemetry.RegisterDocumentPipelineMetrics(

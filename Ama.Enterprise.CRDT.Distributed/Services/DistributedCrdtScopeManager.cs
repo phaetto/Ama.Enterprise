@@ -1,5 +1,3 @@
-using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
-
 namespace Ama.Enterprise.CRDT.Distributed.Services;
 
 using System;
@@ -11,9 +9,11 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Ama.CRDT.Services.Pooling;
+using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
+using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -257,14 +257,12 @@ public sealed class DistributedCrdtScopeManager : IDisposable
                 {
                     await scope.Orchestrator.FlushAsync(cancellationToken).ConfigureAwait(false);
 
-                    var documents = scope.Orchestrator.GetActiveDocuments();
-                    for (int i = 0; i < documents.Count; i++)
+                    foreach (var document in scope.Orchestrator.EnumerateActiveDocuments())
                     {
-                        await documents[i].CheckpointAsync(cancellationToken).ConfigureAwait(false);
+                        await document.CheckpointAsync(cancellationToken).ConfigureAwait(false);
                     }
 
-                    var isMemoryStorage = scope.Storage is MemoryCrdtStorage
-                        || (scope.Storage is BufferedDistributedCrdtStorageDecorator decorator && decorator.InnerStorage is MemoryCrdtStorage);
+                    var isMemoryStorage = scope.Storage.IsPureMemoryStorage();
 
                     if (!isMemoryStorage)
                     {

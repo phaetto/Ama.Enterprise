@@ -46,6 +46,7 @@ public static class DistributedCrdtOptionsExtensions
     /// Configures balanced, general-purpose production settings suitable for mixed read/write distributed applications.
     /// Enables fixed-window active sync throttling with bounded batch flushes, double-buffered in-memory WAL batching, blind checkpoint write avoidance,
     /// graceful journal and checkpoint shutdown, and light background GC under heap fragmentation.
+    /// All other presets start from this baseline and override only workload-specific delta settings.
     /// </summary>
     /// <param name="options">The <see cref="DistributedCrdtOptions"/> instance to configure.</param>
     /// <returns>The configured <see cref="DistributedCrdtOptions"/> instance for fluent chaining.</returns>
@@ -124,6 +125,18 @@ public static class DistributedCrdtOptionsExtensions
         options.MaintenanceHardGcFragmentationPercent = 40;
         options.MaintenanceCompactLohOnHardGc = true;
 
+#if DEBUG
+        options.ThrowOnCrossStripeSynchronousWait = true;
+        options.ThrowOnMaxCommandSpawnDepthExceeded = true;
+        options.EnableStripeWatchdog = true;
+#else
+        options.ThrowOnCrossStripeSynchronousWait = false;
+        options.ThrowOnMaxCommandSpawnDepthExceeded = false;
+        options.EnableStripeWatchdog = false;
+#endif
+        options.MaxCommandSpawnDepth = 8;
+        options.StripeWatchdogStallThresholdMilliseconds = 5_000;
+
         return options;
     }
 
@@ -148,22 +161,20 @@ public static class DistributedCrdtOptionsExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        options.ActiveSyncEnabled = true;
+        options.UseCommonUsage();
+
         options.ActiveSyncDebounceMilliseconds = 15;
         options.ActiveSyncMaxBatchSize = 128;
 
         options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.PackedMetadata;
         options.PackedDocumentLruCacheSize = 512;
 
-        options.JournalMode = CrdtJournalMode.InMemoryBuffer;
         options.WalChannelCapacity = 1_000;
         options.WalMaxBatchSize = 250;
         options.WalFlushIntervalMilliseconds = 25;
 
         options.ChannelCapacity = 256;
         options.CheckpointIntervalSeconds = 60;
-        options.AvoidBlindCheckpointWrites = true;
-        options.MaintenanceIntervalSeconds = 60;
 
         options.AntiEntropyInitialDelaySeconds = 1;
         options.AntiEntropyInitialMaxJitterMilliseconds = 500;
@@ -171,13 +182,9 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyStartupDurationSeconds = 60;
         options.AntiEntropyStartupIntervalSeconds = 1;
         options.TopologyStabilizationDelayMilliseconds = 300;
-        options.AntiEntropyBusyQueueThreshold = 100;
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 750;
-        options.AntiEntropyMaxAdaptiveIntervalSeconds = 60;
 
-        options.MaxConcurrentSnapshotPulls = 4;
         options.SnapshotPullPageSize = 32;
-        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
         options.SnapshotPullTimeoutMilliseconds = 10_000;
         options.MaxServingConcurrentSnapshotPulls = 12;
 
@@ -188,26 +195,14 @@ public static class DistributedCrdtOptionsExtensions
         options.JournalSoftTrimThreshold = 2_500;
         options.JournalHardTrimThreshold = 5_000;
         options.CompactionTtlSeconds = 86_400;
-        options.CompactionIntervalSeconds = 300;
-
-        options.EnableSharding = false;
-        options.ShardReplicationFactor = 3;
-        options.VirtualNodesPerReplica = 100;
 
         options.RpcTimeoutMilliseconds = 2_000;
         options.RpcMaxRetries = 2;
         options.RpcRetryDelayMilliseconds = 20;
 
-        options.InitializationMaxRetries = 3;
         options.InitializationRetryDelayMilliseconds = 500;
-
-        options.EnableGracefulShutdown = true;
         options.ShutdownTimeoutMilliseconds = 15_000;
-        options.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
-        options.WatchAzureWebJobsShutdownFile = true;
 
-        options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftOptimizedGen1;
-        options.MaintenanceSoftGcFragmentationPercent = 20;
         options.MaintenanceHardGcFragmentationPercent = 0;
         options.MaintenanceCompactLohOnHardGc = false;
 
@@ -276,27 +271,21 @@ public static class DistributedCrdtOptionsExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        options.ActiveSyncEnabled = true;
+        options.UseCommonUsage();
+
         options.ActiveSyncDebounceMilliseconds = 75;
         options.ActiveSyncMaxBatchSize = 500;
 
-        options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
-        options.PackedDocumentLruCacheSize = 0;
-
-        options.JournalMode = CrdtJournalMode.InMemoryBuffer;
         options.WalChannelCapacity = 16_000;
         options.WalMaxBatchSize = 2_000;
         options.WalFlushIntervalMilliseconds = 100;
 
         options.ChannelCapacity = 2_000;
         options.CheckpointIntervalSeconds = 60;
-        options.AvoidBlindCheckpointWrites = true;
         options.MaintenanceIntervalSeconds = 90;
 
-        options.AntiEntropyInitialDelaySeconds = 5;
         options.AntiEntropyInitialMaxJitterMilliseconds = 2_000;
         options.AntiEntropyIntervalSeconds = 30;
-        options.AntiEntropyStartupDurationSeconds = 120;
         options.AntiEntropyStartupIntervalSeconds = 3;
         options.TopologyStabilizationDelayMilliseconds = 750;
         options.AntiEntropyBusyQueueThreshold = 500;
@@ -305,39 +294,17 @@ public static class DistributedCrdtOptionsExtensions
 
         options.MaxConcurrentSnapshotPulls = 2;
         options.SnapshotPullPageSize = 20;
-        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
         options.SnapshotPullTimeoutMilliseconds = 20_000;
         options.MaxServingConcurrentSnapshotPulls = 4;
 
-        options.PeerEvictionTtlSeconds = 0;
-        options.PeerTombstoneCooldownSeconds = 0;
-        options.DynamicScopeIdleTtlSeconds = 0;
-
         options.JournalSoftTrimThreshold = 25_000;
         options.JournalHardTrimThreshold = 60_000;
-        options.CompactionTtlSeconds = 0;
         options.CompactionIntervalSeconds = 600;
 
-        options.EnableSharding = false;
-        options.ShardReplicationFactor = 3;
-        options.VirtualNodesPerReplica = 100;
-
-        options.RpcTimeoutMilliseconds = 5_000;
-        options.RpcMaxRetries = 3;
-        options.RpcRetryDelayMilliseconds = 50;
-
-        options.InitializationMaxRetries = 3;
-        options.InitializationRetryDelayMilliseconds = 1_000;
-
-        options.EnableGracefulShutdown = true;
         options.ShutdownTimeoutMilliseconds = 30_000;
-        options.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
-        options.WatchAzureWebJobsShutdownFile = true;
 
-        options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftOptimizedGen1;
         options.MaintenanceSoftGcFragmentationPercent = 25;
         options.MaintenanceHardGcFragmentationPercent = 45;
-        options.MaintenanceCompactLohOnHardGc = true;
 
         return options;
     }
@@ -366,7 +333,6 @@ public static class DistributedCrdtOptionsExtensions
         options.UseWriteHeavy();
 
         options.ActiveSyncDebounceMilliseconds = 50;
-        options.ActiveSyncMaxBatchSize = 500;
 
         options.JournalMode = CrdtJournalMode.DiskWal;
         options.WalChannelCapacity = 8_000;
@@ -384,7 +350,6 @@ public static class DistributedCrdtOptionsExtensions
         options.MaxServingConcurrentSnapshotPulls = 6;
 
         options.EnableSharding = true;
-        options.ShardReplicationFactor = 3;
         options.VirtualNodesPerReplica = 150;
 
         options.RpcMaxRetries = 5;
@@ -417,21 +382,17 @@ public static class DistributedCrdtOptionsExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        options.ActiveSyncEnabled = true;
+        options.UseCommonUsage();
+
         options.ActiveSyncDebounceMilliseconds = 20;
         options.ActiveSyncMaxBatchSize = 200;
-
-        options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
-        options.PackedDocumentLruCacheSize = 0;
 
         options.JournalMode = CrdtJournalMode.DiskWal;
         options.WalChannelCapacity = 1_000;
         options.WalMaxBatchSize = 250;
         options.WalFlushIntervalMilliseconds = 25;
 
-        options.ChannelCapacity = 500;
         options.CheckpointIntervalSeconds = 15;
-        options.AvoidBlindCheckpointWrites = true;
         options.MaintenanceIntervalSeconds = 30;
 
         options.AntiEntropyInitialDelaySeconds = 2;
@@ -444,41 +405,22 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 500;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 30;
 
-        options.MaxConcurrentSnapshotPulls = 4;
-        options.SnapshotPullPageSize = 25;
-        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
         options.SnapshotPullTimeoutMilliseconds = 10_000;
-        options.MaxServingConcurrentSnapshotPulls = 8;
-
-        options.PeerEvictionTtlSeconds = 0;
-        options.PeerTombstoneCooldownSeconds = 0;
-        options.DynamicScopeIdleTtlSeconds = 0;
 
         options.JournalSoftTrimThreshold = 10_000;
         options.JournalHardTrimThreshold = 25_000;
-        options.CompactionTtlSeconds = 0;
-        options.CompactionIntervalSeconds = 300;
 
         options.EnableSharding = true;
-        options.ShardReplicationFactor = 3;
         options.VirtualNodesPerReplica = 150;
 
         options.RpcTimeoutMilliseconds = 3_000;
         options.RpcMaxRetries = 5;
-        options.RpcRetryDelayMilliseconds = 50;
 
         options.InitializationMaxRetries = 5;
-        options.InitializationRetryDelayMilliseconds = 1_000;
-
-        options.EnableGracefulShutdown = true;
-        options.ShutdownTimeoutMilliseconds = 25_000;
         options.FlushModeOnShutdown = CrdtShutdownFlushMode.FullSyncAndCheckpoint;
-        options.WatchAzureWebJobsShutdownFile = true;
 
-        options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftOptimizedGen1;
         options.MaintenanceSoftGcFragmentationPercent = 15;
         options.MaintenanceHardGcFragmentationPercent = 35;
-        options.MaintenanceCompactLohOnHardGc = true;
 
         return options;
     }
@@ -502,65 +444,37 @@ public static class DistributedCrdtOptionsExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        options.ActiveSyncEnabled = true;
+        options.UseCommonUsage();
+
         options.ActiveSyncDebounceMilliseconds = 100;
         options.ActiveSyncMaxBatchSize = 1_000;
 
-        options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
-        options.PackedDocumentLruCacheSize = 0;
-
-        options.JournalMode = CrdtJournalMode.InMemoryBuffer;
         options.WalChannelCapacity = 10_000;
         options.WalMaxBatchSize = 2_000;
         options.WalFlushIntervalMilliseconds = 100;
 
         options.ChannelCapacity = 2_000;
         options.CheckpointIntervalSeconds = 60;
-        options.AvoidBlindCheckpointWrites = true;
         options.MaintenanceIntervalSeconds = 120;
 
-        options.AntiEntropyInitialDelaySeconds = 5;
         options.AntiEntropyInitialMaxJitterMilliseconds = 2_000;
         options.AntiEntropyIntervalSeconds = 30;
-        options.AntiEntropyStartupDurationSeconds = 120;
         options.AntiEntropyStartupIntervalSeconds = 5;
         options.TopologyStabilizationDelayMilliseconds = 1_000;
         options.AntiEntropyBusyQueueThreshold = 500;
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 1_500;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 120;
 
-        options.MaxConcurrentSnapshotPulls = 4;
         options.SnapshotPullPageSize = 50;
         options.SnapshotPullMaxResponseBytes = 8 * 1024 * 1024;
         options.SnapshotPullTimeoutMilliseconds = 20_000;
-        options.MaxServingConcurrentSnapshotPulls = 8;
-
-        options.PeerEvictionTtlSeconds = 0;
-        options.PeerTombstoneCooldownSeconds = 0;
-        options.DynamicScopeIdleTtlSeconds = 0;
 
         options.JournalSoftTrimThreshold = 20_000;
         options.JournalHardTrimThreshold = 50_000;
-        options.CompactionTtlSeconds = 0;
         options.CompactionIntervalSeconds = 600;
 
-        options.EnableSharding = false;
-        options.ShardReplicationFactor = 3;
-        options.VirtualNodesPerReplica = 100;
-
-        options.RpcTimeoutMilliseconds = 5_000;
-        options.RpcMaxRetries = 3;
         options.RpcRetryDelayMilliseconds = 25;
 
-        options.InitializationMaxRetries = 3;
-        options.InitializationRetryDelayMilliseconds = 1_000;
-
-        options.EnableGracefulShutdown = true;
-        options.ShutdownTimeoutMilliseconds = 25_000;
-        options.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
-        options.WatchAzureWebJobsShutdownFile = true;
-
-        options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftOptimizedGen1;
         options.MaintenanceSoftGcFragmentationPercent = 25;
         options.MaintenanceHardGcFragmentationPercent = 0;
         options.MaintenanceCompactLohOnHardGc = false;
@@ -587,22 +501,14 @@ public static class DistributedCrdtOptionsExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        options.ActiveSyncEnabled = true;
+        options.UseCommonUsage();
+
         options.ActiveSyncDebounceMilliseconds = 10;
         options.ActiveSyncMaxBatchSize = 64;
 
-        options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
-        options.PackedDocumentLruCacheSize = 0;
-
-        options.JournalMode = CrdtJournalMode.InMemoryBuffer;
         options.WalChannelCapacity = 1_000;
         options.WalMaxBatchSize = 250;
         options.WalFlushIntervalMilliseconds = 25;
-
-        options.ChannelCapacity = 500;
-        options.CheckpointIntervalSeconds = 30;
-        options.AvoidBlindCheckpointWrites = true;
-        options.MaintenanceIntervalSeconds = 60;
 
         options.AntiEntropyInitialDelaySeconds = 1;
         options.AntiEntropyInitialMaxJitterMilliseconds = 250;
@@ -610,7 +516,6 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyStartupDurationSeconds = 30;
         options.AntiEntropyStartupIntervalSeconds = 1;
         options.TopologyStabilizationDelayMilliseconds = 200;
-        options.AntiEntropyBusyQueueThreshold = 100;
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 500;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 30;
 
@@ -620,33 +525,13 @@ public static class DistributedCrdtOptionsExtensions
         options.SnapshotPullTimeoutMilliseconds = 5_000;
         options.MaxServingConcurrentSnapshotPulls = 4;
 
-        options.PeerEvictionTtlSeconds = 0;
-        options.PeerTombstoneCooldownSeconds = 0;
-        options.DynamicScopeIdleTtlSeconds = 0;
-
-        options.JournalSoftTrimThreshold = 5_000;
-        options.JournalHardTrimThreshold = 10_000;
-        options.CompactionTtlSeconds = 0;
-        options.CompactionIntervalSeconds = 300;
-
-        options.EnableSharding = false;
-        options.ShardReplicationFactor = 3;
-        options.VirtualNodesPerReplica = 100;
-
         options.RpcTimeoutMilliseconds = 1_500;
         options.RpcMaxRetries = 2;
         options.RpcRetryDelayMilliseconds = 15;
 
-        options.InitializationMaxRetries = 3;
         options.InitializationRetryDelayMilliseconds = 500;
-
-        options.EnableGracefulShutdown = true;
         options.ShutdownTimeoutMilliseconds = 15_000;
-        options.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
-        options.WatchAzureWebJobsShutdownFile = true;
 
-        options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftOptimizedGen1;
-        options.MaintenanceSoftGcFragmentationPercent = 20;
         options.MaintenanceHardGcFragmentationPercent = 0;
         options.MaintenanceCompactLohOnHardGc = false;
 
@@ -673,7 +558,8 @@ public static class DistributedCrdtOptionsExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        options.ActiveSyncEnabled = true;
+        options.UseCommonUsage();
+
         options.ActiveSyncDebounceMilliseconds = 100;
         options.ActiveSyncMaxBatchSize = 100;
 
@@ -683,27 +569,18 @@ public static class DistributedCrdtOptionsExtensions
         options.JournalMode = CrdtJournalMode.Direct;
         options.WalChannelCapacity = 200;
         options.WalMaxBatchSize = 100;
-        options.WalFlushIntervalMilliseconds = 50;
 
         options.ChannelCapacity = 64;
-        options.CheckpointIntervalSeconds = 30;
-        options.AvoidBlindCheckpointWrites = true;
         options.MaintenanceIntervalSeconds = 30;
 
-        options.AntiEntropyInitialDelaySeconds = 5;
-        options.AntiEntropyInitialMaxJitterMilliseconds = 1_000;
         options.AntiEntropyIntervalSeconds = 20;
         options.AntiEntropyStartupDurationSeconds = 60;
         options.AntiEntropyStartupIntervalSeconds = 3;
-        options.TopologyStabilizationDelayMilliseconds = 500;
         options.AntiEntropyBusyQueueThreshold = 50;
-        options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 1_000;
-        options.AntiEntropyMaxAdaptiveIntervalSeconds = 60;
 
         options.MaxConcurrentSnapshotPulls = 1;
         options.SnapshotPullPageSize = 10;
         options.SnapshotPullMaxResponseBytes = 1 * 1024 * 1024;
-        options.SnapshotPullTimeoutMilliseconds = 15_000;
         options.MaxServingConcurrentSnapshotPulls = 2;
 
         options.PeerEvictionTtlSeconds = 43_200;
@@ -715,26 +592,12 @@ public static class DistributedCrdtOptionsExtensions
         options.CompactionTtlSeconds = 86_400;
         options.CompactionIntervalSeconds = 120;
 
-        options.EnableSharding = false;
-        options.ShardReplicationFactor = 3;
         options.VirtualNodesPerReplica = 50;
-
-        options.RpcTimeoutMilliseconds = 5_000;
-        options.RpcMaxRetries = 3;
-        options.RpcRetryDelayMilliseconds = 50;
-
-        options.InitializationMaxRetries = 3;
-        options.InitializationRetryDelayMilliseconds = 1_000;
-
-        options.EnableGracefulShutdown = true;
         options.ShutdownTimeoutMilliseconds = 20_000;
-        options.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
-        options.WatchAzureWebJobsShutdownFile = true;
 
         options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftBackgroundGen2;
         options.MaintenanceSoftGcFragmentationPercent = 10;
         options.MaintenanceHardGcFragmentationPercent = 25;
-        options.MaintenanceCompactLohOnHardGc = true;
 
         return options;
     }
@@ -759,7 +622,8 @@ public static class DistributedCrdtOptionsExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        options.ActiveSyncEnabled = true;
+        options.UseCommonUsage();
+
         options.ActiveSyncDebounceMilliseconds = 100;
         options.ActiveSyncMaxBatchSize = 100;
 
@@ -769,27 +633,21 @@ public static class DistributedCrdtOptionsExtensions
         options.JournalMode = CrdtJournalMode.Direct;
         options.WalChannelCapacity = 400;
         options.WalMaxBatchSize = 200;
-        options.WalFlushIntervalMilliseconds = 50;
 
         options.ChannelCapacity = 100;
         options.CheckpointIntervalSeconds = 45;
-        options.AvoidBlindCheckpointWrites = true;
         options.MaintenanceIntervalSeconds = 30;
 
-        options.AntiEntropyInitialDelaySeconds = 5;
         options.AntiEntropyInitialMaxJitterMilliseconds = 1_500;
         options.AntiEntropyIntervalSeconds = 20;
         options.AntiEntropyStartupDurationSeconds = 90;
         options.AntiEntropyStartupIntervalSeconds = 3;
-        options.TopologyStabilizationDelayMilliseconds = 500;
         options.AntiEntropyBusyQueueThreshold = 75;
-        options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 1_000;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 90;
 
         options.MaxConcurrentSnapshotPulls = 2;
         options.SnapshotPullPageSize = 16;
         options.SnapshotPullMaxResponseBytes = 2 * 1024 * 1024;
-        options.SnapshotPullTimeoutMilliseconds = 15_000;
         options.MaxServingConcurrentSnapshotPulls = 4;
 
         options.PeerEvictionTtlSeconds = 43_200;
@@ -802,25 +660,10 @@ public static class DistributedCrdtOptionsExtensions
         options.CompactionIntervalSeconds = 120;
 
         options.EnableSharding = true;
-        options.ShardReplicationFactor = 3;
-        options.VirtualNodesPerReplica = 100;
-
-        options.RpcTimeoutMilliseconds = 5_000;
-        options.RpcMaxRetries = 3;
-        options.RpcRetryDelayMilliseconds = 50;
-
-        options.InitializationMaxRetries = 3;
-        options.InitializationRetryDelayMilliseconds = 1_000;
-
-        options.EnableGracefulShutdown = true;
-        options.ShutdownTimeoutMilliseconds = 25_000;
-        options.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
-        options.WatchAzureWebJobsShutdownFile = true;
 
         options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftBackgroundGen2;
         options.MaintenanceSoftGcFragmentationPercent = 10;
         options.MaintenanceHardGcFragmentationPercent = 20;
-        options.MaintenanceCompactLohOnHardGc = true;
 
         return options;
     }
@@ -844,12 +687,10 @@ public static class DistributedCrdtOptionsExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        options.ActiveSyncEnabled = true;
+        options.UseCommonUsage();
+
         options.ActiveSyncDebounceMilliseconds = 25;
         options.ActiveSyncMaxBatchSize = 128;
-
-        options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
-        options.PackedDocumentLruCacheSize = 0;
 
         options.JournalMode = CrdtJournalMode.Direct;
         options.WalChannelCapacity = 400;
@@ -858,7 +699,6 @@ public static class DistributedCrdtOptionsExtensions
 
         options.ChannelCapacity = 150;
         options.CheckpointIntervalSeconds = 15;
-        options.AvoidBlindCheckpointWrites = true;
         options.MaintenanceIntervalSeconds = 30;
 
         options.AntiEntropyInitialDelaySeconds = 0;
@@ -867,15 +707,10 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyStartupDurationSeconds = 30;
         options.AntiEntropyStartupIntervalSeconds = 1;
         options.TopologyStabilizationDelayMilliseconds = 300;
-        options.AntiEntropyBusyQueueThreshold = 100;
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 500;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 30;
 
-        options.MaxConcurrentSnapshotPulls = 4;
-        options.SnapshotPullPageSize = 25;
-        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
         options.SnapshotPullTimeoutMilliseconds = 8_000;
-        options.MaxServingConcurrentSnapshotPulls = 8;
 
         options.PeerEvictionTtlSeconds = 300;
         options.PeerTombstoneCooldownSeconds = 3_600;
@@ -886,26 +721,14 @@ public static class DistributedCrdtOptionsExtensions
         options.CompactionTtlSeconds = 86_400;
         options.CompactionIntervalSeconds = 180;
 
-        options.EnableSharding = false;
-        options.ShardReplicationFactor = 3;
-        options.VirtualNodesPerReplica = 100;
-
         options.RpcTimeoutMilliseconds = 3_000;
-        options.RpcMaxRetries = 3;
-        options.RpcRetryDelayMilliseconds = 50;
-
-        options.InitializationMaxRetries = 3;
         options.InitializationRetryDelayMilliseconds = 500;
 
-        options.EnableGracefulShutdown = true;
         options.ShutdownTimeoutMilliseconds = 5_000;
         options.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalOnly;
-        options.WatchAzureWebJobsShutdownFile = true;
 
-        options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftOptimizedGen1;
         options.MaintenanceSoftGcFragmentationPercent = 15;
         options.MaintenanceHardGcFragmentationPercent = 35;
-        options.MaintenanceCompactLohOnHardGc = true;
 
         return options;
     }
@@ -931,21 +754,17 @@ public static class DistributedCrdtOptionsExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        options.ActiveSyncEnabled = true;
+        options.UseCommonUsage();
+
         options.ActiveSyncDebounceMilliseconds = 20;
         options.ActiveSyncMaxBatchSize = 128;
-
-        options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
-        options.PackedDocumentLruCacheSize = 0;
 
         options.JournalMode = CrdtJournalMode.Direct;
         options.WalChannelCapacity = 400;
         options.WalMaxBatchSize = 200;
         options.WalFlushIntervalMilliseconds = 25;
 
-        options.ChannelCapacity = 500;
         options.CheckpointIntervalSeconds = 60;
-        options.AvoidBlindCheckpointWrites = true;
         options.MaintenanceIntervalSeconds = 30;
 
         options.AntiEntropyInitialDelaySeconds = 0;
@@ -958,11 +777,7 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds = 500;
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 30;
 
-        options.MaxConcurrentSnapshotPulls = 4;
-        options.SnapshotPullPageSize = 25;
-        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
         options.SnapshotPullTimeoutMilliseconds = 5_000;
-        options.MaxServingConcurrentSnapshotPulls = 8;
 
         options.PeerEvictionTtlSeconds = 180;
         options.PeerTombstoneCooldownSeconds = 1_800;
@@ -973,10 +788,6 @@ public static class DistributedCrdtOptionsExtensions
         options.CompactionTtlSeconds = 3_600;
         options.CompactionIntervalSeconds = 120;
 
-        options.EnableSharding = false;
-        options.ShardReplicationFactor = 3;
-        options.VirtualNodesPerReplica = 100;
-
         options.RpcTimeoutMilliseconds = 2_000;
         options.RpcMaxRetries = 2;
         options.RpcRetryDelayMilliseconds = 25;
@@ -984,15 +795,11 @@ public static class DistributedCrdtOptionsExtensions
         options.InitializationMaxRetries = 1;
         options.InitializationRetryDelayMilliseconds = 100;
 
-        options.EnableGracefulShutdown = true;
         options.ShutdownTimeoutMilliseconds = 5_000;
         options.FlushModeOnShutdown = CrdtShutdownFlushMode.FullSyncAndCheckpoint;
-        options.WatchAzureWebJobsShutdownFile = true;
 
-        options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftOptimizedGen1;
         options.MaintenanceSoftGcFragmentationPercent = 15;
         options.MaintenanceHardGcFragmentationPercent = 35;
-        options.MaintenanceCompactLohOnHardGc = true;
 
         return options;
     }
@@ -1017,7 +824,8 @@ public static class DistributedCrdtOptionsExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        options.ActiveSyncEnabled = true;
+        options.UseCommonUsage();
+
         options.ActiveSyncDebounceMilliseconds = 250;
         options.ActiveSyncMaxBatchSize = 500;
 
@@ -1026,18 +834,12 @@ public static class DistributedCrdtOptionsExtensions
 
         options.JournalMode = CrdtJournalMode.DiskWal;
         options.WalChannelCapacity = 4_000;
-        options.WalMaxBatchSize = 500;
         options.WalFlushIntervalMilliseconds = 100;
 
-        options.ChannelCapacity = 500;
         options.CheckpointIntervalSeconds = 45;
-        options.AvoidBlindCheckpointWrites = true;
-        options.MaintenanceIntervalSeconds = 60;
 
-        options.AntiEntropyInitialDelaySeconds = 5;
         options.AntiEntropyInitialMaxJitterMilliseconds = 3_000;
         options.AntiEntropyIntervalSeconds = 30;
-        options.AntiEntropyStartupDurationSeconds = 120;
         options.AntiEntropyStartupIntervalSeconds = 5;
         options.TopologyStabilizationDelayMilliseconds = 2_000;
         options.AntiEntropyBusyQueueThreshold = 200;
@@ -1050,18 +852,11 @@ public static class DistributedCrdtOptionsExtensions
         options.SnapshotPullTimeoutMilliseconds = 30_000;
         options.MaxServingConcurrentSnapshotPulls = 4;
 
-        options.PeerEvictionTtlSeconds = 0;
-        options.PeerTombstoneCooldownSeconds = 0;
         options.DynamicScopeIdleTtlSeconds = 600;
 
         options.JournalSoftTrimThreshold = 25_000;
         options.JournalHardTrimThreshold = 50_000;
-        options.CompactionTtlSeconds = 0;
         options.CompactionIntervalSeconds = 600;
-
-        options.EnableSharding = false;
-        options.ShardReplicationFactor = 3;
-        options.VirtualNodesPerReplica = 100;
 
         options.RpcTimeoutMilliseconds = 15_000;
         options.RpcMaxRetries = 5;
@@ -1069,16 +864,6 @@ public static class DistributedCrdtOptionsExtensions
 
         options.InitializationMaxRetries = 5;
         options.InitializationRetryDelayMilliseconds = 2_000;
-
-        options.EnableGracefulShutdown = true;
-        options.ShutdownTimeoutMilliseconds = 25_000;
-        options.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
-        options.WatchAzureWebJobsShutdownFile = true;
-
-        options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftOptimizedGen1;
-        options.MaintenanceSoftGcFragmentationPercent = 20;
-        options.MaintenanceHardGcFragmentationPercent = 40;
-        options.MaintenanceCompactLohOnHardGc = true;
 
         return options;
     }
@@ -1103,27 +888,21 @@ public static class DistributedCrdtOptionsExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        options.ActiveSyncEnabled = true;
+        options.UseCommonUsage();
+
         options.ActiveSyncDebounceMilliseconds = 250;
         options.ActiveSyncMaxBatchSize = 1_000;
 
-        options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
-        options.PackedDocumentLruCacheSize = 0;
-
-        options.JournalMode = CrdtJournalMode.InMemoryBuffer;
         options.WalChannelCapacity = 20_000;
         options.WalMaxBatchSize = 5_000;
         options.WalFlushIntervalMilliseconds = 150;
 
         options.ChannelCapacity = 4_000;
         options.CheckpointIntervalSeconds = 90;
-        options.AvoidBlindCheckpointWrites = true;
         options.MaintenanceIntervalSeconds = 120;
 
-        options.AntiEntropyInitialDelaySeconds = 5;
         options.AntiEntropyInitialMaxJitterMilliseconds = 2_000;
         options.AntiEntropyIntervalSeconds = 30;
-        options.AntiEntropyStartupDurationSeconds = 120;
         options.AntiEntropyStartupIntervalSeconds = 5;
         options.TopologyStabilizationDelayMilliseconds = 1_000;
         options.AntiEntropyBusyQueueThreshold = 1_000;
@@ -1136,18 +915,9 @@ public static class DistributedCrdtOptionsExtensions
         options.SnapshotPullTimeoutMilliseconds = 30_000;
         options.MaxServingConcurrentSnapshotPulls = 12;
 
-        options.PeerEvictionTtlSeconds = 0;
-        options.PeerTombstoneCooldownSeconds = 0;
-        options.DynamicScopeIdleTtlSeconds = 0;
-
         options.JournalSoftTrimThreshold = 50_000;
         options.JournalHardTrimThreshold = 100_000;
-        options.CompactionTtlSeconds = 0;
         options.CompactionIntervalSeconds = 600;
-
-        options.EnableSharding = false;
-        options.ShardReplicationFactor = 3;
-        options.VirtualNodesPerReplica = 100;
 
         options.RpcTimeoutMilliseconds = 10_000;
         options.RpcMaxRetries = 5;
@@ -1156,23 +926,18 @@ public static class DistributedCrdtOptionsExtensions
         options.InitializationMaxRetries = 5;
         options.InitializationRetryDelayMilliseconds = 2_000;
 
-        options.EnableGracefulShutdown = true;
         options.ShutdownTimeoutMilliseconds = 60_000;
-        options.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
-        options.WatchAzureWebJobsShutdownFile = true;
 
         options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.SoftBackgroundGen2;
-        options.MaintenanceSoftGcFragmentationPercent = 20;
         options.MaintenanceHardGcFragmentationPercent = 45;
-        options.MaintenanceCompactLohOnHardGc = true;
 
         return options;
     }
 
     /// <summary>
     /// Configures fast-feedback settings for local development, prototyping, and debugging.
-    /// Disables sync debouncing, initial startup delays, jitter, and background GC triggers so changes propagate immediately
-    /// and startup errors fail fast.
+    /// Disables sync debouncing, initial startup delays, jitter, and background GC triggers, and enables
+    /// fail-fast stripe deadlock guardrails and watchdog diagnostics so changes propagate immediately and issues fail fast.
     /// </summary>
     /// <param name="options">The <see cref="DistributedCrdtOptions"/> instance to configure.</param>
     /// <returns>The configured <see cref="DistributedCrdtOptions"/> instance for fluent chaining.</returns>
@@ -1188,12 +953,10 @@ public static class DistributedCrdtOptionsExtensions
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        options.ActiveSyncEnabled = true;
+        options.UseCommonUsage();
+
         options.ActiveSyncDebounceMilliseconds = 0;
         options.ActiveSyncMaxBatchSize = 0;
-
-        options.DefaultDocumentResidencyMode = CrdtDocumentResidencyMode.Unpacked;
-        options.PackedDocumentLruCacheSize = 0;
 
         options.JournalMode = CrdtJournalMode.Direct;
         options.WalChannelCapacity = 200;
@@ -1216,23 +979,12 @@ public static class DistributedCrdtOptionsExtensions
         options.AntiEntropyMaxAdaptiveIntervalSeconds = 15;
 
         options.MaxConcurrentSnapshotPulls = 2;
-        options.SnapshotPullPageSize = 25;
-        options.SnapshotPullMaxResponseBytes = 4 * 1024 * 1024;
         options.SnapshotPullTimeoutMilliseconds = 5_000;
         options.MaxServingConcurrentSnapshotPulls = 4;
 
-        options.PeerEvictionTtlSeconds = 0;
-        options.PeerTombstoneCooldownSeconds = 0;
-        options.DynamicScopeIdleTtlSeconds = 0;
-
         options.JournalSoftTrimThreshold = 1_000;
         options.JournalHardTrimThreshold = 5_000;
-        options.CompactionTtlSeconds = 0;
         options.CompactionIntervalSeconds = 60;
-
-        options.EnableSharding = false;
-        options.ShardReplicationFactor = 3;
-        options.VirtualNodesPerReplica = 100;
 
         options.RpcTimeoutMilliseconds = 3_000;
         options.RpcMaxRetries = 2;
@@ -1241,15 +993,17 @@ public static class DistributedCrdtOptionsExtensions
         options.InitializationMaxRetries = 1;
         options.InitializationRetryDelayMilliseconds = 100;
 
-        options.EnableGracefulShutdown = true;
         options.ShutdownTimeoutMilliseconds = 5_000;
-        options.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
         options.WatchAzureWebJobsShutdownFile = false;
 
         options.MaintenanceSoftGcMode = CrdtMaintenanceGcMode.None;
         options.MaintenanceSoftGcFragmentationPercent = 0;
         options.MaintenanceHardGcFragmentationPercent = 0;
         options.MaintenanceCompactLohOnHardGc = false;
+
+        options.ThrowOnCrossStripeSynchronousWait = true;
+        options.ThrowOnMaxCommandSpawnDepthExceeded = true;
+        options.EnableStripeWatchdog = true;
 
         return options;
     }

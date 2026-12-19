@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Ama.CRDT.Services;
 using Ama.Enterprise.CRDT.Distributed.Models;
+using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.DependencyInjection;
@@ -35,7 +36,7 @@ public sealed class ConsistentHashShardDistributionManager : IShardDistributionM
     private CrdtScopeContext? cachedScopeContext;
     private volatile bool servicesResolved;
 
-    private readonly object syncRoot = new();
+    private readonly Lock syncRoot = new();
     private volatile RingSnapshot currentSnapshot;
 
     public ConsistentHashShardDistributionManager(
@@ -66,16 +67,11 @@ public sealed class ConsistentHashShardDistributionManager : IShardDistributionM
             ? scopeContext.HostReplicaId
             : this.localReplicaId;
 
-        var meshSet = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var registration in p2pRegistrations)
-        {
-            if (!string.IsNullOrWhiteSpace(registration.MeshId) &&
-                (string.Equals(registration.ReplicaId, this.localReplicaId, StringComparison.Ordinal) ||
-                 string.Equals(registration.ReplicaId, hostReplicaId, StringComparison.Ordinal)))
-            {
-                meshSet.Add(registration.MeshId);
-            }
-        }
+        var meshSet = ScopeMeshResolver.GetBoundMeshIds(
+            p2pRegistrations,
+            fallbackMeshes: null,
+            this.localReplicaId,
+            hostReplicaId);
 
         this.boundMeshIds = meshSet.Count > 0 ? [.. meshSet] : [];
 
@@ -197,17 +193,9 @@ public sealed class ConsistentHashShardDistributionManager : IShardDistributionM
             return snapshot.AllReplicas;
         }
 
-        if (snapshot.RingKeys.Length == 0 || snapshot.AllReplicas.Count <= 1 || replicationFactor >= snapshot.AllReplicas.Count)
+        if (snapshot.RingKeys.Length == 0 || snapshot.AllReplicas.Count <= 1)
         {
-            if (replicationFactor >= snapshot.AllReplicas.Count && snapshot.AllReplicas.Count <= 1)
-            {
-                return snapshot.AllReplicas;
-            }
-
-            if (snapshot.RingKeys.Length == 0 || snapshot.AllReplicas.Count <= 1)
-            {
-                return snapshot.AllReplicas;
-            }
+            return snapshot.AllReplicas;
         }
 
         var currentKeys = snapshot.RingKeys;

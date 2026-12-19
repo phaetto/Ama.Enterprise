@@ -79,8 +79,12 @@ internal sealed class CrdtMapReduceExecutor<TState, TInput, TAccumulate, TResult
         var localAccumulators = new List<TAccumulate>(targetDocumentIds.Count);
         List<string>? missingDocumentIds = null;
         Dictionary<string, bool>? shardLocalityCache = null;
-        Dictionary<string, bool>? shardHydrationCache = null;
-        IReadOnlyList<TrackedClusterPeerStateDto>? trackedPeersSnapshot = null;
+        var shardHydrator = new ShardOnDemandHydrator(
+            orchestrator,
+            replicaContext.ReplicaId,
+            versionVectorManager,
+            clusterStateTracker,
+            pullCoordinator);
 
         async ValueTask<bool> IsShardLocalCachedAsync(string targetShardId)
         {
@@ -93,51 +97,6 @@ internal sealed class CrdtMapReduceExecutor<TState, TInput, TAccumulate, TResult
             var computedLocal = await distributionManager.IsShardLocalAsync(targetShardId, cancellationToken).ConfigureAwait(false);
             shardLocalityCache[targetShardId] = computedLocal;
             return computedLocal;
-        }
-
-        async ValueTask<bool> EnsureLocalShardHydratedAsync(string targetShardId)
-        {
-            if (string.IsNullOrWhiteSpace(targetShardId) ||
-                string.Equals(targetShardId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal) ||
-                versionVectorManager is null ||
-                clusterStateTracker is null)
-            {
-                return true;
-            }
-
-            shardHydrationCache ??= new Dictionary<string, bool>(StringComparer.Ordinal);
-            if (shardHydrationCache.TryGetValue(targetShardId, out var cachedHydrated))
-            {
-                return cachedHydrated;
-            }
-
-            trackedPeersSnapshot ??= clusterStateTracker.GetTrackedPeerStates();
-            var needsHydration = IsLocalShardEmptyBehindTrackedPeers(
-                targetShardId,
-                replicaContext.ReplicaId,
-                versionVectorManager,
-                trackedPeersSnapshot) ||
-                (pullCoordinator is not null && pullCoordinator.HasActivePullLease(targetShardId));
-
-            if (!needsHydration)
-            {
-                shardHydrationCache[targetShardId] = true;
-                return true;
-            }
-
-            if (pullCoordinator is not null)
-            {
-                await pullCoordinator.PullShardAsync(orchestrator, targetShardId, cancellationToken).ConfigureAwait(false);
-                trackedPeersSnapshot = clusterStateTracker.GetTrackedPeerStates();
-            }
-
-            var isHydratedNow = !IsLocalShardEmptyBehindTrackedPeers(
-                targetShardId,
-                replicaContext.ReplicaId,
-                versionVectorManager,
-                trackedPeersSnapshot);
-            shardHydrationCache[targetShardId] = isHydratedNow;
-            return isHydratedNow;
         }
 
         for (var i = 0; i < targetDocumentIds.Count; i++)
@@ -155,7 +114,7 @@ internal sealed class CrdtMapReduceExecutor<TState, TInput, TAccumulate, TResult
             var isShardLocal = await IsShardLocalCachedAsync(shardId).ConfigureAwait(false);
             if (isShardLocal)
             {
-                var isHydrated = await EnsureLocalShardHydratedAsync(shardId).ConfigureAwait(false);
+                var isHydrated = await shardHydrator.EnsureLocalShardHydratedAsync(shardId, cancellationToken).ConfigureAwait(false);
                 if (!isHydrated)
                 {
                     missingDocumentIds ??= new List<string>();
@@ -286,65 +245,5 @@ internal sealed class CrdtMapReduceExecutor<TState, TInput, TAccumulate, TResult
         }
 
         return null;
-    }
-
-    private static bool IsLocalShardEmptyBehindTrackedPeers(
-        string shardId,
-        string localReplicaId,
-        IShardVersionVectorManager versionVectorManager,
-        IReadOnlyList<TrackedClusterPeerStateDto> trackedPeers)
-    {
-        var localSnap = versionVectorManager.GetShardSnapshot(shardId);
-        if (localSnap.TryGetValue(shardId, out var localDvv) && !IsVersionVectorEmpty(localDvv))
-        {
-            return false;
-        }
-
-        for (var i = 0; i < trackedPeers.Count; i++)
-        {
-            var peer = trackedPeers[i];
-            if (string.IsNullOrWhiteSpace(peer.ReplicaId) ||
-                string.Equals(peer.ReplicaId, localReplicaId, StringComparison.Ordinal) ||
-                string.IsNullOrWhiteSpace(peer.ActiveNetworkPeerId) ||
-                peer.State is null ||
-                !peer.State.TryGetValue(shardId, out var peerDvv))
-            {
-                continue;
-            }
-
-            if (!IsVersionVectorEmpty(peerDvv))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsVersionVectorEmpty(DottedVersionVector dvv)
-    {
-        if (dvv.Versions is not null)
-        {
-            foreach (var v in dvv.Versions.Values)
-            {
-                if (v > 0)
-                {
-                    return false;
-                }
-            }
-        }
-
-        if (dvv.Dots is not null)
-        {
-            foreach (var dots in dvv.Dots.Values)
-            {
-                if (dots is { Count: > 0 })
-                {
-                    return false;
-                }
-            }
-        }
-
-        return true;
     }
 }

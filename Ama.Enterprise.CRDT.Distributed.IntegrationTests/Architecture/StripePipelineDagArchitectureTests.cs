@@ -378,7 +378,8 @@ public sealed class StripePipelineDagArchitectureTests
         return methodName switch
         {
             nameof(ICrdtDocumentOrchestrator.GetActiveDocuments) => false,
-            nameof(CrdtDocumentOrchestrator.EnumerateActiveDocuments) => false,
+            nameof(ICrdtDocumentOrchestrator.EnumerateActiveDocuments) => false,
+            "get_ActiveDocumentCount" => false,
             "get_Registry" => false,
             "get_InitializationStage" => false,
             "get_PendingCommandCount" => false,

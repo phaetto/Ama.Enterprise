@@ -38,9 +38,11 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
     private readonly ICrdtMapReduceCoordinator mapReduceCoordinator;
     private readonly ICrdtAntiEntropyCoordinator antiEntropyCoordinator;
     private readonly IDocumentFactoryRegistry documentFactoryRegistry;
-    private readonly IDocumentCommandStripePool stripePool;
-    private readonly bool ownsFallbackStripePool;
+    private readonly IDocumentCommandPipeline commandPipeline;
+    private readonly IDocumentCommandStripePool? ownedFallbackStripePool;
+    private readonly bool ownsFallbackPipeline;
     private readonly ICrdtTopologyReconciler topologyReconciler;
+    private readonly IShardCatalogIndex shardCatalogIndex;
     private readonly string scopeReplicaId;
     private DistributedCrdtScopeManager? scopeManager;
     private readonly ICrdtOrchestratorObserver[] orchestratorObservers;
@@ -66,7 +68,6 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
     private int ringRebalancePending;
     private int inFlightDirectPromotions;
     private readonly ConcurrentQueue<string> pendingRegistryDeltaKeys = new();
-    private int scopePendingCommandCount;
     private int disposed;
     private int initializationStage = (int)OrchestratorInitializationStage.NotStarted;
     private int initializingCount;
@@ -102,14 +103,32 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
     /// <summary>
     /// Gets a value indicating whether the current execution context is already running inside this orchestrator's command processing loop.
     /// </summary>
-    public bool IsCurrentThreadOrchestratorProcessor => stripePool.IsCurrentThreadProcessingTarget(this);
+    public bool IsCurrentThreadOrchestratorProcessor => commandPipeline.IsCurrentThreadProcessingTarget(this);
 
-    private bool IsInsideObserverCallback => stripePool.CurrentExecutionFrame is { IsInsideObserverCallback: true };
+    private bool IsInsideObserverCallback => commandPipeline.CurrentExecutionFrame is { IsInsideObserverCallback: true };
 
     /// <summary>
-    /// Gets the number of commands currently queued or executing for this orchestrator scope.
+    /// Gets the number of commands currently queued or executing across the shared scope command pipeline.
     /// </summary>
-    public int PendingCommandCount => Math.Max(0, Volatile.Read(ref scopePendingCommandCount));
+    public int PendingCommandCount => commandPipeline.PendingCommandCount;
+
+    /// <summary>
+    /// Determines whether this orchestrator shares the specified scoped <see cref="IDocumentCommandPipeline"/> instance.
+    /// </summary>
+    /// <param name="pipeline">The pipeline instance to compare.</param>
+    /// <returns><see langword="true"/> if this orchestrator uses the exact same pipeline instance; otherwise, <see langword="false"/>.</returns>
+    internal bool SharesCommandPipeline(IDocumentCommandPipeline? pipeline) => ReferenceEquals(commandPipeline, pipeline);
+
+    /// <summary>
+    /// Gets the secondary O(1) <c>ShardId -&gt; CompositeKeys</c> catalog index maintained by this orchestrator.
+    /// </summary>
+    internal IShardCatalogIndex ShardCatalogIndex => shardCatalogIndex;
+
+    /// <summary>
+    /// Determines in O(1) time whether the specified composite key is currently loaded in active local memory.
+    /// </summary>
+    internal bool HasActiveDocumentKey(string compositeKey) =>
+        !string.IsNullOrWhiteSpace(compositeKey) && activeDocuments.ContainsKey(compositeKey);
 
     /// <summary>
     /// Gets a value indicating whether an anti-entropy dispatch or incoming state sync response is currently active.
@@ -137,7 +156,8 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         IDocumentFactoryRegistry? documentFactoryRegistry = null,
         ICrdtStringPool? stringPool = null,
         IDocumentCommandStripePool? stripePool = null,
-        ICrdtTopologyReconciler? topologyReconciler = null)
+        ICrdtTopologyReconciler? topologyReconciler = null,
+        IShardCatalogIndex? shardCatalogIndex = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -166,16 +186,31 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         this.scopeReplicaId = this.stringPool.GetOrAdd(resolvedScopeReplicaId);
 
         var resolvedStripePool = stripePool ?? this.serviceProvider.GetService<IDocumentCommandStripePool>();
-        if (resolvedStripePool is null)
+        var scopedPipeline = this.serviceProvider.GetService<IDocumentCommandPipeline>();
+        if (scopedPipeline is not null &&
+            (resolvedStripePool is null ||
+             (scopedPipeline is DocumentCommandPipeline concretePipeline && ReferenceEquals(concretePipeline.StripePool, resolvedStripePool))))
         {
-            var loggerFactory = this.serviceProvider.GetService<ILoggerFactory>();
-            var poolLogger = loggerFactory?.CreateLogger<DocumentCommandStripePool>()
-                ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<DocumentCommandStripePool>.Instance;
-            resolvedStripePool = new DocumentCommandStripePool(options, this.telemetry, poolLogger);
-            this.ownsFallbackStripePool = true;
+            this.commandPipeline = scopedPipeline;
+        }
+        else
+        {
+            if (resolvedStripePool is null)
+            {
+                var loggerFactory = this.serviceProvider.GetService<ILoggerFactory>();
+                var poolLogger = loggerFactory?.CreateLogger<DocumentCommandStripePool>()
+                    ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<DocumentCommandStripePool>.Instance;
+                resolvedStripePool = new DocumentCommandStripePool(options, this.telemetry, poolLogger);
+                this.ownedFallbackStripePool = resolvedStripePool;
+            }
+
+            this.commandPipeline = new DocumentCommandPipeline(resolvedStripePool, scopeContext);
+            this.ownsFallbackPipeline = true;
         }
 
-        this.stripePool = resolvedStripePool;
+        this.shardCatalogIndex = shardCatalogIndex
+            ?? this.serviceProvider.GetService<IShardCatalogIndex>()
+            ?? new ShardCatalogIndex(this.stringPool);
 
         var resolvedTopologyReconciler = topologyReconciler ?? this.serviceProvider.GetService<ICrdtTopologyReconciler>();
         if (resolvedTopologyReconciler is null)
@@ -194,7 +229,8 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
                 reconcilerLogger,
                 this.serviceProvider.GetService<IClusterStateTracker>(),
                 this.serviceProvider.GetService<IShardVersionVectorManager>(),
-                this.stringPool);
+                this.stringPool,
+                shardCatalogIndex: this.shardCatalogIndex);
         }
 
         this.topologyReconciler = resolvedTopologyReconciler;
@@ -369,6 +405,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         }
 
         topologyReconciler.TryMarkCatalogSynchronized(registry, pendingRegistryDeltaKeys, observedVersion);
+        shardCatalogIndex.TryMarkSynchronized(registry, pendingRegistryDeltaKeys, observedVersion);
     }
 
     /// <inheritdoc />
@@ -458,24 +495,22 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             return;
         }
 
-        var cmd = stripePool.RentCommand();
+        var cmd = commandPipeline.RentCommand();
         cmd.Target = this;
         cmd.Type = commandType;
         cmd.CancellationToken = cancellationToken;
 
-        Interlocked.Increment(ref scopePendingCommandCount);
         try
         {
-            await stripePool.EnqueueAndWaitAsync(cmd, cancellationToken).ConfigureAwait(false);
+            await commandPipeline.EnqueueAndWaitAsync(cmd, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            Interlocked.Decrement(ref scopePendingCommandCount);
-            stripePool.ReturnCommand(cmd);
+            commandPipeline.ReturnCommand(cmd);
         }
 
         if ((commandType is DocumentCommandType.RebalanceShardRing or DocumentCommandType.ReevaluateTopology) &&
-            !stripePool.IsCurrentThreadStripeProcessor)
+            !commandPipeline.IsCurrentThreadPipelineProcessor)
         {
             await topologyReconciler.WaitForPendingDemotionsAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -515,56 +550,61 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             return;
         }
 
-        var ffCmd = stripePool.RentCommand();
+        var ffCmd = commandPipeline.RentCommand();
         ffCmd.Target = this;
         ffCmd.Type = commandType;
         ffCmd.PriorityOverride = CrdtCommandPriority.Normal;
         ffCmd.IsFireAndForget = true;
         ffCmd.CancellationToken = CancellationToken.None;
 
-        Interlocked.Increment(ref scopePendingCommandCount);
         try
         {
-            if (stripePool.TryEnqueueFireAndForget(ffCmd))
+            if (commandPipeline.TryEnqueueFireAndForget(ffCmd))
             {
                 return;
             }
         }
         catch
         {
-            Interlocked.Decrement(ref scopePendingCommandCount);
             ResetPendingFlagForCommandType(commandType);
-            stripePool.ReturnCommand(ffCmd);
+            commandPipeline.ReturnCommand(ffCmd);
             throw;
         }
 
         if (Volatile.Read(ref disposed) != 0)
         {
-            Interlocked.Decrement(ref scopePendingCommandCount);
             ResetPendingFlagForCommandType(commandType);
-            stripePool.ReturnCommand(ffCmd);
+            commandPipeline.ReturnCommand(ffCmd);
             return;
         }
 
         if (IsCurrentThreadOrchestratorProcessor && !IsInsideObserverCallback)
         {
-            Interlocked.Decrement(ref scopePendingCommandCount);
             ResetPendingFlagForCommandType(commandType);
-            stripePool.ReturnCommand(ffCmd);
+            commandPipeline.ReturnCommand(ffCmd);
             await DispatchTopologyReconciliationByTypeAsync(commandType, cancellationToken).ConfigureAwait(false);
             return;
         }
 
         try
         {
-            await stripePool.EnqueueFireAndForgetAsync(ffCmd, cancellationToken).ConfigureAwait(false);
+            await commandPipeline.EnqueueFireAndForgetAsync(ffCmd, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
-            Interlocked.Decrement(ref scopePendingCommandCount);
             ResetPendingFlagForCommandType(commandType);
-            stripePool.ReturnCommand(ffCmd);
+            commandPipeline.ReturnCommand(ffCmd);
             throw;
+        }
+    }
+
+    /// <inheritdoc />
+    public int ActiveDocumentCount
+    {
+        get
+        {
+            _ = Registry ?? throw new InvalidOperationException("Orchestrator registry is not initialized. Ensure InitializeAsync is called.");
+            return activeDocuments.Count + 1;
         }
     }
 
@@ -578,53 +618,28 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
     }
 
     /// <inheritdoc />
+    public IEnumerable<IDistributedCrdtDocument> EnumerateActiveDocuments(bool includeRegistry = true)
+    {
+        var registry = Registry ?? throw new InvalidOperationException("Orchestrator registry is not initialized. Ensure InitializeAsync is called.");
+        if (!includeRegistry)
+        {
+            return activeDocuments.Values;
+        }
+
+        return EnumerateWithRegistry(registry, activeDocuments.Values);
+    }
+
+    /// <inheritdoc />
     public IDistributedCrdtDocument<TState>? TryGetLocalDocument<TState>(string documentId) where TState : class, new()
     {
         if (string.IsNullOrWhiteSpace(documentId)) return null;
 
         documentId = stringPool.GetOrAdd(documentId);
-
-        if (Registry != null && Registry.DocumentId == documentId && Registry is IDistributedCrdtDocument<TState> registryTyped)
-        {
-            return registryTyped;
-        }
-
         var typeAlias = GetTypeAlias<TState>();
-        if (!string.IsNullOrWhiteSpace(typeAlias))
+        var fastMatch = TryGetLocalDocumentFast<TState>(documentId, typeAlias);
+        if (fastMatch is not null || !string.IsNullOrWhiteSpace(typeAlias))
         {
-            var compositeKey = CrdtRegistryEntry.GetRegistryKey(typeAlias, documentId);
-            if (activeDocuments.TryGetValue(compositeKey, out var docByComposite) && docByComposite is IDistributedCrdtDocument<TState> typedByComposite)
-            {
-                return typedByComposite;
-            }
-        }
-
-        if (documentFactoryRegistry.TryGetAllAliases(typeof(TState), out var allAliases) && allAliases.Count > 1)
-        {
-            for (int i = 0; i < allAliases.Count; i++)
-            {
-                var candidateAlias = allAliases[i];
-                if (string.Equals(candidateAlias, typeAlias, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                var candidateKey = CrdtRegistryEntry.GetRegistryKey(candidateAlias, documentId);
-                if (activeDocuments.TryGetValue(candidateKey, out var candidateDoc) && candidateDoc is IDistributedCrdtDocument<TState> typedCandidate)
-                {
-                    return typedCandidate;
-                }
-            }
-        }
-
-        if (activeDocuments.TryGetValue(documentId, out var doc) && doc is IDistributedCrdtDocument<TState> typedDoc)
-        {
-            return typedDoc;
-        }
-
-        if (!string.IsNullOrWhiteSpace(typeAlias))
-        {
-            return null;
+            return fastMatch;
         }
 
         foreach (var activeDoc in activeDocuments.Values)
@@ -735,7 +750,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         if (Registry != null)
         {
             var registryMap = Registry.ReadData().Documents;
-            if (TryFindRegistryEntry(registryMap, documentId, null, out var entry) && entry != null && !entry.IsDeleted)
+            if (CrdtRegistryEntry.TryFindEntry(registryMap, documentId, null, out var entry) && entry != null && !entry.IsDeleted)
             {
                 var compositeKey = CrdtRegistryEntry.GetRegistryKey(entry.TypeAlias, entry.DocumentId);
                 if (activeDocuments.TryGetValue(compositeKey, out var resolvedActive))
@@ -751,14 +766,6 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         }
 
         return null;
-    }
-
-    /// <summary>
-    /// Enumerates active in-memory documents without allocating a snapshot list.
-    /// </summary>
-    internal IEnumerable<IDistributedCrdtDocument> EnumerateActiveDocuments()
-    {
-        return activeDocuments.Values;
     }
 
     /// <inheritdoc />
@@ -803,7 +810,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         if (Registry != null)
         {
             var registryData = Registry.ReadData();
-            if (TryFindRegistryEntry(registryData.Documents, documentId, typeAlias, out var entry) && entry != null)
+            if (CrdtRegistryEntry.TryFindEntry(registryData.Documents, documentId, typeAlias, out var entry) && entry != null)
             {
                 return new ValueTask<bool>(!entry.IsDeleted);
             }
@@ -921,7 +928,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         if (Registry != null)
         {
             var registryData = Registry.ReadData();
-            if (!TryFindRegistryEntry(registryData.Documents, documentId, typeAlias, out var entry) && !string.IsNullOrWhiteSpace(typeAlias))
+            if (!CrdtRegistryEntry.TryFindEntry(registryData.Documents, documentId, typeAlias, out var entry) && !string.IsNullOrWhiteSpace(typeAlias))
             {
                 var factory = ResolveDocumentFactory(typeAlias);
                 if (factory != null)
@@ -999,7 +1006,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             var registryData = Registry.ReadData();
             if (string.IsNullOrWhiteSpace(resolvedAlias))
             {
-                if (TryFindRegistryEntry(registryData.Documents, documentId, null, out var entry) && entry != null)
+                if (CrdtRegistryEntry.TryFindEntry(registryData.Documents, documentId, null, out var entry) && entry != null)
                 {
                     if (entry.IsDeleted)
                     {
@@ -1021,7 +1028,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
                 }
 
                 if (entry == null &&
-                    TryFindRegistryEntry(registryData.Documents, documentId, null, out var fallbackEntry) &&
+                    CrdtRegistryEntry.TryFindEntry(registryData.Documents, documentId, null, out var fallbackEntry) &&
                     fallbackEntry is { IsDeleted: false })
                 {
                     var requestedFactory = ResolveDocumentFactory(resolvedAlias);
@@ -1070,22 +1077,20 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             return inlinePromotedDoc;
         }
 
-        var cmd = stripePool.RentCommand();
+        var cmd = commandPipeline.RentCommand();
         cmd.Target = this;
         cmd.Type = DocumentCommandType.CreateDocument;
         cmd.DocumentId = documentId;
         cmd.TypeAlias = resolvedAlias;
         cmd.CancellationToken = cancellationToken;
 
-        Interlocked.Increment(ref scopePendingCommandCount);
         try
         {
-            await stripePool.EnqueueAndWaitAsync(cmd, cancellationToken).ConfigureAwait(false);
+            await commandPipeline.EnqueueAndWaitAsync(cmd, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            Interlocked.Decrement(ref scopePendingCommandCount);
-            stripePool.ReturnCommand(cmd);
+            commandPipeline.ReturnCommand(cmd);
         }
 
         activeDocuments.TryGetValue(resolvedKey, out var promotedDoc);
@@ -1104,7 +1109,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             if (string.IsNullOrWhiteSpace(resolvedAlias) && Registry != null)
             {
                 var registryData = Registry.ReadData();
-                if (TryFindRegistryEntry(registryData.Documents, documentId, null, out var entry) &&
+                if (CrdtRegistryEntry.TryFindEntry(registryData.Documents, documentId, null, out var entry) &&
                     entry is { IsDeleted: false })
                 {
                     resolvedAlias = entry.TypeAlias;
@@ -1138,6 +1143,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         var compositeKey = CrdtRegistryEntry.GetRegistryKey(typeAlias, documentId);
         if (activeDocuments.TryGetValue(compositeKey, out var existingDoc))
         {
+            shardCatalogIndex.IndexDocument(existingDoc.ShardId, compositeKey);
             return existingDoc;
         }
 
@@ -1169,6 +1175,11 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             shardIdCache.TryAdd(compositeKey, shardId);
         }
 
+        if (isBrandNewCreation || hadExistingRegistryEntry)
+        {
+            shardCatalogIndex.IndexDocument(shardId, compositeKey);
+        }
+
         if (!await distributionManager.IsShardLocalAsync(shardId, cancellationToken).ConfigureAwait(false))
         {
             return null;
@@ -1176,6 +1187,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
         if (activeDocuments.TryGetValue(compositeKey, out existingDoc))
         {
+            shardCatalogIndex.IndexDocument(existingDoc.ShardId, compositeKey);
             return existingDoc;
         }
 
@@ -1185,6 +1197,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         {
             if (activeDocuments.TryAdd(compositeKey, reclaimedDoc))
             {
+                shardCatalogIndex.IndexDocument(reclaimedDoc.ShardId, compositeKey);
                 versionVectorManager.EnsureShardRegistered(reclaimedDoc.ShardId);
                 var handoffRegistry = serviceProvider.GetService<IDemotedShardHandoffRegistry>();
                 if (handoffRegistry != null && handoffRegistry.TryRemoveHandoffShard(reclaimedDoc.ShardId, out var restoredFromReclaim))
@@ -1208,7 +1221,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         }
 
         var skipStorageLoad = isBrandNewCreation && !hadExistingRegistryEntry;
-        var shouldScheduleInitOnTargetStripe = !skipStorageLoad && (IsInsideObserverCallback || stripePool.IsCurrentThreadStripeProcessor);
+        var shouldScheduleInitOnTargetStripe = !skipStorageLoad && (IsInsideObserverCallback || commandPipeline.IsCurrentThreadPipelineProcessor);
         IDistributedCrdtDocument doc;
         if (skipStorageLoad)
         {
@@ -1217,7 +1230,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         else if (shouldScheduleInitOnTargetStripe && factory.CreateDocument(serviceProvider, documentId) is var createdDoc && createdDoc is IDocumentCommandTarget docTarget)
         {
             doc = createdDoc;
-            var initCmd = stripePool.RentCommand();
+            var initCmd = commandPipeline.RentCommand();
             initCmd.Target = docTarget;
             initCmd.Type = DocumentCommandType.Initialize;
             initCmd.IsFireAndForget = true;
@@ -1226,11 +1239,11 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             bool enqueuedInit;
             try
             {
-                enqueuedInit = stripePool.TryEnqueueFireAndForget(initCmd);
+                enqueuedInit = commandPipeline.TryEnqueueFireAndForget(initCmd);
             }
             catch
             {
-                stripePool.ReturnCommand(initCmd);
+                commandPipeline.ReturnCommand(initCmd);
                 if (doc is IDisposable failedDisposable)
                 {
                     failedDisposable.Dispose();
@@ -1241,7 +1254,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
             if (!enqueuedInit)
             {
-                stripePool.ReturnCommand(initCmd);
+                commandPipeline.ReturnCommand(initCmd);
                 await doc.InitializeAsync(cancellationToken).ConfigureAwait(false);
             }
         }
@@ -1263,6 +1276,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             return existingDoc;
         }
 
+        shardCatalogIndex.IndexDocument(doc.ShardId, compositeKey);
         telemetry.RecordOrchestratorDocumentCreated(documentId);
         logger.LogDebug("Mapped new active CRDT document (fire-and-forget): {DocumentId} ({TypeAlias})", documentId, typeAlias);
 
@@ -1308,7 +1322,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         if (Registry != null)
         {
             var registryData = Registry.ReadData();
-            if (TryFindRegistryEntry(registryData.Documents, documentId, resolvedAlias, out var entry) && entry != null)
+            if (CrdtRegistryEntry.TryFindEntry(registryData.Documents, documentId, resolvedAlias, out var entry) && entry != null)
             {
                 if (entry.IsDeleted)
                 {
@@ -1334,7 +1348,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             return Array.Empty<byte>();
         }
 
-        if (!stripePool.IsCurrentThreadStripeProcessor)
+        if (!commandPipeline.IsCurrentThreadPipelineProcessor)
         {
             await topologyReconciler.WaitForDocumentDemotionIfPendingAsync(documentId, resolvedAlias, cancellationToken).ConfigureAwait(false);
         }
@@ -1810,12 +1824,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             return;
         }
 
-        var commandPipeline = serviceProvider.GetRequiredService<IDocumentCommandPipeline>();
-        await commandPipeline.FlushAsync(cancellationToken).ConfigureAwait(false);
-        if (ownsFallbackStripePool)
-        {
-            await stripePool.FlushScopeAsync(scopeReplicaId, cancellationToken).ConfigureAwait(false);
-        }
+        await FlushPipelinesAsync(cancellationToken).ConfigureAwait(false);
 
         if (InitializationStage == OrchestratorInitializationStage.Initialized && Volatile.Read(ref disposed) == 0)
         {
@@ -1845,15 +1854,11 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
             if (reconciledAny)
             {
-                await commandPipeline.FlushAsync(cancellationToken).ConfigureAwait(false);
-                if (ownsFallbackStripePool)
-                {
-                    await stripePool.FlushScopeAsync(scopeReplicaId, cancellationToken).ConfigureAwait(false);
-                }
+                await FlushPipelinesAsync(cancellationToken).ConfigureAwait(false);
             }
         }
 
-        if (!stripePool.IsCurrentThreadStripeProcessor)
+        if (!commandPipeline.IsCurrentThreadPipelineProcessor)
         {
             await topologyReconciler.WaitForPendingDemotionsAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -1924,40 +1929,30 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
     [StripeExecutionContext]
     async Task IDocumentCommandTarget.ExecuteCommandInternalAsync(PooledDocumentCommand cmd)
     {
-        try
+        if (Volatile.Read(ref disposed) != 0)
         {
-            if (Volatile.Read(ref disposed) != 0)
-            {
-                return;
-            }
-
-            switch (cmd.Type)
-            {
-                case DocumentCommandType.Initialize:
-                    await ProcessInitializeInternalAsync(cmd.CancellationToken).ConfigureAwait(false);
-                    break;
-                case DocumentCommandType.CreateDocument:
-                    await ProcessPromoteDocumentInternalAsync(cmd.DocumentId!, cmd.TypeAlias!, cmd.CancellationToken).ConfigureAwait(false);
-                    break;
-                case DocumentCommandType.ReconcileRegistryDelta:
-                case DocumentCommandType.ReconcileRegistryCatalog:
-                case DocumentCommandType.RebalanceShardRing:
-                case DocumentCommandType.ReevaluateTopology:
-                    await DispatchTopologyReconciliationByTypeAsync(cmd.Type, cmd.CancellationToken).ConfigureAwait(false);
-                    break;
-                case DocumentCommandType.NotifyTopologyChanged:
-                    await NotifyTopologyChangedAsync(cmd.CancellationToken).ConfigureAwait(false);
-                    break;
-                case DocumentCommandType.FlushBarrier:
-                    break;
-            }
+            return;
         }
-        finally
+
+        switch (cmd.Type)
         {
-            if (cmd.IsFireAndForget)
-            {
-                Interlocked.Decrement(ref scopePendingCommandCount);
-            }
+            case DocumentCommandType.Initialize:
+                await ProcessInitializeInternalAsync(cmd.CancellationToken).ConfigureAwait(false);
+                break;
+            case DocumentCommandType.CreateDocument:
+                await ProcessPromoteDocumentInternalAsync(cmd.DocumentId!, cmd.TypeAlias!, cmd.CancellationToken).ConfigureAwait(false);
+                break;
+            case DocumentCommandType.ReconcileRegistryDelta:
+            case DocumentCommandType.ReconcileRegistryCatalog:
+            case DocumentCommandType.RebalanceShardRing:
+            case DocumentCommandType.ReevaluateTopology:
+                await DispatchTopologyReconciliationByTypeAsync(cmd.Type, cmd.CancellationToken).ConfigureAwait(false);
+                break;
+            case DocumentCommandType.NotifyTopologyChanged:
+                await NotifyTopologyChangedAsync(cmd.CancellationToken).ConfigureAwait(false);
+                break;
+            case DocumentCommandType.FlushBarrier:
+                break;
         }
     }
 
@@ -1981,7 +1976,12 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         {
         }
 
-        if (ownsFallbackStripePool && stripePool is IDisposable disposableStripePool)
+        if (ownsFallbackPipeline && commandPipeline is IDisposable disposablePipeline)
+        {
+            disposablePipeline.Dispose();
+        }
+
+        if (ownedFallbackStripePool is IDisposable disposableStripePool)
         {
             disposableStripePool.Dispose();
         }
@@ -1998,7 +1998,21 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
         activeDocuments.Clear();
         shardIdCache.Clear();
+        shardCatalogIndex.Clear();
         initializeLock.Dispose();
+    }
+
+    private async Task FlushPipelinesAsync(CancellationToken cancellationToken)
+    {
+        await commandPipeline.FlushAsync(cancellationToken).ConfigureAwait(false);
+        if (ownsFallbackPipeline)
+        {
+            var scopedPipeline = serviceProvider.GetService<IDocumentCommandPipeline>();
+            if (scopedPipeline is not null && !ReferenceEquals(scopedPipeline, commandPipeline))
+            {
+                await scopedPipeline.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     private ValueTask WaitForOrchestratorInitializedAsync(CancellationToken cancellationToken)
@@ -2019,7 +2033,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             return;
         }
 
-        using var observerScope = stripePool.EnterObserverCallbackScope(this);
+        using var observerScope = commandPipeline.EnterObserverCallbackScope(this);
         for (int i = 0; i < orchestratorObservers.Length; i++)
         {
             try
@@ -2153,18 +2167,24 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         typeAlias = stringPool.GetOrAdd(typeAlias);
 
         var compositeKey = CrdtRegistryEntry.GetRegistryKey(typeAlias, documentId);
-        if (activeDocuments.ContainsKey(compositeKey))
+        if (activeDocuments.TryGetValue(compositeKey, out var alreadyActive))
         {
+            shardCatalogIndex.IndexDocument(alreadyActive.ShardId, compositeKey);
             return;
         }
 
         var registry = Registry ?? throw new InvalidOperationException("Orchestrator registry is not initialized. Ensure InitializeAsync is called.");
         var registryMap = registry.ReadData().Documents;
+        var hasRegistryEntry = false;
         if ((registryMap.TryGetValue(compositeKey, out var existingEntry) || registryMap.TryGetValue(documentId, out existingEntry))
-            && existingEntry != null
-            && existingEntry.IsDeleted)
+            && existingEntry != null)
         {
-            return;
+            if (existingEntry.IsDeleted)
+            {
+                return;
+            }
+
+            hasRegistryEntry = true;
         }
 
         var factory = ResolveDocumentFactory(typeAlias);
@@ -2180,6 +2200,11 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             shardIdCache.TryAdd(compositeKey, shardId);
         }
 
+        if (hasRegistryEntry)
+        {
+            shardCatalogIndex.IndexDocument(shardId, compositeKey);
+        }
+
         if (!await distributionManager.IsShardLocalAsync(shardId, cancellationToken).ConfigureAwait(false))
         {
             return;
@@ -2189,6 +2214,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
         {
             if (activeDocuments.TryAdd(compositeKey, reclaimedDoc))
             {
+                shardCatalogIndex.IndexDocument(reclaimedDoc.ShardId, compositeKey);
                 var reclaimVvm = serviceProvider.GetRequiredService<IShardVersionVectorManager>();
                 reclaimVvm.EnsureShardRegistered(reclaimedDoc.ShardId);
 
@@ -2217,6 +2243,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
         if (activeDocuments.TryAdd(compositeKey, doc))
         {
+            shardCatalogIndex.IndexDocument(doc.ShardId, compositeKey);
             telemetry.RecordOrchestratorDocumentCreated(documentId);
             logger.LogDebug("Mapped new active CRDT document: {DocumentId} ({TypeAlias})", documentId, typeAlias);
 
@@ -2246,8 +2273,9 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
     private async Task PromoteSingleDocumentAsync(string documentId, string typeAlias, IntentDeliveryMode deliveryMode, CancellationToken cancellationToken)
     {
         var compositeKey = CrdtRegistryEntry.GetRegistryKey(typeAlias, documentId);
-        if (activeDocuments.ContainsKey(compositeKey))
+        if (activeDocuments.TryGetValue(compositeKey, out var existingDoc))
         {
+            shardCatalogIndex.IndexDocument(existingDoc.ShardId, compositeKey);
             return;
         }
 
@@ -2263,6 +2291,8 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             shardIdCache.TryAdd(compositeKey, shardId);
         }
 
+        shardCatalogIndex.IndexDocument(shardId, compositeKey);
+
         if (!await distributionManager.IsShardLocalAsync(shardId, cancellationToken).ConfigureAwait(false))
         {
             return;
@@ -2276,7 +2306,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
         if (deliveryMode == IntentDeliveryMode.FireAndForget)
         {
-            var ffCmd = stripePool.RentCommand();
+            var ffCmd = commandPipeline.RentCommand();
             ffCmd.Target = this;
             ffCmd.Type = DocumentCommandType.CreateDocument;
             ffCmd.DocumentId = documentId;
@@ -2284,60 +2314,53 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             ffCmd.IsFireAndForget = true;
             ffCmd.CancellationToken = CancellationToken.None;
 
-            Interlocked.Increment(ref scopePendingCommandCount);
             try
             {
-                if (stripePool.TryEnqueueFireAndForget(ffCmd))
+                if (commandPipeline.TryEnqueueFireAndForget(ffCmd))
                 {
                     return;
                 }
             }
             catch
             {
-                Interlocked.Decrement(ref scopePendingCommandCount);
-                stripePool.ReturnCommand(ffCmd);
+                commandPipeline.ReturnCommand(ffCmd);
                 throw;
             }
 
-            var pipeline = serviceProvider.GetService<IDocumentCommandPipeline>();
-            if (pipeline != null && pipeline.IsCurrentThreadPipelineProcessor)
+            if (commandPipeline.IsCurrentThreadPipelineProcessor)
             {
-                Interlocked.Decrement(ref scopePendingCommandCount);
-                stripePool.ReturnCommand(ffCmd);
+                commandPipeline.ReturnCommand(ffCmd);
                 _ = ReconcileRegistryCatalogAsync(IntentDeliveryMode.FireAndForget, CancellationToken.None);
                 return;
             }
 
             try
             {
-                await stripePool.EnqueueFireAndForgetAsync(ffCmd, cancellationToken).ConfigureAwait(false);
+                await commandPipeline.EnqueueFireAndForgetAsync(ffCmd, cancellationToken).ConfigureAwait(false);
             }
             catch
             {
-                Interlocked.Decrement(ref scopePendingCommandCount);
-                stripePool.ReturnCommand(ffCmd);
+                commandPipeline.ReturnCommand(ffCmd);
                 throw;
             }
 
             return;
         }
 
-        var cmd = stripePool.RentCommand();
+        var cmd = commandPipeline.RentCommand();
         cmd.Target = this;
         cmd.Type = DocumentCommandType.CreateDocument;
         cmd.DocumentId = documentId;
         cmd.TypeAlias = typeAlias;
         cmd.CancellationToken = cancellationToken;
 
-        Interlocked.Increment(ref scopePendingCommandCount);
         try
         {
-            await stripePool.EnqueueAndWaitAsync(cmd, cancellationToken).ConfigureAwait(false);
+            await commandPipeline.EnqueueAndWaitAsync(cmd, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            Interlocked.Decrement(ref scopePendingCommandCount);
-            stripePool.ReturnCommand(cmd);
+            commandPipeline.ReturnCommand(cmd);
         }
     }
 
@@ -2521,6 +2544,9 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
                 shardIdCache.TryRemove(compositeKey, out _);
                 shardIdCache.TryRemove(match.Key, out _);
                 shardIdCache.TryRemove(documentId, out _);
+                shardCatalogIndex.RemoveDocument(compositeKey);
+                shardCatalogIndex.RemoveDocument(match.Key);
+                shardCatalogIndex.RemoveDocument(documentId);
                 logger.LogDebug("Forwarded delete intent for document {DocumentId} ({TypeAlias}).", match.Value.DocumentId, match.Value.TypeAlias);
             }
             else
@@ -2540,71 +2566,6 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
                 await ReconcileRegistryCatalogAsync(IntentDeliveryMode.Acknowledged, cancellationToken).ConfigureAwait(false);
             }
         }
-    }
-
-    private static bool TryFindRegistryEntry(
-        IDictionary<string, CrdtRegistryEntry> registryMap,
-        string documentId,
-        string? typeAlias,
-        out CrdtRegistryEntry? entry)
-    {
-        if (!string.IsNullOrWhiteSpace(typeAlias))
-        {
-            var compositeKey = CrdtRegistryEntry.GetRegistryKey(typeAlias, documentId);
-            if (registryMap.TryGetValue(compositeKey, out entry))
-            {
-                return true;
-            }
-
-            if (registryMap.TryGetValue(documentId, out var legacyEntry) &&
-                string.Equals(legacyEntry.TypeAlias, typeAlias, StringComparison.Ordinal))
-            {
-                entry = legacyEntry;
-                return true;
-            }
-
-            foreach (var candidate in registryMap.Values)
-            {
-                if (string.Equals(candidate.DocumentId, documentId, StringComparison.Ordinal) &&
-                    string.Equals(candidate.TypeAlias, typeAlias, StringComparison.Ordinal))
-                {
-                    entry = candidate;
-                    return true;
-                }
-            }
-
-            entry = null;
-            return false;
-        }
-
-        if (registryMap.TryGetValue(documentId, out entry))
-        {
-            return true;
-        }
-
-        CrdtRegistryEntry? deletedMatch = null;
-        foreach (var candidate in registryMap.Values)
-        {
-            if (string.Equals(candidate.DocumentId, documentId, StringComparison.Ordinal))
-            {
-                if (!candidate.IsDeleted)
-                {
-                    entry = candidate;
-                    return true;
-                }
-
-                deletedMatch ??= candidate;
-            }
-        }
-
-        if (deletedMatch != null)
-        {
-            entry = deletedMatch;
-            return true;
-        }
-
-        entry = null;
-        return false;
     }
 
     private ValueTask<string> GetShardIdAsync<TState>(string documentId, CancellationToken cancellationToken) where TState : class, new()
@@ -2661,7 +2622,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
     private Task NotifyOrScheduleTopologyChangedAsync(CancellationToken cancellationToken)
     {
-        if (IsInsideObserverCallback || (stripePool.IsCurrentThreadStripeProcessor && !IsCurrentThreadOrchestratorProcessor))
+        if (IsInsideObserverCallback || (commandPipeline.IsCurrentThreadPipelineProcessor && !IsCurrentThreadOrchestratorProcessor))
         {
             ScheduleNotifyTopologyChangedFireAndForget();
             return Task.CompletedTask;
@@ -2677,25 +2638,22 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             return;
         }
 
-        var notifyCmd = stripePool.RentCommand();
+        var notifyCmd = commandPipeline.RentCommand();
         notifyCmd.Target = this;
         notifyCmd.Type = DocumentCommandType.NotifyTopologyChanged;
         notifyCmd.IsFireAndForget = true;
         notifyCmd.CancellationToken = CancellationToken.None;
 
-        Interlocked.Increment(ref scopePendingCommandCount);
         try
         {
-            if (!stripePool.TryEnqueueFireAndForget(notifyCmd))
+            if (!commandPipeline.TryEnqueueFireAndForget(notifyCmd))
             {
-                Interlocked.Decrement(ref scopePendingCommandCount);
-                stripePool.ReturnCommand(notifyCmd);
+                commandPipeline.ReturnCommand(notifyCmd);
             }
         }
         catch
         {
-            Interlocked.Decrement(ref scopePendingCommandCount);
-            stripePool.ReturnCommand(notifyCmd);
+            commandPipeline.ReturnCommand(notifyCmd);
             throw;
         }
     }
@@ -2716,7 +2674,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
         var mustValidateStripeOrObserverBarrier =
             IsInsideObserverCallback ||
-            (stripePool.IsCurrentThreadStripeProcessor && !IsCurrentThreadOrchestratorProcessor);
+            (commandPipeline.IsCurrentThreadPipelineProcessor && !IsCurrentThreadOrchestratorProcessor);
 
         if (!mustValidateStripeOrObserverBarrier && !topologyReconciler.IsRingRebalanceRequired(Registry))
         {
@@ -2771,28 +2729,25 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             return;
         }
 
-        var ffCmd = stripePool.RentCommand();
+        var ffCmd = commandPipeline.RentCommand();
         ffCmd.Target = this;
         ffCmd.Type = commandType;
         ffCmd.PriorityOverride = CrdtCommandPriority.Normal;
         ffCmd.IsFireAndForget = true;
         ffCmd.CancellationToken = CancellationToken.None;
 
-        Interlocked.Increment(ref scopePendingCommandCount);
         try
         {
-            if (!stripePool.TryEnqueueFireAndForget(ffCmd))
+            if (!commandPipeline.TryEnqueueFireAndForget(ffCmd))
             {
-                Interlocked.Decrement(ref scopePendingCommandCount);
                 ResetPendingFlagForCommandType(commandType);
-                stripePool.ReturnCommand(ffCmd);
+                commandPipeline.ReturnCommand(ffCmd);
             }
         }
         catch
         {
-            Interlocked.Decrement(ref scopePendingCommandCount);
             ResetPendingFlagForCommandType(commandType);
-            stripePool.ReturnCommand(ffCmd);
+            commandPipeline.ReturnCommand(ffCmd);
             throw;
         }
     }
@@ -2851,24 +2806,7 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
 
         if (nextCts is not null)
         {
-            var restoreFlow = false;
-            try
-            {
-                if (!ExecutionContext.IsFlowSuppressed())
-                {
-                    ExecutionContext.SuppressFlow();
-                    restoreFlow = true;
-                }
-
-                _ = ExecuteStabilizedRingRebalanceTimerAsync(nextCts);
-            }
-            finally
-            {
-                if (restoreFlow)
-                {
-                    ExecutionContext.RestoreFlow();
-                }
-            }
+            DetachedTaskRunner.FireAndForget(() => ExecuteStabilizedRingRebalanceTimerAsync(nextCts));
         }
     }
 
@@ -2945,6 +2883,17 @@ public sealed class CrdtDocumentOrchestrator : ICrdtDocumentOrchestrator, IDocum
             catch (ObjectDisposedException)
             {
             }
+        }
+    }
+
+    private static IEnumerable<IDistributedCrdtDocument> EnumerateWithRegistry(
+        IDistributedCrdtDocument<CrdtRegistryState> registry,
+        ICollection<IDistributedCrdtDocument> activeValues)
+    {
+        yield return registry;
+        foreach (var doc in activeValues)
+        {
+            yield return doc;
         }
     }
 }

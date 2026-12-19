@@ -6,6 +6,7 @@ using System.Diagnostics.Metrics;
 using System.Threading;
 using System.Threading.Tasks;
 using Ama.CRDT.Models;
+using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
@@ -77,8 +78,7 @@ public sealed class CrdtCheckpointService : BackgroundService
             {
                 try
                 {
-                    var isMemoryStorage = scope.Storage is MemoryCrdtStorage
-                        || (scope.Storage is BufferedDistributedCrdtStorageDecorator decorator && decorator.InnerStorage is MemoryCrdtStorage);
+                    var isMemoryStorage = scope.Storage.IsPureMemoryStorage();
 
                     var versionVectorManager = scope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
                     var orchestrator = scope.Orchestrator;
@@ -210,7 +210,7 @@ public sealed class CrdtCheckpointService : BackgroundService
                 MergeRegistryVersionVector(concreteOrchestrator.Registry, safelyPersistedMapToMergeRegistry);
             }
 
-            foreach (var document in concreteOrchestrator.EnumerateActiveDocuments())
+            foreach (var document in concreteOrchestrator.EnumerateActiveDocuments(includeRegistry: false))
             {
                 CollectDocument(document);
                 if (batchPayload is { Count: >= MaxBatchSize })
@@ -223,10 +223,8 @@ public sealed class CrdtCheckpointService : BackgroundService
         }
         else
         {
-            var documents = orchestrator.GetActiveDocuments();
-            for (int i = 0; i < documents.Count; i++)
+            foreach (var document in orchestrator.EnumerateActiveDocuments())
             {
-                var document = documents[i];
                 if (document is DistributedCrdtDocument<CrdtRegistryState>)
                 {
                     CollectDocument(document);

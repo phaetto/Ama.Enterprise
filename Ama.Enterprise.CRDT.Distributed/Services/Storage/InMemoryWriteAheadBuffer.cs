@@ -1,9 +1,7 @@
 namespace Ama.Enterprise.CRDT.Distributed.Services.Storage;
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Ama.CRDT.Models;
@@ -12,149 +10,44 @@ using Microsoft.Extensions.Options;
 
 /// <summary>
 /// An in-memory write-ahead buffer that stages <see cref="JournaledOperation"/> instances in a lock-free queue
-/// with a shared node-wide capacity semaphore for batched background flushing.
+/// with a host-scoped capacity semaphore for batched background flushing.
 /// </summary>
 public sealed class InMemoryWriteAheadBuffer : ICrdtWriteAheadBuffer
 {
-    private static readonly ConcurrentDictionary<int, SemaphoreSlim> SharedCapacitySemaphores = new();
-
-    private readonly ConcurrentQueue<JournaledOperation> queue = new();
-    private readonly SemaphoreSlim capacitySemaphore;
-    private readonly object signalLock = new();
-    private TaskCompletionSource<bool>? itemAvailableTcs;
-    private int pendingCount;
-    private volatile bool isCompleted;
-    private bool disposed;
+    private readonly WriteAheadQueueCore queueCore;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="InMemoryWriteAheadBuffer"/> class.
     /// </summary>
     /// <param name="options">The distributed CRDT configuration options.</param>
-    public InMemoryWriteAheadBuffer(IOptions<DistributedCrdtOptions> options)
+    /// <param name="capacityLimiter">Optional host-scoped WAL capacity limiter; when omitted, an isolated semaphore is created for this buffer.</param>
+    public InMemoryWriteAheadBuffer(
+        IOptions<DistributedCrdtOptions> options,
+        CrdtWalCapacityLimiter? capacityLimiter = null)
     {
         ArgumentNullException.ThrowIfNull(options);
-        var capacity = options.Value.WalChannelCapacity > 0 ? options.Value.WalChannelCapacity : 10_000;
-        this.capacitySemaphore = SharedCapacitySemaphores.GetOrAdd(capacity, static cap => new SemaphoreSlim(cap, cap));
+        this.queueCore = new WriteAheadQueueCore(options.Value.WalChannelCapacity, capacityLimiter);
     }
 
     /// <inheritdoc />
-    public int PendingCount => Volatile.Read(ref this.pendingCount);
+    public int PendingCount => this.queueCore.PendingCount;
 
     /// <inheritdoc />
     public void Enqueue(IReadOnlyList<JournaledOperation> operations)
     {
-        ArgumentNullException.ThrowIfNull(operations);
-        if (operations.Count == 0 || this.isCompleted)
-        {
-            return;
-        }
-
-        for (int i = 0; i < operations.Count; i++)
-        {
-            if (this.isCompleted)
-            {
-                break;
-            }
-
-            this.capacitySemaphore.Wait();
-            if (this.isCompleted)
-            {
-                this.capacitySemaphore.Release();
-                break;
-            }
-
-            this.queue.Enqueue(operations[i]);
-            if (Interlocked.Increment(ref this.pendingCount) == 1 || this.capacitySemaphore.CurrentCount == 0)
-            {
-                this.SignalItemAvailable();
-            }
-        }
-
-        this.SignalItemAvailable();
+        this.queueCore.Enqueue(operations);
     }
 
     /// <inheritdoc />
-    public async ValueTask EnqueueAsync(IReadOnlyList<JournaledOperation> operations, CancellationToken cancellationToken = default)
+    public ValueTask EnqueueAsync(IReadOnlyList<JournaledOperation> operations, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(operations);
-        if (operations.Count == 0 || this.isCompleted)
-        {
-            return;
-        }
-
-        for (int i = 0; i < operations.Count; i++)
-        {
-            if (this.isCompleted)
-            {
-                break;
-            }
-
-            await this.capacitySemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-            if (this.isCompleted)
-            {
-                this.capacitySemaphore.Release();
-                break;
-            }
-
-            this.queue.Enqueue(operations[i]);
-            if (Interlocked.Increment(ref this.pendingCount) == 1 || this.capacitySemaphore.CurrentCount == 0)
-            {
-                this.SignalItemAvailable();
-            }
-        }
-
-        this.SignalItemAvailable();
+        return this.queueCore.EnqueueAsync(operations, cancellationToken);
     }
 
     /// <inheritdoc />
-    public async ValueTask<IReadOnlyList<JournaledOperation>> ReadNextBatchAsync(int maxBatchSize, TimeSpan maxWaitTime, CancellationToken cancellationToken = default)
+    public ValueTask<IReadOnlyList<JournaledOperation>> ReadNextBatchAsync(int maxBatchSize, TimeSpan maxWaitTime, CancellationToken cancellationToken = default)
     {
-        if (maxBatchSize <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maxBatchSize), "Max batch size must be greater than zero.");
-        }
-
-        if (!await this.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return Array.Empty<JournaledOperation>();
-        }
-
-        var batch = new List<JournaledOperation>(Math.Min(maxBatchSize, 64));
-        this.DrainUpTo(batch, maxBatchSize);
-
-        if (batch.Count >= maxBatchSize || maxWaitTime <= TimeSpan.Zero || this.isCompleted)
-        {
-            return batch;
-        }
-
-        var sw = Stopwatch.StartNew();
-        while (batch.Count < maxBatchSize && !this.isCompleted)
-        {
-            var remaining = maxWaitTime - sw.Elapsed;
-            if (remaining <= TimeSpan.Zero)
-            {
-                break;
-            }
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(remaining);
-
-            try
-            {
-                if (!await this.WaitToReadAsync(timeoutCts.Token).ConfigureAwait(false))
-                {
-                    break;
-                }
-
-                this.DrainUpTo(batch, maxBatchSize);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
-        }
-
-        return batch;
+        return this.queueCore.ReadNextBatchAsync(maxBatchSize, maxWaitTime, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -174,32 +67,13 @@ public sealed class InMemoryWriteAheadBuffer : ICrdtWriteAheadBuffer
     /// <inheritdoc />
     public void Complete()
     {
-        this.isCompleted = true;
-        this.SignalItemAvailable();
+        this.queueCore.Complete();
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
-        if (this.disposed)
-        {
-            return;
-        }
-
-        this.disposed = true;
-        this.Complete();
-
-        int drained = 0;
-        while (this.queue.TryDequeue(out _))
-        {
-            drained++;
-        }
-
-        if (drained > 0)
-        {
-            Interlocked.Add(ref this.pendingCount, -drained);
-            this.capacitySemaphore.Release(drained);
-        }
+        this.queueCore.Dispose();
     }
 
     /// <inheritdoc />
@@ -207,76 +81,5 @@ public sealed class InMemoryWriteAheadBuffer : ICrdtWriteAheadBuffer
     {
         this.Dispose();
         return ValueTask.CompletedTask;
-    }
-
-    private void DrainUpTo(List<JournaledOperation> batch, int maxBatchSize)
-    {
-        int dequeued = 0;
-        while (batch.Count < maxBatchSize && this.queue.TryDequeue(out var item))
-        {
-            batch.Add(item);
-            dequeued++;
-        }
-
-        if (dequeued > 0)
-        {
-            Interlocked.Add(ref this.pendingCount, -dequeued);
-            this.capacitySemaphore.Release(dequeued);
-        }
-    }
-
-    private ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken)
-    {
-        if (!this.queue.IsEmpty)
-        {
-            return new ValueTask<bool>(true);
-        }
-
-        if (this.isCompleted)
-        {
-            return new ValueTask<bool>(!this.queue.IsEmpty);
-        }
-
-        TaskCompletionSource<bool> tcs;
-        lock (this.signalLock)
-        {
-            if (!this.queue.IsEmpty)
-            {
-                return new ValueTask<bool>(true);
-            }
-
-            if (this.isCompleted)
-            {
-                return new ValueTask<bool>(false);
-            }
-
-            this.itemAvailableTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            tcs = this.itemAvailableTcs;
-        }
-
-        return this.WaitWithCancellationAsync(tcs, cancellationToken);
-    }
-
-    private async ValueTask<bool> WaitWithCancellationAsync(TaskCompletionSource<bool> tcs, CancellationToken cancellationToken)
-    {
-        await using var reg = cancellationToken.Register(static state => ((TaskCompletionSource<bool>)state!).TrySetResult(false), tcs);
-        await tcs.Task.ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        return !this.queue.IsEmpty;
-    }
-
-    private void SignalItemAvailable()
-    {
-        TaskCompletionSource<bool>? tcs = null;
-        lock (this.signalLock)
-        {
-            if (this.itemAvailableTcs != null)
-            {
-                tcs = this.itemAvailableTcs;
-                this.itemAvailableTcs = null;
-            }
-        }
-
-        tcs?.TrySetResult(true);
     }
 }

@@ -89,6 +89,7 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<IDocumentFactoryRegistry, DocumentFactoryRegistry>();
         services.TryAddSingleton<IDocumentCommandStripePool, DocumentCommandStripePool>();
         services.TryAddSingleton<IDistributedCrdtScopeFactory, DistributedCrdtScopeFactory>();
+        services.TryAddSingleton<CrdtWalCapacityLimiter>();
         services.TryAddSingleton<DistributedCrdtScopeManager>();
         services.TryAddSingleton<ICrdtShutdownCoordinator, CrdtShutdownCoordinator>();
         services.TryAddSingleton<ICrdtMemoryEstimator, CrdtMemoryEstimator>();
@@ -99,6 +100,8 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<CrdtTrimCoordinator>();
 
         services.TryAddScoped<CrdtScopeContext>();
+        services.TryAddScoped<IScopeMeshResolver, ScopeMeshResolver>();
+        services.TryAddScoped<IIsolatedPeerDispatcher, IsolatedPeerDispatcher>();
         services.TryAddScoped<IScopeTopologyProvider, DefaultScopeTopologyProvider>();
         services.TryAddScoped<IDocumentCommandPipeline, DocumentCommandPipeline>();
         services.TryAddScoped<InMemoryWriteAheadBuffer>();
@@ -108,6 +111,8 @@ public static class ServiceCollectionExtensions
         services.TryAddScoped<IShardDistributionManager, ConsistentHashShardDistributionManager>();
         services.TryAddScoped<IShardVersionVectorManager, ShardVersionVectorManager>();
         services.TryAddScoped<IDemotedShardHandoffRegistry, DemotedShardHandoffRegistry>();
+        services.TryAddScoped<ICrdtJournalTrimService, CrdtJournalTrimService>();
+        services.TryAddScoped<IShardCatalogIndex, ShardCatalogIndex>();
 
         services.TryAddScoped<ICrdtRemoteProxyClient, CrdtRemoteProxyClient>();
         services.TryAddScoped<ICrdtMapReduceCoordinator, CrdtMapReduceCoordinator>();
@@ -508,7 +513,7 @@ public static class ServiceCollectionExtensions
         return options.JournalMode switch
         {
             CrdtJournalMode.Direct => innerStorage,
-            CrdtJournalMode.InMemoryBuffer when innerStorage is MemoryCrdtStorage => innerStorage,
+            CrdtJournalMode.InMemoryBuffer when innerStorage.IsPureMemoryStorage() => innerStorage,
             CrdtJournalMode.InMemoryBuffer => new BufferedDistributedCrdtStorageDecorator(
                 innerStorage,
                 sp.GetRequiredService<InMemoryWriteAheadBuffer>()),

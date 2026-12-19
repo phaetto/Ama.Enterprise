@@ -27,7 +27,7 @@ public sealed class CrdtShutdownCoordinator : ICrdtShutdownCoordinator, IDisposa
     private readonly ILogger<CrdtShutdownCoordinator> logger;
     private readonly IHostApplicationLifetime? hostApplicationLifetime;
     private readonly CancellationTokenSource shutdownCts = new();
-    private readonly object syncRoot = new();
+    private readonly Lock syncRoot = new();
 
     private Task? flushTask;
     private int isShuttingDown;
@@ -143,23 +143,26 @@ public sealed class CrdtShutdownCoordinator : ICrdtShutdownCoordinator, IDisposa
     {
         var orchestrator = scope.Orchestrator;
 
-        // 1. Drain queued orchestrator commands (promotions, creations, topology evaluations)
+        // 1. Drain queued orchestrator and document commands on the shared command pipeline
         await orchestrator.FlushAsync(cancellationToken).ConfigureAwait(false);
 
-        // 2. Drain shared document command pipeline so all in-flight intents/patches are applied and journaled
-        var documentPipeline = scope.ServiceProvider.GetService<IDocumentCommandPipeline>();
-        if (documentPipeline != null)
+        // 2. Fallback drain for custom orchestrator implementations that do not flush the shared document command pipeline
+        if (orchestrator is not CrdtDocumentOrchestrator)
         {
-            await documentPipeline.FlushAsync(cancellationToken).ConfigureAwait(false);
+            var documentPipeline = scope.ServiceProvider.GetService<IDocumentCommandPipeline>();
+            if (documentPipeline != null)
+            {
+                await documentPipeline.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
         // 3. Flush debounced active-sync patches from all active documents
-        IReadOnlyList<IDistributedCrdtDocument> documents = [];
+        IEnumerable<IDistributedCrdtDocument> documents = [];
         if (orchestrator.InitializationStage == OrchestratorInitializationStage.Initialized)
         {
             try
             {
-                documents = orchestrator.GetActiveDocuments();
+                documents = orchestrator.EnumerateActiveDocuments();
             }
             catch (InvalidOperationException)
             {

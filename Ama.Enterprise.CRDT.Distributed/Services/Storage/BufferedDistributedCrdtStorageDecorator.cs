@@ -19,8 +19,8 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
     private readonly IDistributedCrdtStorage innerStorage;
     private readonly ICrdtWriteAheadBuffer writeAheadBuffer;
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<Guid, JournaledOperation>> inFlightByShard = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<(string ShardId, string OriginReplicaId), long> lastTrimmedVectors = new();
-    private readonly ConcurrentDictionary<(string ShardId, string RawDocId), long> deletedDocuments = new();
+    private readonly ConcurrentDictionary<ShardReplicaKey, long> lastTrimmedVectors = new();
+    private readonly ConcurrentDictionary<ShardDocumentKey, long> deletedDocuments = new();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="BufferedDistributedCrdtStorageDecorator"/> class.
@@ -228,7 +228,7 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
             {
                 foreach (var kvp in globalMinimumVersionVector)
                 {
-                    var key = (shardId, kvp.Key);
+                    var key = new ShardReplicaKey(shardId, kvp.Key);
                     this.lastTrimmedVectors.AddOrUpdate(key, kvp.Value, (_, existing) => Math.Max(existing, kvp.Value));
                 }
 
@@ -250,7 +250,7 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
             {
                 foreach (var kvp in globalMinimumVersionVector)
                 {
-                    var key = (shardId, kvp.Key);
+                    var key = new ShardReplicaKey(shardId, kvp.Key);
                     this.lastTrimmedVectors.AddOrUpdate(key, kvp.Value, (_, existing) => Math.Max(existing, kvp.Value));
                 }
             }
@@ -268,7 +268,7 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
         }
 
         var normalizedShardId = shardId ?? string.Empty;
-        var rawDocId = ExtractRawDocumentId(documentId);
+        var rawDocId = CompositeDocumentKey.ExtractRawDocumentId(documentId);
 
         var hasInFlightMatch = false;
 
@@ -307,12 +307,12 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
 
         if (hasInFlightMatch)
         {
-            this.deletedDocuments[(normalizedShardId, rawDocId)] = Environment.TickCount64;
+            this.deletedDocuments[new ShardDocumentKey(normalizedShardId, rawDocId)] = Environment.TickCount64;
         }
         else
         {
-            this.deletedDocuments.TryRemove((normalizedShardId, rawDocId), out _);
-            this.deletedDocuments.TryRemove((string.Empty, rawDocId), out _);
+            this.deletedDocuments.TryRemove(new ShardDocumentKey(normalizedShardId, rawDocId), out _);
+            this.deletedDocuments.TryRemove(new ShardDocumentKey(string.Empty, rawDocId), out _);
         }
 
         await this.innerStorage.DeleteDocumentAsync(shardId, documentId, cancellationToken).ConfigureAwait(false);
@@ -426,7 +426,7 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
     /// <inheritdoc />
     public void Dispose()
     {
-        this.writeAheadBuffer.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        this.writeAheadBuffer.Dispose();
         if (this.innerStorage is IDisposable disposableInner)
         {
             disposableInner.Dispose();
@@ -450,15 +450,15 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
     private List<JournaledOperation> StageOperations(IComparable documentId, IReadOnlyList<CrdtOperation> operations)
     {
         var docIdStr = documentId.ToString() ?? string.Empty;
-        var rawDocId = ExtractRawDocumentId(docIdStr);
+        var rawDocId = CompositeDocumentKey.ExtractRawDocumentId(docIdStr);
         var journaledList = new List<JournaledOperation>(operations.Count);
 
         for (int i = 0; i < operations.Count; i++)
         {
             var op = operations[i];
             var shardId = op.ShardId ?? string.Empty;
-            this.deletedDocuments.TryRemove((shardId, rawDocId), out _);
-            this.deletedDocuments.TryRemove((string.Empty, rawDocId), out _);
+            this.deletedDocuments.TryRemove(new ShardDocumentKey(shardId, rawDocId), out _);
+            this.deletedDocuments.TryRemove(new ShardDocumentKey(string.Empty, rawDocId), out _);
 
             var jOp = new JournaledOperation(documentId, op);
             journaledList.Add(jOp);
@@ -476,11 +476,11 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
         {
             var jOp = operations[i];
             var docIdStr = jOp.DocumentId?.ToString() ?? string.Empty;
-            var rawDocId = ExtractRawDocumentId(docIdStr);
+            var rawDocId = CompositeDocumentKey.ExtractRawDocumentId(docIdStr);
             var shardId = jOp.Operation.ShardId ?? string.Empty;
 
-            this.deletedDocuments.TryRemove((shardId, rawDocId), out _);
-            this.deletedDocuments.TryRemove((string.Empty, rawDocId), out _);
+            this.deletedDocuments.TryRemove(new ShardDocumentKey(shardId, rawDocId), out _);
+            this.deletedDocuments.TryRemove(new ShardDocumentKey(string.Empty, rawDocId), out _);
 
             var shardDict = this.inFlightByShard.GetOrAdd(shardId, _ => new ConcurrentDictionary<Guid, JournaledOperation>(1, 4));
             shardDict[jOp.Operation.Id] = jOp;
@@ -498,15 +498,16 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
             return false;
         }
 
-        if (this.lastTrimmedVectors.TryGetValue((shardId, op.ReplicaId), out var trimmedClock) &&
+        if (this.lastTrimmedVectors.TryGetValue(new ShardReplicaKey(shardId, op.ReplicaId), out var trimmedClock) &&
             op.ShardClock <= trimmedClock)
         {
             return false;
         }
 
         var docIdStr = journaledOperation.DocumentId?.ToString() ?? string.Empty;
-        var rawDocId = ExtractRawDocumentId(docIdStr);
-        if (this.deletedDocuments.ContainsKey((shardId, rawDocId)) || this.deletedDocuments.ContainsKey((string.Empty, rawDocId)))
+        var rawDocId = CompositeDocumentKey.ExtractRawDocumentId(docIdStr);
+        if (this.deletedDocuments.ContainsKey(new ShardDocumentKey(shardId, rawDocId)) ||
+            this.deletedDocuments.ContainsKey(new ShardDocumentKey(string.Empty, rawDocId)))
         {
             return false;
         }
@@ -526,20 +527,20 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
                 if (shardDict.IsEmpty)
                 {
                     this.inFlightByShard.TryRemove(new KeyValuePair<string, ConcurrentDictionary<Guid, JournaledOperation>>(shardId, shardDict));
-                    this.lastTrimmedVectors.TryRemove((shardId, jOp.Operation.ReplicaId), out _);
+                    this.lastTrimmedVectors.TryRemove(new ShardReplicaKey(shardId, jOp.Operation.ReplicaId), out _);
                 }
             }
             else
             {
-                this.lastTrimmedVectors.TryRemove((shardId, jOp.Operation.ReplicaId), out _);
+                this.lastTrimmedVectors.TryRemove(new ShardReplicaKey(shardId, jOp.Operation.ReplicaId), out _);
             }
 
             if (!this.deletedDocuments.IsEmpty)
             {
                 var docIdStr = jOp.DocumentId?.ToString() ?? string.Empty;
-                var rawDocId = ExtractRawDocumentId(docIdStr);
-                this.deletedDocuments.TryRemove((shardId, rawDocId), out _);
-                this.deletedDocuments.TryRemove((string.Empty, rawDocId), out _);
+                var rawDocId = CompositeDocumentKey.ExtractRawDocumentId(docIdStr);
+                this.deletedDocuments.TryRemove(new ShardDocumentKey(shardId, rawDocId), out _);
+                this.deletedDocuments.TryRemove(new ShardDocumentKey(string.Empty, rawDocId), out _);
             }
         }
 
@@ -572,7 +573,7 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
         foreach (var kvp in shardDict)
         {
             var opDocId = kvp.Value.DocumentId?.ToString();
-            var opRawDocId = opDocId != null ? ExtractRawDocumentId(opDocId) : string.Empty;
+            var opRawDocId = opDocId != null ? CompositeDocumentKey.ExtractRawDocumentId(opDocId) : string.Empty;
             if (string.Equals(opDocId, documentId, StringComparison.Ordinal) ||
                 string.Equals(opDocId, rawDocId, StringComparison.Ordinal) ||
                 string.Equals(opRawDocId, rawDocId, StringComparison.Ordinal))
@@ -587,11 +588,35 @@ public sealed class BufferedDistributedCrdtStorageDecorator : IDistributedCrdtSt
         return removedAny;
     }
 
-    private static string ExtractRawDocumentId(string documentId)
+    private readonly record struct ShardReplicaKey(string ShardId, string OriginReplicaId) : IEquatable<ShardReplicaKey>
     {
-        var colonIndex = documentId.IndexOf(':', StringComparison.Ordinal);
-        return colonIndex >= 0 && colonIndex < documentId.Length - 1
-            ? documentId[(colonIndex + 1)..]
-            : documentId;
+        public bool Equals(ShardReplicaKey other)
+        {
+            return string.Equals(ShardId, other.ShardId, StringComparison.Ordinal) &&
+                   string.Equals(OriginReplicaId, other.OriginReplicaId, StringComparison.Ordinal);
+        }
+
+        public override int GetHashCode()
+        {
+            return HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(ShardId ?? string.Empty),
+                StringComparer.Ordinal.GetHashCode(OriginReplicaId ?? string.Empty));
+        }
+    }
+
+    private readonly record struct ShardDocumentKey(string ShardId, string RawDocId) : IEquatable<ShardDocumentKey>
+    {
+        public bool Equals(ShardDocumentKey other)
+        {
+            return string.Equals(ShardId, other.ShardId, StringComparison.Ordinal) &&
+                   string.Equals(RawDocId, other.RawDocId, StringComparison.Ordinal);
+        }
+
+        public override int GetHashCode()
+        {
+            return HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(ShardId ?? string.Empty),
+                StringComparer.Ordinal.GetHashCode(RawDocId ?? string.Empty));
+        }
     }
 }

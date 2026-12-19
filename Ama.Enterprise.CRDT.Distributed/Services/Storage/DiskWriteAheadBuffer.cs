@@ -3,9 +3,7 @@ namespace Ama.Enterprise.CRDT.Distributed.Services.Storage;
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -25,27 +23,20 @@ using Microsoft.Extensions.Options;
 /// </summary>
 public sealed class DiskWriteAheadBuffer : ICrdtWriteAheadBuffer
 {
-    private static readonly ConcurrentDictionary<int, SemaphoreSlim> SharedCapacitySemaphores = new();
-
     private readonly ReplicaContext replicaContext;
     private readonly ICrdtSerializer serializer;
     private readonly DistributedCrdtOptions options;
     private readonly ILogger<DiskWriteAheadBuffer> logger;
-    private readonly ConcurrentQueue<JournaledOperation> queue = new();
-    private readonly SemaphoreSlim capacitySemaphore;
+    private readonly WriteAheadQueueCore queueCore;
     private readonly SemaphoreSlim fileLock = new(1, 1);
-    private readonly object signalLock = new();
     private readonly string walDirectory;
     private readonly string safeReplicaId;
 
-    private TaskCompletionSource<bool>? itemAvailableTcs;
     private FileStream? activeStream;
     private string? activeSegmentPath;
     private long currentSegmentId;
     private long unacknowledgedCount;
-    private int pendingCount;
-    private volatile bool isCompleted;
-    private bool disposed;
+    private int disposed;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DiskWriteAheadBuffer"/> class.
@@ -54,11 +45,13 @@ public sealed class DiskWriteAheadBuffer : ICrdtWriteAheadBuffer
     /// <param name="serializer">The CRDT serializer.</param>
     /// <param name="options">The distributed CRDT options.</param>
     /// <param name="logger">The logger instance.</param>
+    /// <param name="capacityLimiter">Optional host-scoped WAL capacity limiter; when omitted, an isolated semaphore is created for this buffer.</param>
     public DiskWriteAheadBuffer(
         ReplicaContext replicaContext,
         ICrdtSerializer serializer,
         IOptions<DistributedCrdtOptions> options,
-        ILogger<DiskWriteAheadBuffer> logger)
+        ILogger<DiskWriteAheadBuffer> logger,
+        CrdtWalCapacityLimiter? capacityLimiter = null)
     {
         this.replicaContext = replicaContext ?? throw new ArgumentNullException(nameof(replicaContext));
         this.serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
@@ -73,18 +66,17 @@ public sealed class DiskWriteAheadBuffer : ICrdtWriteAheadBuffer
 
         Directory.CreateDirectory(this.walDirectory);
 
-        var capacity = this.options.WalChannelCapacity > 0 ? this.options.WalChannelCapacity : 10_000;
-        this.capacitySemaphore = SharedCapacitySemaphores.GetOrAdd(capacity, static cap => new SemaphoreSlim(cap, cap));
+        this.queueCore = new WriteAheadQueueCore(this.options.WalChannelCapacity, capacityLimiter);
     }
 
     /// <inheritdoc />
-    public int PendingCount => Volatile.Read(ref this.pendingCount);
+    public int PendingCount => this.queueCore.PendingCount;
 
     /// <inheritdoc />
     public void Enqueue(IReadOnlyList<JournaledOperation> operations)
     {
         ArgumentNullException.ThrowIfNull(operations);
-        if (operations.Count == 0 || this.isCompleted)
+        if (operations.Count == 0 || this.queueCore.IsCompleted)
         {
             return;
         }
@@ -117,35 +109,14 @@ public sealed class DiskWriteAheadBuffer : ICrdtWriteAheadBuffer
             this.fileLock.Release();
         }
 
-        for (int i = 0; i < operations.Count; i++)
-        {
-            if (this.isCompleted)
-            {
-                break;
-            }
-
-            this.capacitySemaphore.Wait();
-            if (this.isCompleted)
-            {
-                this.capacitySemaphore.Release();
-                break;
-            }
-
-            this.queue.Enqueue(operations[i]);
-            if (Interlocked.Increment(ref this.pendingCount) == 1 || this.capacitySemaphore.CurrentCount == 0)
-            {
-                this.SignalItemAvailable();
-            }
-        }
-
-        this.SignalItemAvailable();
+        this.queueCore.Enqueue(operations);
     }
 
     /// <inheritdoc />
     public async ValueTask EnqueueAsync(IReadOnlyList<JournaledOperation> operations, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(operations);
-        if (operations.Count == 0 || this.isCompleted)
+        if (operations.Count == 0 || this.queueCore.IsCompleted)
         {
             return;
         }
@@ -178,79 +149,13 @@ public sealed class DiskWriteAheadBuffer : ICrdtWriteAheadBuffer
             this.fileLock.Release();
         }
 
-        for (int i = 0; i < operations.Count; i++)
-        {
-            if (this.isCompleted)
-            {
-                break;
-            }
-
-            await this.capacitySemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-            if (this.isCompleted)
-            {
-                this.capacitySemaphore.Release();
-                break;
-            }
-
-            this.queue.Enqueue(operations[i]);
-            if (Interlocked.Increment(ref this.pendingCount) == 1 || this.capacitySemaphore.CurrentCount == 0)
-            {
-                this.SignalItemAvailable();
-            }
-        }
-
-        this.SignalItemAvailable();
+        await this.queueCore.EnqueueAsync(operations, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
-    public async ValueTask<IReadOnlyList<JournaledOperation>> ReadNextBatchAsync(int maxBatchSize, TimeSpan maxWaitTime, CancellationToken cancellationToken = default)
+    public ValueTask<IReadOnlyList<JournaledOperation>> ReadNextBatchAsync(int maxBatchSize, TimeSpan maxWaitTime, CancellationToken cancellationToken = default)
     {
-        if (maxBatchSize <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maxBatchSize), "Max batch size must be greater than zero.");
-        }
-
-        if (!await this.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return Array.Empty<JournaledOperation>();
-        }
-
-        var batch = new List<JournaledOperation>(Math.Min(maxBatchSize, 64));
-        this.DrainUpTo(batch, maxBatchSize);
-
-        if (batch.Count >= maxBatchSize || maxWaitTime <= TimeSpan.Zero || this.isCompleted)
-        {
-            return batch;
-        }
-
-        var sw = Stopwatch.StartNew();
-        while (batch.Count < maxBatchSize && !this.isCompleted)
-        {
-            var remaining = maxWaitTime - sw.Elapsed;
-            if (remaining <= TimeSpan.Zero)
-            {
-                break;
-            }
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(remaining);
-
-            try
-            {
-                if (!await this.WaitToReadAsync(timeoutCts.Token).ConfigureAwait(false))
-                {
-                    break;
-                }
-
-                this.DrainUpTo(batch, maxBatchSize);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
-        }
-
-        return batch;
+        return this.queueCore.ReadNextBatchAsync(maxBatchSize, maxWaitTime, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -404,38 +309,55 @@ public sealed class DiskWriteAheadBuffer : ICrdtWriteAheadBuffer
     /// <inheritdoc />
     public void Complete()
     {
-        this.isCompleted = true;
-        this.SignalItemAvailable();
+        this.queueCore.Complete();
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
-        this.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        if (Interlocked.Exchange(ref this.disposed, 1) != 0)
+        {
+            return;
+        }
+
+        this.queueCore.CompleteAndDrain();
+
+        this.fileLock.Wait();
+        try
+        {
+            if (this.activeStream != null)
+            {
+                var shouldDelete = this.unacknowledgedCount == 0 && this.activeStream.Length == 0;
+                var pathToDelete = this.activeSegmentPath;
+
+                this.activeStream.Dispose();
+                this.activeStream = null;
+                this.activeSegmentPath = null;
+
+                if (shouldDelete)
+                {
+                    TryDeleteSegmentFile(pathToDelete);
+                }
+            }
+        }
+        finally
+        {
+            this.fileLock.Release();
+            this.fileLock.Dispose();
+        }
+
+        this.queueCore.Dispose();
     }
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        if (this.disposed)
+        if (Interlocked.Exchange(ref this.disposed, 1) != 0)
         {
             return;
         }
 
-        this.disposed = true;
-        this.Complete();
-
-        int drained = 0;
-        while (this.queue.TryDequeue(out _))
-        {
-            drained++;
-        }
-
-        if (drained > 0)
-        {
-            Interlocked.Add(ref this.pendingCount, -drained);
-            this.capacitySemaphore.Release(drained);
-        }
+        this.queueCore.CompleteAndDrain();
 
         await this.fileLock.WaitAsync().ConfigureAwait(false);
         try
@@ -449,16 +371,9 @@ public sealed class DiskWriteAheadBuffer : ICrdtWriteAheadBuffer
                 this.activeStream = null;
                 this.activeSegmentPath = null;
 
-                if (shouldDelete && !string.IsNullOrEmpty(pathToDelete) && File.Exists(pathToDelete))
+                if (shouldDelete)
                 {
-                    try
-                    {
-                        File.Delete(pathToDelete);
-                    }
-                    catch
-                    {
-                        // Ignore cleanup errors on shutdown
-                    }
+                    TryDeleteSegmentFile(pathToDelete);
                 }
             }
         }
@@ -466,6 +381,23 @@ public sealed class DiskWriteAheadBuffer : ICrdtWriteAheadBuffer
         {
             this.fileLock.Release();
             this.fileLock.Dispose();
+        }
+
+        this.queueCore.Dispose();
+    }
+
+    private static void TryDeleteSegmentFile(string? pathToDelete)
+    {
+        if (!string.IsNullOrEmpty(pathToDelete) && File.Exists(pathToDelete))
+        {
+            try
+            {
+                File.Delete(pathToDelete);
+            }
+            catch
+            {
+                // Ignore cleanup errors on shutdown
+            }
         }
     }
 
@@ -488,77 +420,6 @@ public sealed class DiskWriteAheadBuffer : ICrdtWriteAheadBuffer
             bufferSize: 4096,
             FileOptions.SequentialScan);
         this.activeStream.Seek(0, SeekOrigin.End);
-    }
-
-    private void DrainUpTo(List<JournaledOperation> batch, int maxBatchSize)
-    {
-        int dequeued = 0;
-        while (batch.Count < maxBatchSize && this.queue.TryDequeue(out var item))
-        {
-            batch.Add(item);
-            dequeued++;
-        }
-
-        if (dequeued > 0)
-        {
-            Interlocked.Add(ref this.pendingCount, -dequeued);
-            this.capacitySemaphore.Release(dequeued);
-        }
-    }
-
-    private ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken)
-    {
-        if (!this.queue.IsEmpty)
-        {
-            return new ValueTask<bool>(true);
-        }
-
-        if (this.isCompleted)
-        {
-            return new ValueTask<bool>(!this.queue.IsEmpty);
-        }
-
-        TaskCompletionSource<bool> tcs;
-        lock (this.signalLock)
-        {
-            if (!this.queue.IsEmpty)
-            {
-                return new ValueTask<bool>(true);
-            }
-
-            if (this.isCompleted)
-            {
-                return new ValueTask<bool>(false);
-            }
-
-            this.itemAvailableTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            tcs = this.itemAvailableTcs;
-        }
-
-        return this.WaitWithCancellationAsync(tcs, cancellationToken);
-    }
-
-    private async ValueTask<bool> WaitWithCancellationAsync(TaskCompletionSource<bool> tcs, CancellationToken cancellationToken)
-    {
-        await using var reg = cancellationToken.Register(static state => ((TaskCompletionSource<bool>)state!).TrySetResult(false), tcs);
-        await tcs.Task.ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        return !this.queue.IsEmpty;
-    }
-
-    private void SignalItemAvailable()
-    {
-        TaskCompletionSource<bool>? tcs = null;
-        lock (this.signalLock)
-        {
-            if (this.itemAvailableTcs != null)
-            {
-                tcs = this.itemAvailableTcs;
-                this.itemAvailableTcs = null;
-            }
-        }
-
-        tcs?.TrySetResult(true);
     }
 
     private static async ValueTask<int> ReadExactAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)

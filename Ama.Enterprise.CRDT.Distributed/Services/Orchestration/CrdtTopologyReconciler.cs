@@ -38,6 +38,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
     private IShardVersionVectorManager? cachedVersionVectorManager;
     private IDemotedShardHandoffRegistry? cachedHandoffRegistry;
     private ICrdtSnapshotPullCoordinator? cachedPullCoordinator;
+    private IShardCatalogIndex? cachedShardCatalogIndex;
     private IPeerRegistry? cachedPeerRegistry;
     private IScopeTopologyProvider? cachedTopologyProvider;
     private volatile bool optionalServicesResolved;
@@ -94,7 +95,8 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         IShardVersionVectorManager? versionVectorManager = null,
         ICrdtStringPool? stringPool = null,
         IDemotedShardHandoffRegistry? handoffRegistry = null,
-        ICrdtSnapshotPullCoordinator? pullCoordinator = null)
+        ICrdtSnapshotPullCoordinator? pullCoordinator = null,
+        IShardCatalogIndex? shardCatalogIndex = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -110,6 +112,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         this.cachedVersionVectorManager = versionVectorManager;
         this.cachedHandoffRegistry = handoffRegistry;
         this.cachedPullCoordinator = pullCoordinator;
+        this.cachedShardCatalogIndex = shardCatalogIndex;
         this.stringPool = stringPool ?? CrdtStringPool.Shared;
     }
 
@@ -230,21 +233,25 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                 continue;
             }
 
+            EnsureServicesResolved();
+
             if (!registryMap.TryGetValue(deltaKey, out var entry) &&
-                !TryFindRegistryEntry(registryMap, deltaKey, null, out entry))
+                !CrdtRegistryEntry.TryFindEntry(registryMap, deltaKey, null, out entry))
             {
+                cachedShardCatalogIndex?.RemoveDocument(deltaKey);
                 continue;
             }
 
             if (entry == null)
             {
+                cachedShardCatalogIndex?.RemoveDocument(deltaKey);
                 continue;
             }
 
             var compositeKey = CrdtRegistryEntry.GetRegistryKey(entry.TypeAlias, entry.DocumentId);
             if (!entry.IsDeleted)
             {
-                if (!activeDocuments.ContainsKey(compositeKey))
+                if (!activeDocuments.TryGetValue(compositeKey, out var existingActiveDoc))
                 {
                     var factory = ResolveDocumentFactory(entry.TypeAlias);
                     if (factory != null)
@@ -254,6 +261,8 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                             shardId = stringPool.GetOrAdd(factory.GetShardId(serviceProvider, entry.DocumentId));
                             shardIdCache.TryAdd(compositeKey, shardId);
                         }
+
+                        cachedShardCatalogIndex?.IndexDocument(shardId, compositeKey);
 
                         if (await IsShardLocalCachedAsync(shardId).ConfigureAwait(false))
                         {
@@ -270,9 +279,19 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                         logger.LogWarning("Cannot find document factory for type alias: {TypeAlias}", entry.TypeAlias);
                     }
                 }
+                else
+                {
+                    cachedShardCatalogIndex?.IndexDocument(existingActiveDoc.ShardId, compositeKey);
+                }
             }
             else
             {
+                cachedShardCatalogIndex?.RemoveDocument(compositeKey);
+                if (!string.Equals(compositeKey, entry.DocumentId, StringComparison.Ordinal))
+                {
+                    cachedShardCatalogIndex?.RemoveDocument(entry.DocumentId);
+                }
+
                 if (activeDocuments.ContainsKey(compositeKey))
                 {
                     toDelete ??= new List<string>();
@@ -347,11 +366,15 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
             return new CrdtTopologyReconcileOutcomeDto(false, 0, 0, 0, preEpoch);
         }
 
+        EnsureServicesResolved();
         DrainQueue(pendingDeltaKeys);
 
         var promotedCount = 0;
         var deletedCount = 0;
         HashSet<string>? promotedShardIds = null;
+        HashSet<string>? validCatalogKeys = cachedShardCatalogIndex != null
+            ? new HashSet<string>(Math.Max(16, registryMap.Count), StringComparer.Ordinal)
+            : null;
         Dictionary<string, bool>? shardLocalityCache = null;
         List<string>? toDelete = null;
 
@@ -375,7 +398,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
 
             if (!entry.IsDeleted)
             {
-                if (!activeDocuments.ContainsKey(compositeKey))
+                if (!activeDocuments.TryGetValue(compositeKey, out var existingActiveDoc))
                 {
                     var factory = ResolveDocumentFactory(entry.TypeAlias);
                     if (factory != null)
@@ -385,6 +408,9 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                             shardId = stringPool.GetOrAdd(factory.GetShardId(serviceProvider, entry.DocumentId));
                             shardIdCache.TryAdd(compositeKey, shardId);
                         }
+
+                        validCatalogKeys?.Add(compositeKey);
+                        cachedShardCatalogIndex?.IndexDocument(shardId, compositeKey);
 
                         if (await IsShardLocalCachedAsync(shardId).ConfigureAwait(false))
                         {
@@ -401,19 +427,33 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                         logger.LogWarning("Cannot find document factory for type alias: {TypeAlias}", entry.TypeAlias);
                     }
                 }
+                else
+                {
+                    validCatalogKeys?.Add(compositeKey);
+                    cachedShardCatalogIndex?.IndexDocument(existingActiveDoc.ShardId, compositeKey);
+                }
             }
-            else if (activeDocuments.ContainsKey(compositeKey) || activeDocuments.ContainsKey(entry.DocumentId))
+            else
             {
-                toDelete ??= new List<string>();
-                toDelete.Add(compositeKey);
+                cachedShardCatalogIndex?.RemoveDocument(compositeKey);
                 if (!string.Equals(compositeKey, entry.DocumentId, StringComparison.Ordinal))
                 {
-                    toDelete.Add(entry.DocumentId);
+                    cachedShardCatalogIndex?.RemoveDocument(entry.DocumentId);
+                }
+
+                if (activeDocuments.ContainsKey(compositeKey) || activeDocuments.ContainsKey(entry.DocumentId))
+                {
+                    toDelete ??= new List<string>();
+                    toDelete.Add(compositeKey);
+                    if (!string.Equals(compositeKey, entry.DocumentId, StringComparison.Ordinal))
+                    {
+                        toDelete.Add(entry.DocumentId);
+                    }
                 }
             }
         }
 
-        if (!activeDocuments.IsEmpty && registryMap.Count > 0)
+        if (!activeDocuments.IsEmpty)
         {
             foreach (var active in activeDocuments)
             {
@@ -424,16 +464,26 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                         toDelete ??= new List<string>();
                         toDelete.Add(active.Key);
                     }
+                    else
+                    {
+                        validCatalogKeys?.Add(active.Key);
+                        cachedShardCatalogIndex?.IndexDocument(active.Value.ShardId, active.Key);
+                    }
 
                     continue;
                 }
 
-                if (TryFindRegistryEntry(registryMap, active.Value.DocumentId, active.Value.TypeAlias, out var entry) &&
+                if (registryMap.Count > 0 &&
+                    CrdtRegistryEntry.TryFindEntry(registryMap, active.Value.DocumentId, active.Value.TypeAlias, out var entry) &&
                     entry is { IsDeleted: true })
                 {
                     toDelete ??= new List<string>();
                     toDelete.Add(active.Key);
+                    continue;
                 }
+
+                validCatalogKeys?.Add(active.Key);
+                cachedShardCatalogIndex?.IndexDocument(active.Value.ShardId, active.Key);
             }
         }
 
@@ -448,6 +498,11 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                 cancellationToken).ConfigureAwait(false);
         }
 
+        if (validCatalogKeys != null)
+        {
+            cachedShardCatalogIndex?.PruneExcept(validCatalogKeys);
+        }
+
         var postEpoch = CaptureCurrentEpoch(registry);
         var postNonDeltaVersion = registry is DistributedCrdtDocument<CrdtRegistryState> postConcrete
             ? postConcrete.NonDeltaStateVersion
@@ -459,6 +514,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
             Volatile.Write(ref lastCatalogReconciledNonDeltaVersion, postNonDeltaVersion);
             Volatile.Write(ref lastCatalogReconciledRegistryVersion, postEpoch.RegistryMutationVersion);
             Volatile.Write(ref lastCatalogReconciledEntryCount, registryMap.Count);
+            cachedShardCatalogIndex?.MarkSynchronized(postEpoch.RegistryMutationVersion, postNonDeltaVersion, registryMap.Count);
         }
 
         if (promotedShardIds is { Count: > 0 })
@@ -525,6 +581,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                 cancellationToken).ConfigureAwait(false);
         }
 
+        EnsureServicesResolved();
         DrainQueue(pendingDeltaKeys);
 
         var registryMap = registry.ReadData().Documents;
@@ -534,6 +591,9 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         var demotedDocs = new List<DemotedDocumentEntry>();
         Dictionary<string, HashSet<string>>? demotedCatalogKeysByShard = null;
         HashSet<string>? localCandidateShardsForPull = null;
+        HashSet<string>? validCatalogKeys = cachedShardCatalogIndex != null
+            ? new HashSet<string>(Math.Max(16, registryMap.Count), StringComparer.Ordinal)
+            : null;
         var shardLocalityCache = new Dictionary<string, bool>(StringComparer.Ordinal);
 
         async ValueTask<bool> IsShardLocalCachedAsync(string targetShardId)
@@ -569,6 +629,9 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                             shardIdCache.TryAdd(compositeKey, shardId);
                         }
 
+                        validCatalogKeys?.Add(compositeKey);
+                        cachedShardCatalogIndex?.IndexDocument(shardId, compositeKey);
+
                         if (await IsShardLocalCachedAsync(shardId).ConfigureAwait(false))
                         {
                             if (await TryPromoteDocumentEntryAsync(entry, compositeKey, factory, activeDocuments, versionVectorManager, cancellationToken).ConfigureAwait(false))
@@ -590,6 +653,9 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                 }
                 else
                 {
+                    validCatalogKeys?.Add(compositeKey);
+                    cachedShardCatalogIndex?.IndexDocument(activeDoc.ShardId, compositeKey);
+
                     if (!await IsShardLocalCachedAsync(activeDoc.ShardId).ConfigureAwait(false))
                     {
                         RecordDemotedCatalogKey(ref demotedCatalogKeysByShard, activeDoc.ShardId, compositeKey);
@@ -606,13 +672,22 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                     }
                 }
             }
-            else if (activeDocuments.ContainsKey(compositeKey) || activeDocuments.ContainsKey(entry.DocumentId))
+            else
             {
-                toDelete ??= new List<string>();
-                toDelete.Add(compositeKey);
+                cachedShardCatalogIndex?.RemoveDocument(compositeKey);
                 if (!string.Equals(compositeKey, entry.DocumentId, StringComparison.Ordinal))
                 {
-                    toDelete.Add(entry.DocumentId);
+                    cachedShardCatalogIndex?.RemoveDocument(entry.DocumentId);
+                }
+
+                if (activeDocuments.ContainsKey(compositeKey) || activeDocuments.ContainsKey(entry.DocumentId))
+                {
+                    toDelete ??= new List<string>();
+                    toDelete.Add(compositeKey);
+                    if (!string.Equals(compositeKey, entry.DocumentId, StringComparison.Ordinal))
+                    {
+                        toDelete.Add(entry.DocumentId);
+                    }
                 }
             }
         }
@@ -626,16 +701,22 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                     toDelete ??= new List<string>();
                     toDelete.Add(active.Key);
                 }
+                else
+                {
+                    validCatalogKeys?.Add(active.Key);
+                    cachedShardCatalogIndex?.IndexDocument(active.Value.ShardId, active.Key);
+                }
 
                 continue;
             }
 
-            if (TryFindRegistryEntry(registryMap, active.Value.DocumentId, active.Value.TypeAlias, out var entry))
+            if (CrdtRegistryEntry.TryFindEntry(registryMap, active.Value.DocumentId, active.Value.TypeAlias, out var entry))
             {
                 if (entry != null && entry.IsDeleted)
                 {
                     toDelete ??= new List<string>();
                     toDelete.Add(active.Key);
+                    continue;
                 }
             }
             else if (!await IsShardLocalCachedAsync(active.Value.ShardId).ConfigureAwait(false))
@@ -644,6 +725,9 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                 toDemote ??= new List<string>();
                 toDemote.Add(active.Key);
             }
+
+            validCatalogKeys?.Add(active.Key);
+            cachedShardCatalogIndex?.IndexDocument(active.Value.ShardId, active.Key);
         }
 
         if (toDemote is { Count: > 0 })
@@ -683,6 +767,11 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                 cancellationToken).ConfigureAwait(false);
         }
 
+        if (validCatalogKeys != null)
+        {
+            cachedShardCatalogIndex?.PruneExcept(validCatalogKeys);
+        }
+
         var postEpoch = CaptureCurrentEpoch(registry);
         var postNonDeltaVersion = registry is DistributedCrdtDocument<CrdtRegistryState> postConcrete
             ? postConcrete.NonDeltaStateVersion
@@ -699,6 +788,13 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
             Volatile.Write(ref lastCatalogReconciledNonDeltaVersion, postNonDeltaVersion);
             Volatile.Write(ref lastCatalogReconciledRegistryVersion, postEpoch.RegistryMutationVersion);
             Volatile.Write(ref lastCatalogReconciledEntryCount, registryMap.Count);
+            cachedShardCatalogIndex?.MarkSynchronized(postEpoch.RegistryMutationVersion, postNonDeltaVersion, registryMap.Count);
+        }
+        else if (postEpoch.RegistryMutationVersion >= 0 &&
+                 preEpoch.RegistryMutationVersion == postEpoch.RegistryMutationVersion &&
+                 preNonDeltaVersion == postNonDeltaVersion)
+        {
+            cachedShardCatalogIndex?.MarkSynchronized(postEpoch.RegistryMutationVersion, postNonDeltaVersion, registryMap.Count);
         }
 
         EnsureServicesResolved();
@@ -777,6 +873,8 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
 
         Volatile.Write(ref lastCatalogReconciledRegistryVersion, observedRegistryVersion);
         Volatile.Write(ref lastCatalogReconciledEntryCount, currentCount);
+        EnsureServicesResolved();
+        cachedShardCatalogIndex?.TryMarkSynchronized(registry, pendingDeltaKeys, observedRegistryVersion);
     }
 
     /// <inheritdoc />
@@ -919,6 +1017,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         cachedVersionVectorManager ??= serviceProvider.GetService<IShardVersionVectorManager>();
         cachedHandoffRegistry ??= serviceProvider.GetService<IDemotedShardHandoffRegistry>();
         cachedPullCoordinator ??= serviceProvider.GetService<ICrdtSnapshotPullCoordinator>();
+        cachedShardCatalogIndex ??= serviceProvider.GetService<IShardCatalogIndex>();
         cachedPeerRegistry = serviceProvider.GetService<IPeerRegistry>();
         cachedTopologyProvider = serviceProvider.GetService<IScopeTopologyProvider>();
         optionalServicesResolved = true;
@@ -960,8 +1059,9 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         {
             if (activeDocuments.TryAdd(compositeKey, reclaimedDoc))
             {
-                versionVectorManager.EnsureShardRegistered(reclaimedDoc.ShardId);
                 EnsureServicesResolved();
+                cachedShardCatalogIndex?.IndexDocument(reclaimedDoc.ShardId, compositeKey);
+                versionVectorManager.EnsureShardRegistered(reclaimedDoc.ShardId);
                 if (cachedHandoffRegistry != null && cachedHandoffRegistry.TryRemoveHandoffShard(reclaimedDoc.ShardId, out var restoredFromReclaim))
                 {
                     versionVectorManager.MergeShardState(
@@ -992,11 +1092,12 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
 
         if (activeDocuments.TryAdd(compositeKey, doc))
         {
+            EnsureServicesResolved();
+            cachedShardCatalogIndex?.IndexDocument(doc.ShardId, compositeKey);
             telemetry.RecordOrchestratorDocumentCreated(entry.DocumentId);
             logger.LogDebug("Mapped new active CRDT document: {DocumentId} ({TypeAlias})", entry.DocumentId, entry.TypeAlias);
             versionVectorManager.EnsureShardRegistered(doc.ShardId);
 
-            EnsureServicesResolved();
             if (cachedHandoffRegistry != null && cachedHandoffRegistry.TryRemoveHandoffShard(doc.ShardId, out var restoredHandoff))
             {
                 versionVectorManager.MergeShardState(
@@ -1036,6 +1137,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         for (int i = 0; i < keysToDelete.Count; i++)
         {
             var compositeKey = keysToDelete[i];
+            cachedShardCatalogIndex?.RemoveDocument(compositeKey);
             if (shardIdCache.TryRemove(compositeKey, out var cachedShardForDeleted))
             {
                 cachedHandoffRegistry?.RemoveDocumentKey(cachedShardForDeleted, compositeKey);
@@ -1044,6 +1146,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
             if (activeDocuments.TryRemove(compositeKey, out var doc))
             {
                 shardIdCache.TryRemove(doc.DocumentId, out _);
+                cachedShardCatalogIndex?.RemoveDocument(doc.DocumentId);
                 var shardId = doc.ShardId;
                 cachedHandoffRegistry?.RemoveDocumentKey(shardId, compositeKey);
 
@@ -1239,49 +1342,32 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         ConcurrentDictionary<string, string> shardIdCache,
         IShardVersionVectorManager versionVectorManager)
     {
-        var restoreFlow = false;
-        try
+        _ = DetachedTaskRunner.Run(async () =>
         {
-            if (!ExecutionContext.IsFlowSuppressed())
+            try
             {
-                ExecutionContext.SuppressFlow();
-                restoreFlow = true;
+                await pendingState.Document.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                await pendingState.Document.CheckpointAsync(CancellationToken.None).ConfigureAwait(false);
             }
-
-            _ = Task.Run(async () =>
+            catch (Exception ex)
             {
-                try
-                {
-                    await pendingState.Document.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-                    await pendingState.Document.CheckpointAsync(CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(
-                        ex,
-                        "Failed to flush and checkpoint document {DocumentId} ({TypeAlias}) prior to fallback shard demotion.",
-                        pendingState.Document.DocumentId,
-                        pendingState.Document.TypeAlias);
-                }
-                finally
-                {
-                    await FinalizeScheduledDocumentDemotionAsync(
-                        registry,
-                        pendingState,
-                        activeDocuments,
-                        shardIdCache,
-                        versionVectorManager,
-                        CancellationToken.None).ConfigureAwait(false);
-                }
-            }, CancellationToken.None);
-        }
-        finally
-        {
-            if (restoreFlow)
-            {
-                ExecutionContext.RestoreFlow();
+                logger.LogWarning(
+                    ex,
+                    "Failed to flush and checkpoint document {DocumentId} ({TypeAlias}) prior to fallback shard demotion.",
+                    pendingState.Document.DocumentId,
+                    pendingState.Document.TypeAlias);
             }
-        }
+            finally
+            {
+                await FinalizeScheduledDocumentDemotionAsync(
+                    registry,
+                    pendingState,
+                    activeDocuments,
+                    shardIdCache,
+                    versionVectorManager,
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+        }, CancellationToken.None);
     }
 
     [StripeExecutionContext]
@@ -1328,6 +1414,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
             if (returnedToLocal && activeDocuments.TryAdd(pendingState.CompositeKey, doc))
             {
                 ReleaseInFlightShardCount(pendingState);
+                cachedShardCatalogIndex?.IndexDocument(doc.ShardId, pendingState.CompositeKey);
                 versionVectorManager.EnsureShardRegistered(doc.ShardId);
                 if (cachedHandoffRegistry != null && cachedHandoffRegistry.TryRemoveHandoffShard(doc.ShardId, out var restoredHandoff))
                 {
@@ -1349,6 +1436,8 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
 
             if (isTombstoned)
             {
+                cachedShardCatalogIndex?.RemoveDocument(pendingState.CompositeKey);
+                cachedShardCatalogIndex?.RemoveDocument(pendingState.CanonicalKey);
                 cachedHandoffRegistry?.RemoveDocumentKey(demotedShardId, pendingState.CompositeKey);
                 cachedHandoffRegistry?.RemoveDocumentKey(demotedShardId, pendingState.CanonicalKey);
             }
@@ -1592,60 +1681,5 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         while (queue.TryDequeue(out _))
         {
         }
-    }
-
-    private static bool TryFindRegistryEntry(
-        IDictionary<string, CrdtRegistryEntry> registryMap,
-        string documentId,
-        string? typeAlias,
-        out CrdtRegistryEntry? entry)
-    {
-        if (!string.IsNullOrWhiteSpace(typeAlias))
-        {
-            var compositeKey = CrdtRegistryEntry.GetRegistryKey(typeAlias, documentId);
-            if (registryMap.TryGetValue(compositeKey, out entry))
-            {
-                return true;
-            }
-
-            if (registryMap.TryGetValue(documentId, out var legacyEntry) &&
-                string.Equals(legacyEntry.TypeAlias, typeAlias, StringComparison.Ordinal))
-            {
-                entry = legacyEntry;
-                return true;
-            }
-
-            entry = null;
-            return false;
-        }
-
-        if (registryMap.TryGetValue(documentId, out entry))
-        {
-            return true;
-        }
-
-        CrdtRegistryEntry? deletedMatch = null;
-        foreach (var candidate in registryMap.Values)
-        {
-            if (string.Equals(candidate.DocumentId, documentId, StringComparison.Ordinal))
-            {
-                if (!candidate.IsDeleted)
-                {
-                    entry = candidate;
-                    return true;
-                }
-
-                deletedMatch ??= candidate;
-            }
-        }
-
-        if (deletedMatch != null)
-        {
-            entry = deletedMatch;
-            return true;
-        }
-
-        entry = null;
-        return false;
     }
 }

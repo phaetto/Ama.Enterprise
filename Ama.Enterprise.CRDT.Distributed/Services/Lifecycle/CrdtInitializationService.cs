@@ -207,7 +207,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         var orchestrator = scope.Orchestrator;
         await orchestrator.InitializeAsync(cancellationToken).ConfigureAwait(false);
 
-        if (orchestrator.GetActiveDocuments().Count > 1)
+        if (orchestrator.ActiveDocumentCount > 1)
         {
             hadPersistedStateOrReplay = true;
         }
@@ -219,7 +219,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         }
 
         // 4. Replay uncheckpointed WAL operations from primary storage, or fall back to seed storage journal if primary storage was empty
-        var operationsByDocAndShard = new Dictionary<(string DocKey, string ShardId), List<CrdtOperation>>();
+        var operationsByDocAndShard = new Dictionary<DocumentShardKey, List<CrdtOperation>>();
         var operationsByDocOnly = new Dictionary<string, List<CrdtOperation>>(StringComparer.Ordinal);
         var seenOperationIds = new HashSet<Guid>();
         var replayedFromSeedJournal = false;
@@ -252,9 +252,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
                 await orchestrator.ReevaluateTopologyAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            var documents = orchestrator.GetActiveDocuments();
-            
-            foreach (var document in documents)
+            foreach (var document in orchestrator.EnumerateActiveDocuments(includeRegistry: false))
             {
                 if (document.DocumentId != orchestrator.Registry.DocumentId)
                 {
@@ -268,7 +266,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         }
 
         // 5. Prune any stale non-active shard DVVs left over in storage from a previous IShardIdProvider implementation
-        if (orchestrator.GetActiveDocuments().Count > 1)
+        if (orchestrator.ActiveDocumentCount > 1)
         {
             PruneStaleShardVersionVectors(orchestrator, versionVectorManager);
         }
@@ -292,7 +290,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
 
     private static async Task CollectJournalOperationsAsync(
         IDistributedCrdtReadOnlyStorage sourceStorage,
-        Dictionary<(string DocKey, string ShardId), List<CrdtOperation>> operationsByDocAndShard,
+        Dictionary<DocumentShardKey, List<CrdtOperation>> operationsByDocAndShard,
         Dictionary<string, List<CrdtOperation>> operationsByDocOnly,
         HashSet<Guid> seenOperationIds,
         CancellationToken cancellationToken)
@@ -306,7 +304,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
 
             var docIdStr = jOp.DocumentId?.ToString() ?? string.Empty;
             var shardIdStr = jOp.Operation.ShardId ?? string.Empty;
-            var key = (docIdStr, shardIdStr);
+            var key = new DocumentShardKey(docIdStr, shardIdStr);
             if (!operationsByDocAndShard.TryGetValue(key, out var opList))
             {
                 opList = new List<CrdtOperation>();
@@ -335,15 +333,13 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         bool replayedFromSeedJournal,
         CancellationToken cancellationToken)
     {
-        var activeDocuments = orchestrator.GetActiveDocuments();
-
         if (replayedFromSeedJournal)
         {
             // When uncheckpointed journal operations were replayed from seed storage, force a checkpoint of all active documents
             // so the primary database contains complete checkpoints even if the seed database had no prior document snapshots.
-            for (int i = 0; i < activeDocuments.Count; i++)
+            foreach (var doc in orchestrator.EnumerateActiveDocuments())
             {
-                activeDocuments[i].RestoreDirtyAfterFailedCheckpoint();
+                doc.RestoreDirtyAfterFailedCheckpoint();
             }
         }
 
@@ -369,7 +365,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         logger.LogInformation(
             "Streamlined seed storage hydration for replica {ReplicaId}: persisted {DocumentCount} document checkpoint(s) and metadata into primary storage.",
             replicaId,
-            activeDocuments.Count);
+            orchestrator.ActiveDocumentCount);
     }
 
     private static void PruneStaleShardVersionVectors(
@@ -377,7 +373,7 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         IShardVersionVectorManager versionVectorManager)
     {
         var activeShardIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var doc in orchestrator.GetActiveDocuments())
+        foreach (var doc in orchestrator.EnumerateActiveDocuments())
         {
             if (!string.IsNullOrWhiteSpace(doc.ShardId))
             {
@@ -395,28 +391,28 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
     }
 
     private static List<CrdtOperation> GetMatchingOperations(
-        Dictionary<(string DocKey, string ShardId), List<CrdtOperation>> operationsByDocAndShard,
+        Dictionary<DocumentShardKey, List<CrdtOperation>> operationsByDocAndShard,
         Dictionary<string, List<CrdtOperation>> operationsByDocOnly,
         IDistributedCrdtDocument document)
     {
         var compositeKey = CrdtRegistryEntry.GetRegistryKey(document.TypeAlias, document.DocumentId);
 
-        if (operationsByDocAndShard.TryGetValue((compositeKey, document.ShardId), out var exactCompositeOps))
+        if (operationsByDocAndShard.TryGetValue(new DocumentShardKey(compositeKey, document.ShardId), out var exactCompositeOps))
         {
             return exactCompositeOps;
         }
 
-        if (operationsByDocAndShard.TryGetValue((document.DocumentId, document.ShardId), out var exactShardOps))
+        if (operationsByDocAndShard.TryGetValue(new DocumentShardKey(document.DocumentId, document.ShardId), out var exactShardOps))
         {
             return exactShardOps;
         }
 
-        if (operationsByDocAndShard.TryGetValue((compositeKey, string.Empty), out var fallbackCompositeOps))
+        if (operationsByDocAndShard.TryGetValue(new DocumentShardKey(compositeKey, string.Empty), out var fallbackCompositeOps))
         {
             return fallbackCompositeOps;
         }
 
-        if (operationsByDocAndShard.TryGetValue((document.DocumentId, string.Empty), out var fallbackDocOps))
+        if (operationsByDocAndShard.TryGetValue(new DocumentShardKey(document.DocumentId, string.Empty), out var fallbackDocOps))
         {
             return fallbackDocOps;
         }
@@ -447,5 +443,21 @@ public sealed class CrdtInitializationService : IHostedService, IDisposable
         }
 
         return normalized;
+    }
+
+    private readonly record struct DocumentShardKey(string DocKey, string ShardId) : IEquatable<DocumentShardKey>
+    {
+        public bool Equals(DocumentShardKey other)
+        {
+            return string.Equals(DocKey, other.DocKey, StringComparison.Ordinal) &&
+                   string.Equals(ShardId, other.ShardId, StringComparison.Ordinal);
+        }
+
+        public override int GetHashCode()
+        {
+            return HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(DocKey ?? string.Empty),
+                StringComparer.Ordinal.GetHashCode(ShardId ?? string.Empty));
+        }
     }
 }

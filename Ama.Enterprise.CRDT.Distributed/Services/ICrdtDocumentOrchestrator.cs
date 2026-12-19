@@ -45,9 +45,55 @@ public interface ICrdtDocumentOrchestrator
     Task InitializeAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Gets the total number of active local documents managed by the orchestrator, including the system registry document.
+    /// </summary>
+    /// <example>
+    /// <code>
+    /// int count = orchestrator.ActiveDocumentCount;
+    /// </code>
+    /// </example>
+    int ActiveDocumentCount => GetActiveDocuments().Count;
+
+    /// <summary>
     /// Iterates across the active owned local document matrix.
     /// </summary>
     IReadOnlyList<IDistributedCrdtDocument> GetActiveDocuments();
+
+    /// <summary>
+    /// Enumerates active owned local documents without allocating an intermediate list copy.
+    /// </summary>
+    /// <param name="includeRegistry">When <see langword="true"/>, yields <see cref="Registry"/> first followed by all active data documents; otherwise, yields only active data documents.</param>
+    /// <returns>An enumerable sequence of active local documents.</returns>
+    /// <example>
+    /// <code>
+    /// foreach (var doc in orchestrator.EnumerateActiveDocuments())
+    /// {
+    ///     await doc.FlushAsync(cancellationToken);
+    /// }
+    /// </code>
+    /// </example>
+    IEnumerable<IDistributedCrdtDocument> EnumerateActiveDocuments(bool includeRegistry = true)
+    {
+        var docs = GetActiveDocuments();
+        return includeRegistry ? docs : FilterDataDocuments(docs, Registry);
+
+        static IEnumerable<IDistributedCrdtDocument> FilterDataDocuments(
+            IReadOnlyList<IDistributedCrdtDocument> allDocs,
+            IDistributedCrdtDocument<CrdtRegistryState>? registry)
+        {
+            for (int i = 0; i < allDocs.Count; i++)
+            {
+                var doc = allDocs[i];
+                if ((registry != null && ReferenceEquals(doc, registry)) ||
+                    string.Equals(doc.DocumentId, Constants.SystemRegistryDocumentId, System.StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                yield return doc;
+            }
+        }
+    }
 
     /// <summary>
     /// Retrieves a typed managed generic instance yielding active states if locally mapped.

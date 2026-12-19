@@ -2,6 +2,7 @@ namespace Ama.Enterprise.CRDT.Distributed.Services.Documents.Buffers;
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Microsoft.Extensions.Options;
 
@@ -11,7 +12,7 @@ using Microsoft.Extensions.Options;
 /// </summary>
 public sealed class CrdtPackedBufferLruCache : ICrdtPackedBufferLruCache
 {
-    private readonly object syncRoot = new();
+    private readonly Lock syncRoot = new();
     private readonly int capacity;
     private readonly Dictionary<ICrdtPackedBufferCacheable, CacheNode> nodeMap;
     private CacheNode? head;

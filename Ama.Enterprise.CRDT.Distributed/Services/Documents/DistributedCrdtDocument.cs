@@ -16,6 +16,7 @@ using Ama.CRDT.Services.Providers;
 using Ama.CRDT.Services.Serialization;
 using Ama.CRDT.Services.Versioning;
 using Ama.Enterprise.CRDT.Distributed;
+using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
@@ -68,7 +69,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     private int initializingCount;
     private int initializingOnTargetStripe;
     
-    private readonly object debounceSyncRoot = new();
+    private readonly Lock debounceSyncRoot = new();
     private List<CrdtOperation>? debounceBuffer;
     private Timer? debounceTimer;
     private Task? inFlightDebounceBroadcast;
@@ -1032,7 +1033,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 logger.LogWarning("Document initialized for a remote shard {ShardId}. The Orchestrator should handle remote requests.", this.ShardId);
             }
 
-            var isMemoryStorage = IsPureMemoryStorage(storage);
+            var isMemoryStorage = storage.IsPureMemoryStorage();
 
             var storageDocKey = GetStorageDocumentKey();
             var loadedResult = await TryLoadFromReadOnlyStorageAsync(storage, storageDocKey, !isMemoryStorage, cancellationToken).ConfigureAwait(false);
@@ -1617,24 +1618,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
 
     private void ArmDebounceTimerLocked(List<CrdtOperation> windowBuffer)
     {
-        var restoreFlow = false;
-        try
-        {
-            if (!ExecutionContext.IsFlowSuppressed())
-            {
-                ExecutionContext.SuppressFlow();
-                restoreFlow = true;
-            }
-
-            debounceTimer = new Timer(OnDebounceTimerFired, windowBuffer, activeSyncDebounceMs, Timeout.Infinite);
-        }
-        finally
-        {
-            if (restoreFlow)
-            {
-                ExecutionContext.RestoreFlow();
-            }
-        }
+        debounceTimer = DetachedTaskRunner.RunWithSuppressedFlow(
+            () => new Timer(OnDebounceTimerFired, windowBuffer, activeSyncDebounceMs, Timeout.Infinite));
     }
 
     private void OnDebounceTimerFired(object? state)
@@ -2184,14 +2169,14 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         var localVector = CreateDottedVersionVectorFromMetadata(localMeta);
         var incomingVector = CreateDottedVersionVectorFromMetadata(incomingMeta);
 
-        if (!IsVersionVectorEmpty(incomingVector) && DoesVectorAdvanceOver(localVector, incomingVector, sanitizeLiveLocalReplica: false))
+        if (!incomingVector.IsEmpty() && DoesVectorAdvanceOver(localVector, incomingVector, sanitizeLiveLocalReplica: false))
         {
             return true;
         }
 
         if (incomingGlobalState != null)
         {
-            if (incomingGlobalState.TryGetValue(ShardId, out var incomingShardDvv) && !IsVersionVectorEmpty(incomingShardDvv))
+            if (incomingGlobalState.TryGetValue(ShardId, out var incomingShardDvv) && !incomingShardDvv.IsEmpty())
             {
                 var localShardState = GetLocalState();
                 var effectiveLocalVector = localShardState.TryGetValue(ShardId, out var localShardDvv)
@@ -2203,11 +2188,11 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     return true;
                 }
             }
-            else if (IsVersionVectorEmpty(incomingVector) && IsVersionVectorEmpty(localVector))
+            else if (incomingVector.IsEmpty() && localVector.IsEmpty())
             {
                 foreach (var dvv in incomingGlobalState.Values)
                 {
-                    if (!IsVersionVectorEmpty(dvv))
+                    if (!dvv.IsEmpty())
                     {
                         return true;
                     }
@@ -2358,68 +2343,6 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         }
 
         return new DottedVersionVector(versions, dots);
-    }
-
-    private static bool IsVersionVectorEmpty(DottedVersionVector vector)
-    {
-        if (vector.Versions != null)
-        {
-            foreach (var v in vector.Versions.Values)
-            {
-                if (v > 0)
-                {
-                    return false;
-                }
-            }
-        }
-
-        if (vector.Dots != null)
-        {
-            foreach (var dots in vector.Dots.Values)
-            {
-                if (dots != null && dots.Count > 0)
-                {
-                    return false;
-                }
-            }
-        }
-
-        return true;
-    }
-
-    private IReadOnlyList<string> GetActiveDocumentIdsForShard()
-    {
-        var compositeSelf = GetStorageDocumentKey();
-        var orchestrator = serviceProvider.GetService<ICrdtDocumentOrchestrator>();
-        if (orchestrator == null)
-        {
-            return [compositeSelf];
-        }
-
-        try
-        {
-            var docs = orchestrator.GetActiveDocuments();
-            var list = new List<string>();
-            foreach (var doc in docs)
-            {
-                if (string.Equals(doc.ShardId, ShardId, StringComparison.Ordinal)
-                    && !string.Equals(doc.DocumentId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
-                {
-                    list.Add(CrdtRegistryEntry.GetRegistryKey(doc.TypeAlias, doc.DocumentId));
-                }
-            }
-
-            if (!list.Contains(compositeSelf))
-            {
-                list.Add(compositeSelf);
-            }
-
-            return list;
-        }
-        catch (InvalidOperationException)
-        {
-            return [compositeSelf];
-        }
     }
 
     private static bool ContainsOrdinal(IReadOnlyList<string> list, string value)
@@ -2676,21 +2599,6 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             RawStoredBytes is { Length: > 0 } ||
             LocalStoredDoc != null ||
             OrphanedDoc != null;
-    }
-
-    private static bool IsPureMemoryStorage(IDistributedCrdtStorage candidate)
-    {
-        if (candidate is BufferedDistributedCrdtStorageDecorator buffered)
-        {
-            candidate = buffered.InnerStorage;
-        }
-
-        if (candidate is SeedFallbackDistributedCrdtStorageDecorator seedFallback)
-        {
-            candidate = seedFallback.PrimaryStorage;
-        }
-
-        return candidate is MemoryCrdtStorage;
     }
 
     private async Task<StorageLoadResultDto> TryLoadFromReadOnlyStorageAsync(

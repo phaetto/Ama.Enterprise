@@ -35,16 +35,88 @@ public sealed record CrdtRegistryEntry : IEquatable<CrdtRegistryEntry>, IExtensi
     /// <returns>The composite key string.</returns>
     public static string GetRegistryKey(string? typeAlias, string documentId)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(documentId);
-        documentId = CrdtStringPool.Shared.GetOrAdd(documentId);
+        return CompositeDocumentKey.Format(typeAlias, documentId);
+    }
 
-        if (string.IsNullOrWhiteSpace(typeAlias))
+    /// <summary>
+    /// Finds a matching <see cref="CrdtRegistryEntry"/> in the specified registry dictionary using composite-key,
+    /// legacy raw-key, and fallback value-scan resolution.
+    /// </summary>
+    /// <param name="registryMap">The system registry documents dictionary.</param>
+    /// <param name="documentId">The document identifier (or composite key) to search for.</param>
+    /// <param name="typeAlias">Optional document type alias to narrow the lookup.</param>
+    /// <param name="entry">When this method returns, contains the matching entry if found; otherwise, <see langword="null"/>.</param>
+    /// <returns><see langword="true"/> if a matching entry was found; otherwise, <see langword="false"/>.</returns>
+    public static bool TryFindEntry(
+        IDictionary<string, CrdtRegistryEntry> registryMap,
+        string documentId,
+        string? typeAlias,
+        out CrdtRegistryEntry? entry)
+    {
+        ArgumentNullException.ThrowIfNull(registryMap);
+        if (string.IsNullOrWhiteSpace(documentId))
         {
-            return documentId;
+            entry = null;
+            return false;
         }
 
-        typeAlias = CrdtStringPool.Shared.GetOrAdd(typeAlias);
-        return CrdtStringPool.Shared.GetOrAdd($"{typeAlias}:{documentId}");
+        if (!string.IsNullOrWhiteSpace(typeAlias))
+        {
+            var compositeKey = GetRegistryKey(typeAlias, documentId);
+            if (registryMap.TryGetValue(compositeKey, out entry))
+            {
+                return true;
+            }
+
+            if (registryMap.TryGetValue(documentId, out var legacyEntry) &&
+                string.Equals(legacyEntry.TypeAlias, typeAlias, StringComparison.Ordinal))
+            {
+                entry = legacyEntry;
+                return true;
+            }
+
+            foreach (var candidate in registryMap.Values)
+            {
+                if (string.Equals(candidate.DocumentId, documentId, StringComparison.Ordinal) &&
+                    string.Equals(candidate.TypeAlias, typeAlias, StringComparison.Ordinal))
+                {
+                    entry = candidate;
+                    return true;
+                }
+            }
+
+            entry = null;
+            return false;
+        }
+
+        if (registryMap.TryGetValue(documentId, out entry))
+        {
+            return true;
+        }
+
+        CrdtRegistryEntry? deletedMatch = null;
+        foreach (var candidate in registryMap.Values)
+        {
+            if (string.Equals(candidate.DocumentId, documentId, StringComparison.Ordinal))
+            {
+                if (!candidate.IsDeleted)
+                {
+                    entry = candidate;
+                    return true;
+                }
+
+                deletedMatch ??= candidate;
+            }
+        }
+
+        if (deletedMatch is not null)
+        {
+            entry = deletedMatch;
+            return true;
+        }
+
+        entry = null;
+        return false;
     }
 
     /// <inheritdoc />

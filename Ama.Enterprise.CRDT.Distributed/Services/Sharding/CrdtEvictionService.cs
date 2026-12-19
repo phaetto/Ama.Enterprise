@@ -49,12 +49,13 @@ public sealed class CrdtEvictionService : ICrdtEvictionService, IDisposable
         if (replicaIds == null || replicaIds.Count == 0) return;
 
         var orchestrator = serviceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
-        var documents = orchestrator.GetActiveDocuments();
         var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
         var versionVectorManager = serviceProvider.GetRequiredService<IShardVersionVectorManager>();
+        var evictedDocCount = 0;
 
-        foreach (var document in documents)
+        foreach (var document in orchestrator.EnumerateActiveDocuments())
         {
+            evictedDocCount++;
             foreach (var replicaId in replicaIds)
             {
                 await document.EvictReplicaAsync(replicaId, deliveryMode, cancellationToken).ConfigureAwait(false);
@@ -62,9 +63,9 @@ public sealed class CrdtEvictionService : ICrdtEvictionService, IDisposable
         }
 
         versionVectorManager.EvictReplicas(replicaIds);
-        
+
         replicasEvictedCounter.Add(replicaIds.Count, new KeyValuePair<string, object?>("replica_id", replicaContext.ReplicaId));
-        logger.LogInformation("[{LocalReplicaId}] Applied eviction across {DocCount} documents for {ReplicaCount} replicas.", replicaContext.ReplicaId, documents.Count, replicaIds.Count);
+        logger.LogInformation("[{LocalReplicaId}] Applied eviction across {DocCount} documents for {ReplicaCount} replicas.", replicaContext.ReplicaId, evictedDocCount, replicaIds.Count);
     }
 
     /// <inheritdoc />
@@ -73,34 +74,33 @@ public sealed class CrdtEvictionService : ICrdtEvictionService, IDisposable
         var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
         var versionVectorManager = serviceProvider.GetRequiredService<IShardVersionVectorManager>();
         var orchestrator = serviceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
-        var documents = orchestrator.GetActiveDocuments();
 
-        logger.LogCritical("CRITICAL: This replica ({ReplicaId}) has been permanently tombstoned by the cluster. Re-bootstrapping identity completely to prevent split-brain amnesia anomalies natively avoiding generic deadlocks structurally.", replicaContext.ReplicaId);
-        
+        logger.LogCritical("CRITICAL: This replica ({ReplicaId}) has been tombstoned by the cluster. Rebootstrapping local replica identity to prevent split-brain amnesia.", replicaContext.ReplicaId);
+
         var currentId = replicaContext.ReplicaId ?? string.Empty;
         var lastUnderscore = currentId.LastIndexOf('_');
-        
+
         var prefix = (lastUnderscore >= 0 && currentId.Length - lastUnderscore - 1 == 32)
             ? currentId[..lastUnderscore]
             : currentId;
 
-        replicaContext.ReplicaId = string.IsNullOrEmpty(prefix) 
-            ? Guid.NewGuid().ToString("N") 
+        replicaContext.ReplicaId = string.IsNullOrEmpty(prefix)
+            ? Guid.NewGuid().ToString("N")
             : $"{prefix}_{Guid.NewGuid():N}";
-            
-        logger.LogCritical("CRITICAL: This replica is now internally routing active payloads mapped matching natively explicitly seamlessly utilizing logically identified inherently limits as: {ReplicaId}", replicaContext.ReplicaId);
-        
+
+        logger.LogCritical("CRITICAL: This replica has rebootstrapped with new identity: {ReplicaId}", replicaContext.ReplicaId);
+
         versionVectorManager.Clear();
 
-        for (var i = 0; i < documents.Count; i++)
+        foreach (var document in orchestrator.EnumerateActiveDocuments())
         {
-            versionVectorManager.EnsureShardRegistered(documents[i].ShardId);
+            versionVectorManager.EnsureShardRegistered(document.ShardId);
         }
-        
+
         await orchestrator.DispatchAntiEntropyStateAsync(cancellationToken).ConfigureAwait(false);
-        
+
         identitiesRebootedCounter.Add(1, new KeyValuePair<string, object?>("replica_id", replicaContext.ReplicaId));
-        logger.LogInformation("Successfully completed re-bootstrap identity mechanisms explicitly extracting persistent capabilities mapping explicitly.");
+        logger.LogInformation("Completed local replica identity rebootstrap.");
     }
 
     public void Dispose()

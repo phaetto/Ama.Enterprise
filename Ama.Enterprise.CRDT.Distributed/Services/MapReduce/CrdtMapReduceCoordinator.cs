@@ -14,6 +14,7 @@ using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using Ama.Enterprise.CRDT.Distributed.Services.Documents;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
 using Ama.Enterprise.CRDT.Distributed.Services.Orchestration;
+using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Services.Core;
@@ -73,12 +74,7 @@ public sealed class CrdtMapReduceCoordinator : ICrdtMapReduceCoordinator
         var jobAlias = ResolveMapReduceJobAlias<TState, TInput, TAccumulate, TResult>();
         var resolvedTypeAlias = string.IsNullOrWhiteSpace(documentTypeAlias) ? typeof(TState).Name : documentTypeAlias;
         var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-        var scopeContext = serviceProvider.GetService<CrdtScopeContext>();
-        var wireScopeId = scopeContext != null &&
-                          !string.IsNullOrWhiteSpace(scopeContext.ScopeId) &&
-                          !string.Equals(scopeContext.ScopeId, scopeContext.HostReplicaId, StringComparison.Ordinal)
-            ? scopeContext.ScopeId
-            : null;
+        var wireScopeId = ScopeMeshResolver.GetWireScopeId(serviceProvider);
         var shardIdProvider = serviceProvider.GetRequiredService<IShardIdProvider>();
 
         var candidateDocuments = await ResolveCandidateMapReduceDocumentsAsync<TState>(
@@ -389,61 +385,19 @@ public sealed class CrdtMapReduceCoordinator : ICrdtMapReduceCoordinator
             var localAccumulators = new List<TAccumulate>(localDocumentBatch.Count);
             ICrdtSerializer? serializer = null;
             HashSet<string>? localExcludedReplicaSet = null;
-            var versionVectorManager = serviceProvider.GetService<IShardVersionVectorManager>();
-            var pullCoordinator = serviceProvider.GetService<ICrdtSnapshotPullCoordinator>();
-            IReadOnlyList<TrackedClusterPeerStateDto>? trackedPeersSnapshot = null;
-            Dictionary<string, bool>? localShardHydrationCache = null;
-
-            async ValueTask<bool> EnsureLocalShardHydratedAsync(string targetShardId)
-            {
-                if (string.IsNullOrWhiteSpace(targetShardId) ||
-                    string.Equals(targetShardId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal) ||
-                    versionVectorManager is null)
-                {
-                    return true;
-                }
-
-                localShardHydrationCache ??= new Dictionary<string, bool>(StringComparer.Ordinal);
-                if (localShardHydrationCache.TryGetValue(targetShardId, out var alreadyHydrated))
-                {
-                    return alreadyHydrated;
-                }
-
-                trackedPeersSnapshot ??= clusterStateTracker.GetTrackedPeerStates();
-                var isUnhydratedBehindPeers = IsLocalShardEmptyBehindTrackedPeers(
-                    targetShardId,
-                    replicaContext.ReplicaId,
-                    versionVectorManager,
-                    trackedPeersSnapshot) ||
-                    (pullCoordinator is not null && pullCoordinator.HasActivePullLease(targetShardId));
-
-                if (!isUnhydratedBehindPeers)
-                {
-                    localShardHydrationCache[targetShardId] = true;
-                    return true;
-                }
-
-                if (pullCoordinator is not null)
-                {
-                    await pullCoordinator.PullShardAsync(orchestrator, targetShardId, cancellationToken).ConfigureAwait(false);
-                    trackedPeersSnapshot = clusterStateTracker.GetTrackedPeerStates();
-                }
-
-                var hydratedNow = !IsLocalShardEmptyBehindTrackedPeers(
-                    targetShardId,
-                    replicaContext.ReplicaId,
-                    versionVectorManager,
-                    trackedPeersSnapshot);
-                localShardHydrationCache[targetShardId] = hydratedNow;
-                return hydratedNow;
-            }
+            var shardHydrator = new ShardOnDemandHydrator(
+                orchestrator,
+                replicaContext.ReplicaId,
+                serviceProvider.GetService<IShardVersionVectorManager>(),
+                clusterStateTracker,
+                serviceProvider.GetService<ICrdtSnapshotPullCoordinator>());
 
             for (var i = 0; i < localDocumentBatch.Count; i++)
             {
                 var localItem = localDocumentBatch[i];
                 var docId = localItem.DocumentId;
                 var shardId = localItem.ShardId;
-                var isShardHydrated = await EnsureLocalShardHydratedAsync(shardId).ConfigureAwait(false);
+                var isShardHydrated = await shardHydrator.EnsureLocalShardHydratedAsync(shardId, cancellationToken).ConfigureAwait(false);
 
                 if (!isShardHydrated && scope.RoutingMode != CrdtMapReduceRoutingMode.AllReplicas)
                 {
@@ -852,66 +806,6 @@ public sealed class CrdtMapReduceCoordinator : ICrdtMapReduceCoordinator
         return false;
     }
 
-    private static bool IsLocalShardEmptyBehindTrackedPeers(
-        string shardId,
-        string localReplicaId,
-        IShardVersionVectorManager versionVectorManager,
-        IReadOnlyList<TrackedClusterPeerStateDto> trackedPeers)
-    {
-        var localSnap = versionVectorManager.GetShardSnapshot(shardId);
-        if (localSnap.TryGetValue(shardId, out var localDvv) && !IsVersionVectorEmpty(localDvv))
-        {
-            return false;
-        }
-
-        for (var i = 0; i < trackedPeers.Count; i++)
-        {
-            var peer = trackedPeers[i];
-            if (string.IsNullOrWhiteSpace(peer.ReplicaId) ||
-                string.Equals(peer.ReplicaId, localReplicaId, StringComparison.Ordinal) ||
-                string.IsNullOrWhiteSpace(peer.ActiveNetworkPeerId) ||
-                peer.State is null ||
-                !peer.State.TryGetValue(shardId, out var peerDvv))
-            {
-                continue;
-            }
-
-            if (!IsVersionVectorEmpty(peerDvv))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsVersionVectorEmpty(DottedVersionVector dvv)
-    {
-        if (dvv.Versions is not null)
-        {
-            foreach (var v in dvv.Versions.Values)
-            {
-                if (v > 0)
-                {
-                    return false;
-                }
-            }
-        }
-
-        if (dvv.Dots is not null)
-        {
-            foreach (var dots in dvv.Dots.Values)
-            {
-                if (dots is { Count: > 0 })
-                {
-                    return false;
-                }
-            }
-        }
-
-        return true;
-    }
-
     private string ResolveMapReduceJobAlias<TState, TInput, TAccumulate, TResult>()
     {
         foreach (var executor in serviceProvider.GetServices<ICrdtMapReduceExecutor>())
@@ -1002,6 +896,49 @@ public sealed class CrdtMapReduceCoordinator : ICrdtMapReduceCoordinator
             return candidates;
         }
 
+        var shardCatalogIndex = concreteOrchestrator?.ShardCatalogIndex
+            ?? serviceProvider.GetService<IShardCatalogIndex>();
+
+        if (targetShardSet is not null && shardCatalogIndex is not null)
+        {
+            await shardCatalogIndex.EnsureSynchronizedAsync(orchestrator, cancellationToken).ConfigureAwait(false);
+            foreach (var targetShardId in targetShardSet)
+            {
+                foreach (var indexedKey in shardCatalogIndex.GetDocumentKeysForShard(targetShardId))
+                {
+                    CompositeDocumentKey.Split(indexedKey, out var parsedAlias, out var parsedDocId);
+                    CrdtRegistryEntry? regEntry = null;
+                    if (registryMap.TryGetValue(indexedKey, out regEntry) || registryMap.TryGetValue(parsedDocId, out regEntry))
+                    {
+                        if (regEntry is { IsDeleted: true })
+                        {
+                            continue;
+                        }
+                    }
+
+                    var resolvedAlias = regEntry?.TypeAlias ?? parsedAlias;
+                    if (!string.Equals(resolvedAlias, documentTypeAlias, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    var docId = regEntry?.DocumentId ?? parsedDocId;
+                    if (string.IsNullOrWhiteSpace(docId) || !seenDocIds.Add(docId))
+                    {
+                        continue;
+                    }
+
+                    var liveDoc = concreteOrchestrator is not null
+                        ? concreteOrchestrator.TryGetLocalDocumentFast<TState>(docId, documentTypeAlias)
+                        : orchestrator.TryGetLocalDocument<TState>(docId);
+
+                    candidates.Add(new CandidateMapReduceDocument<TState>(docId, targetShardId, liveDoc));
+                }
+            }
+
+            return candidates;
+        }
+
         foreach (var kvp in registryMap)
         {
             var entry = kvp.Value;
@@ -1036,52 +973,24 @@ public sealed class CrdtMapReduceCoordinator : ICrdtMapReduceCoordinator
             }
         }
 
-        if (concreteOrchestrator is not null)
+        foreach (var activeDoc in orchestrator.EnumerateActiveDocuments(includeRegistry: false))
         {
-            foreach (var activeDoc in concreteOrchestrator.EnumerateActiveDocuments())
+            if (!string.Equals(activeDoc.TypeAlias, documentTypeAlias, StringComparison.Ordinal))
             {
-                if (!string.Equals(activeDoc.TypeAlias, documentTypeAlias, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (!seenDocIds.Add(activeDoc.DocumentId))
-                {
-                    continue;
-                }
-
-                if (targetShardSet is null || targetShardSet.Contains(activeDoc.ShardId))
-                {
-                    candidates.Add(new CandidateMapReduceDocument<TState>(
-                        activeDoc.DocumentId,
-                        activeDoc.ShardId,
-                        activeDoc as IDistributedCrdtDocument<TState>));
-                }
+                continue;
             }
-        }
-        else
-        {
-            var activeDocs = orchestrator.GetActiveDocuments();
-            for (int i = 0; i < activeDocs.Count; i++)
+
+            if (!seenDocIds.Add(activeDoc.DocumentId))
             {
-                var activeDoc = activeDocs[i];
-                if (!string.Equals(activeDoc.TypeAlias, documentTypeAlias, StringComparison.Ordinal))
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                if (!seenDocIds.Add(activeDoc.DocumentId))
-                {
-                    continue;
-                }
-
-                if (targetShardSet is null || targetShardSet.Contains(activeDoc.ShardId))
-                {
-                    candidates.Add(new CandidateMapReduceDocument<TState>(
-                        activeDoc.DocumentId,
-                        activeDoc.ShardId,
-                        activeDoc as IDistributedCrdtDocument<TState>));
-                }
+            if (targetShardSet is null || targetShardSet.Contains(activeDoc.ShardId))
+            {
+                candidates.Add(new CandidateMapReduceDocument<TState>(
+                    activeDoc.DocumentId,
+                    activeDoc.ShardId,
+                    activeDoc as IDistributedCrdtDocument<TState>));
             }
         }
 

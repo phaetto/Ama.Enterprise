@@ -223,8 +223,8 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
                     continue;
                 }
 
-                var logicalScopeId = !string.IsNullOrWhiteSpace(scope.ScopeId) ? scope.ScopeId : scope.ReplicaId;
-                if (!await CanSyncScopeWithPeerAsync(scope, logicalScopeId, peerIdStr, eventMeshId, cancellationToken).ConfigureAwait(false))
+                var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(scope);
+                if (!await ScopeMeshResolver.CanCommunicateScopeWithPeerAsync(scope.ServiceProvider, logicalScopeId, peerIdStr, eventMeshId, "CrdtSync", cancellationToken).ConfigureAwait(false))
                 {
                     continue;
                 }
@@ -341,24 +341,7 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
 
     private void StartDetachedStabilizedDataSync(int delayMs, CancellationTokenSource cts)
     {
-        var restoreFlow = false;
-        try
-        {
-            if (!ExecutionContext.IsFlowSuppressed())
-            {
-                ExecutionContext.SuppressFlow();
-                restoreFlow = true;
-            }
-
-            _ = ExecuteStabilizedDataSyncAsync(delayMs, cts);
-        }
-        finally
-        {
-            if (restoreFlow)
-            {
-                ExecutionContext.RestoreFlow();
-            }
-        }
+        DetachedTaskRunner.FireAndForget(() => ExecuteStabilizedDataSyncAsync(delayMs, cts));
     }
 
     private async Task ExecuteStabilizedDataSyncAsync(int delayMs, CancellationTokenSource currentCts)
@@ -392,13 +375,13 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
             for (int s = 0; s < scopes.Count; s++)
             {
                 var scope = scopes[s];
-                var logicalScopeId = !string.IsNullOrWhiteSpace(scope.ScopeId) ? scope.ScopeId : scope.ReplicaId;
+                var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(scope);
                 var expectedPeersToSync = new List<PendingStabilizationPeer>(drainedPeers.Count);
 
                 for (int i = 0; i < drainedPeers.Count; i++)
                 {
                     var candidatePeer = drainedPeers[i];
-                    if (await CanSyncScopeWithPeerAsync(scope, logicalScopeId, candidatePeer.PeerId.Value.ToString(), meshId, currentCts.Token).ConfigureAwait(false))
+                    if (await ScopeMeshResolver.CanCommunicateScopeWithPeerAsync(scope.ServiceProvider, logicalScopeId, candidatePeer.PeerId.Value.ToString(), meshId, "CrdtSync", currentCts.Token).ConfigureAwait(false))
                     {
                         expectedPeersToSync.Add(candidatePeer);
                     }
@@ -569,22 +552,5 @@ public sealed class CrdtTopologyObserver : IPeerTopologyObserver, IDisposable
         }
 
         return matching;
-    }
-
-    private static async ValueTask<bool> CanSyncScopeWithPeerAsync(
-        IDistributedCrdtScope scope,
-        string logicalScopeId,
-        string peerNetworkId,
-        string meshId,
-        CancellationToken cancellationToken)
-    {
-        var topologyProvider = scope.ServiceProvider.GetRequiredService<IScopeTopologyProvider>();
-        var ctx = new ScopeAccessContext(logicalScopeId, peerNetworkId, meshId, "CrdtSync");
-        if (await topologyProvider.CanReplicateScopeToPeerAsync(ctx, cancellationToken).ConfigureAwait(false))
-        {
-            return true;
-        }
-
-        return await topologyProvider.CanAcceptScopeFromPeerAsync(ctx, cancellationToken).ConfigureAwait(false);
     }
 }

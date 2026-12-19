@@ -15,7 +15,7 @@ using Ama.Enterprise.CRDT.Distributed.Models;
 /// <typeparam name="TState">The CRDT state model type.</typeparam>
 public sealed class UnpackedDocumentBuffer<TState> : ICrdtDocumentBuffer<TState> where TState : class, new()
 {
-    private readonly object bufferSyncRoot = new();
+    private readonly Lock bufferSyncRoot = new();
     private readonly ICrdtSerializer serializer;
     private CrdtDocument<TState> document;
     private int pinCount;
@@ -43,13 +43,13 @@ public sealed class UnpackedDocumentBuffer<TState> : ICrdtDocumentBuffer<TState>
     /// <inheritdoc />
     public void EnterLock()
     {
-        Monitor.Enter(bufferSyncRoot);
+        bufferSyncRoot.Enter();
     }
 
     /// <inheritdoc />
     public void ExitLock()
     {
-        Monitor.Exit(bufferSyncRoot);
+        bufferSyncRoot.Exit();
     }
 
     /// <inheritdoc />

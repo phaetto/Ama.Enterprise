@@ -3,16 +3,14 @@ namespace Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
-using System.Linq;
 using System.Runtime;
 using System.Threading;
 using System.Threading.Tasks;
 using Ama.CRDT.Models;
-using Ama.CRDT.Services.Versioning;
+using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
-using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -27,7 +25,6 @@ public sealed class CrdtMaintenanceService : BackgroundService
     private readonly DistributedCrdtScopeManager scopeManager;
     private readonly IOptions<DistributedCrdtOptions> options;
     private readonly ILogger<CrdtMaintenanceService> logger;
-    private readonly CrdtTrimCoordinator trimCoordinator;
 
     private readonly Meter meter;
     private readonly Counter<long> maintenanceCyclesCounter;
@@ -47,7 +44,7 @@ public sealed class CrdtMaintenanceService : BackgroundService
         this.scopeManager = scopeManager ?? throw new ArgumentNullException(nameof(scopeManager));
         this.options = options ?? throw new ArgumentNullException(nameof(options));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        this.trimCoordinator = trimCoordinator ?? new CrdtTrimCoordinator();
+        _ = trimCoordinator;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.CRDT.Distributed.CrdtMaintenanceService") ?? new Meter("Ama.Enterprise.CRDT.Distributed.CrdtMaintenanceService");
         this.maintenanceCyclesCounter = this.meter.CreateCounter<long>("crdt.maintenance.cycles", "cycles", "Total background maintenance cycles executed");
@@ -106,8 +103,8 @@ public sealed class CrdtMaintenanceService : BackgroundService
                 try
                 {
                     var versionVectorManager = scope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
-                    var topologyProvider = scope.ServiceProvider.GetRequiredService<IScopeTopologyProvider>();
-                    
+                    var journalTrimService = scope.ServiceProvider.GetRequiredService<ICrdtJournalTrimService>();
+
                     var tag = new KeyValuePair<string, object?>("replica_id", scope.ReplicaId);
                     maintenanceCyclesCounter.Add(1, tag);
 
@@ -132,8 +129,7 @@ public sealed class CrdtMaintenanceService : BackgroundService
 
                     var safelyPersistedMap = versionVectorManager.GetFullSnapshot();
 
-                    var isMemoryStorage = scope.Storage is MemoryCrdtStorage
-                        || (scope.Storage is BufferedDistributedCrdtStorageDecorator decorator && decorator.InnerStorage is MemoryCrdtStorage);
+                    var isMemoryStorage = scope.Storage.IsPureMemoryStorage();
                     if (!isMemoryStorage)
                     {
                         await EnsureActiveDocumentShardsCheckpointedAndPresentAsync(scope.Storage, scope.Orchestrator, safelyPersistedMap, stoppingToken).ConfigureAwait(false);
@@ -144,138 +140,14 @@ public sealed class CrdtMaintenanceService : BackgroundService
                         CrdtCheckpointService.MergeRegistryVersionVector(scope.Orchestrator.Registry, safelyPersistedMap);
                     }
 
-                    var trackedPeerStates = scope.ClusterTracker.GetTrackedPeerStates();
-                    var distributionManager = scope.ServiceProvider.GetRequiredService<IShardDistributionManager>();
-                    var shardingEnabled = options.Value.EnableSharding;
-                    var logicalScopeId = !string.IsNullOrWhiteSpace(scope.ScopeId) ? scope.ScopeId : scope.ReplicaId;
-                    List<TrackedClusterPeerStateDto>? eligibleGmvvPeers = null;
+                    var trimResult = await journalTrimService.TrimForMaintenanceAsync(
+                        safelyPersistedMap,
+                        scope.Orchestrator.Registry?.ShardId,
+                        stoppingToken).ConfigureAwait(false);
 
-                    if (trackedPeerStates.Count > 0)
+                    if (trimResult.TrimmedShardCount > 0)
                     {
-                        eligibleGmvvPeers = new List<TrackedClusterPeerStateDto>(trackedPeerStates.Count);
-                        for (int p = 0; p < trackedPeerStates.Count; p++)
-                        {
-                            var trackedPeer = trackedPeerStates[p];
-                            if (!string.IsNullOrWhiteSpace(trackedPeer.ActiveNetworkPeerId))
-                            {
-                                var isExpected = await topologyProvider.CanReplicateScopeToPeerAsync(
-                                    new ScopeAccessContext(logicalScopeId, trackedPeer.ActiveNetworkPeerId, null, "GMVV"),
-                                    stoppingToken).ConfigureAwait(false);
-
-                                if (!isExpected)
-                                {
-                                    continue;
-                                }
-                            }
-
-                            eligibleGmvvPeers.Add(trackedPeer);
-                        }
-                    }
-
-                    var softThreshold = options.Value.JournalSoftTrimThreshold;
-                    var hardThreshold = options.Value.JournalHardTrimThreshold;
-
-                    long totalScopeJournalCount = 0;
-                    var shardJournalCounts = new Dictionary<string, long>(safelyPersistedMap.Count, StringComparer.Ordinal);
-
-                    if (softThreshold > 0 || hardThreshold > 0)
-                    {
-                        foreach (var shardKvp in safelyPersistedMap)
-                        {
-                            var count = await scope.Storage.GetJournalCountAsync(shardKvp.Key, stoppingToken).ConfigureAwait(false);
-                            shardJournalCounts[shardKvp.Key] = count;
-                            totalScopeJournalCount += count;
-                        }
-                    }
-
-                    var scopeThresholdExceeded = (softThreshold > 0 && totalScopeJournalCount >= softThreshold) ||
-                                                 (hardThreshold > 0 && totalScopeJournalCount >= hardThreshold);
-
-                    foreach (var shardKvp in safelyPersistedMap)
-                    {
-                        var shardId = shardKvp.Key;
-                        var shardDvv = shardKvp.Value;
-                        shardJournalCounts.TryGetValue(shardId, out var journalCount);
-
-                        bool trimThresholdExceeded = (softThreshold > 0 && journalCount >= softThreshold) ||
-                                                     (hardThreshold > 0 && journalCount >= hardThreshold) ||
-                                                     (scopeThresholdExceeded && journalCount > 0);
-
-                        if (trimThresholdExceeded)
-                        {
-                            // Force a journal trim up to the local logical bounds, intentionally dropping lagging peers to fallback snapshots
-                            if (shardDvv.Versions.Count > 0)
-                            {
-                                await trimCoordinator.WaitAsync(stoppingToken).ConfigureAwait(false);
-                                try
-                                {
-                                    await scope.Storage.TrimAsync(shardId, shardDvv.Versions.ToDictionary(k => k.Key, k => k.Value), stoppingToken).ConfigureAwait(false);
-                                    trimmedJournalsCounter.Add(1, tag);
-                                    
-                                    var exceededThreshold = (softThreshold > 0 && totalScopeJournalCount >= softThreshold) ? softThreshold : hardThreshold;
-                                    logger.LogWarning("[{ReplicaId}] Journal size (Shard: {Count}, Total: {TotalCount}) for shard '{ShardId}' exceeded threshold ({Threshold}). Forced an aggressive journal trim up to the local logical bounds.", scope.ReplicaId, journalCount, totalScopeJournalCount, shardId, exceededThreshold);
-                                }
-                                finally
-                                {
-                                    trimCoordinator.Release();
-                                }
-                            }
-                        }
-                        else
-                        {
-                            var validClusterStates = new List<DottedVersionVector> { shardDvv };
-
-                            if (eligibleGmvvPeers is { Count: > 0 })
-                            {
-                                var isRegistryShard = scope.Orchestrator.Registry != null &&
-                                    string.Equals(shardId, scope.Orchestrator.Registry.ShardId, StringComparison.Ordinal);
-                                IReadOnlyList<string>? shardTargetReplicas = null;
-
-                                if (shardingEnabled && !isRegistryShard)
-                                {
-                                    shardTargetReplicas = await distributionManager.GetTargetNodesForShardAsync(shardId, stoppingToken).ConfigureAwait(false);
-                                }
-
-                                for (int p = 0; p < eligibleGmvvPeers.Count; p++)
-                                {
-                                    var peer = eligibleGmvvPeers[p];
-
-                                    // In sharded clusters, only replicas assigned to this shard (or temporarily offline replicas
-                                    // that actually hold state for this shard) participate in this shard's GMVV calculation.
-                                    if (shardTargetReplicas != null &&
-                                        !shardTargetReplicas.Contains(peer.ReplicaId, StringComparer.Ordinal) &&
-                                        (!string.IsNullOrWhiteSpace(peer.ActiveNetworkPeerId) || !peer.State.ContainsKey(shardId)))
-                                    {
-                                        continue;
-                                    }
-
-                                    validClusterStates.Add(peer.State.TryGetValue(shardId, out var pd) ? pd : new DottedVersionVector());
-                                }
-                            }
-
-                            // Only trim via GMVV when at least one tracked peer participated; in an isolated 1-node cluster with zero known peers,
-                            // wait until peers connect or JournalSoftTrimThreshold / JournalHardTrimThreshold triggers so late joiners do not lose delta ops.
-                            if (validClusterStates.Count > 1)
-                            {
-                                var syncService = scope.ServiceProvider.GetRequiredService<IVersionVectorSyncService>();
-                                var gmvv = syncService.CalculateGlobalMinimumVersionVector(validClusterStates);
-
-                                if (gmvv.Count > 0)
-                                {
-                                    await trimCoordinator.WaitAsync(stoppingToken).ConfigureAwait(false);
-                                    try
-                                    {
-                                        await scope.Storage.TrimAsync(shardId, gmvv.ToDictionary(k => k.Key, k => k.Value), stoppingToken).ConfigureAwait(false);
-                                        trimmedJournalsCounter.Add(1, tag);
-                                        logger.LogTrace("[{ReplicaId}] Executed background journal trim for shard '{ShardId}' matching Global Minimum Version Vector bounds across expected topology peers.", scope.ReplicaId, shardId);
-                                    }
-                                    finally
-                                    {
-                                        trimCoordinator.Release();
-                                    }
-                                }
-                            }
-                        }
+                        trimmedJournalsCounter.Add(trimResult.TrimmedShardCount, tag);
                     }
                 }
                 catch (Exception ex)

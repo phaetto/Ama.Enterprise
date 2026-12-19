@@ -24,7 +24,7 @@ public sealed class MemoryCrdtStorage : IDistributedCrdtStorage, IDisposable
     private readonly Dictionary<string, ShardVersionVectorMap> globalVersionVectors = new();
     private readonly Dictionary<string, byte[]> serializedDocuments = new();
     private readonly Dictionary<string, HashSet<string>> storageKeysByDocumentId = new(StringComparer.Ordinal);
-    private readonly object syncRoot = new();
+    private readonly Lock syncRoot = new();
 
     private readonly ICrdtSerializer serializer;
     private readonly Meter meter;
@@ -444,7 +444,7 @@ public sealed class MemoryCrdtStorage : IDistributedCrdtStorage, IDisposable
         if (string.IsNullOrWhiteSpace(documentId)) return Task.CompletedTask;
 
         var key = $"{shardId}_{documentId}";
-        var rawDocId = ExtractRawDocumentId(documentId);
+        var rawDocId = CompositeDocumentKey.ExtractRawDocumentId(documentId);
         lock (syncRoot)
         {
             if (!string.IsNullOrWhiteSpace(shardId))
@@ -513,7 +513,7 @@ public sealed class MemoryCrdtStorage : IDistributedCrdtStorage, IDisposable
 
         keySet.Add(storageKey);
 
-        var rawDocId = ExtractRawDocumentId(documentId);
+        var rawDocId = CompositeDocumentKey.ExtractRawDocumentId(documentId);
         if (!string.Equals(rawDocId, documentId, StringComparison.Ordinal))
         {
             if (!storageKeysByDocumentId.TryGetValue(rawDocId, out var rawKeySet))
@@ -563,13 +563,5 @@ public sealed class MemoryCrdtStorage : IDistributedCrdtStorage, IDisposable
 
         bytes = null;
         return false;
-    }
-
-    private static string ExtractRawDocumentId(string documentId)
-    {
-        var colonIndex = documentId.IndexOf(':', StringComparison.Ordinal);
-        return colonIndex >= 0 && colonIndex < documentId.Length - 1
-            ? documentId[(colonIndex + 1)..]
-            : documentId;
     }
 }
