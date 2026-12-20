@@ -1557,6 +1557,11 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
 
     private void NotifyPromotedShardsForPull(IEnumerable<string> shardIds)
     {
+        if (!options.EnableSharding)
+        {
+            return;
+        }
+
         EnsureServicesResolved();
         if (cachedPullCoordinator == null)
         {

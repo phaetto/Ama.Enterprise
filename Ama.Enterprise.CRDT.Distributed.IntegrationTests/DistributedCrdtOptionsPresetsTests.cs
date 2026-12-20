@@ -442,7 +442,8 @@ public sealed class DistributedCrdtOptionsPresetsTests
         services.AddDistributedCrdtReplica("replica-unified-pipeline");
 
         using var provider = services.BuildServiceProvider();
-        using var scope = provider.CreateScope();
+        var crdtScopeFactory = provider.GetRequiredService<Ama.CRDT.Services.ICrdtScopeFactory>();
+        using var scope = crdtScopeFactory.CreateScope("replica-unified-pipeline");
 
         var pipeline = scope.ServiceProvider.GetRequiredService<IDocumentCommandPipeline>();
         var orchestrator = scope.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>() as CrdtDocumentOrchestrator;

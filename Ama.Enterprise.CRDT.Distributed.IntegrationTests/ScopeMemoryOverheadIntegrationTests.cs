@@ -639,11 +639,9 @@ public sealed class ScopeMemoryOverheadIntegrationTests
                     var bufferObj = docBufferField!.GetValue(activeDoc);
                     bufferObj.ShouldNotBeNull();
 
-                    var rentedFieldName = mode == CrdtDocumentResidencyMode.PackedMetadata ? "rentedMetadataBuffer" : "rentedDocumentBuffer";
-                    var lengthFieldName = mode == CrdtDocumentResidencyMode.PackedMetadata ? "metadataLength" : "documentLength";
-
-                    var rentedField = bufferObj!.GetType().GetField(rentedFieldName, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-                    var lenField = bufferObj.GetType().GetField(lengthFieldName, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    var baseBufferType = typeof(Ama.Enterprise.CRDT.Distributed.Services.Documents.Buffers.LruPooledDocumentBufferBase<DistributedMemoryTestModel>);
+                    var rentedField = baseBufferType.GetField("rentedBuffer", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    var lenField = baseBufferType.GetField("bufferLength", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
 
                     rentedField.ShouldNotBeNull();
                     lenField.ShouldNotBeNull();
@@ -651,7 +649,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
                     rentedField!.GetValue(bufferObj).ShouldNotBeNull();
                     ((int)lenField!.GetValue(bufferObj)!).ShouldBeGreaterThan(0);
 
-                    docBufferRefs.Add((bufferObj, rentedField, lenField));
+                    docBufferRefs.Add((bufferObj!, rentedField, lenField));
                 }
             }
 

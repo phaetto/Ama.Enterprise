@@ -11,6 +11,7 @@ using Ama.CRDT.Attributes;
 using Ama.CRDT.Extensions;
 using Ama.CRDT.Models;
 using Ama.CRDT.Models.Aot;
+using Ama.CRDT.Models.Intents;
 using Ama.CRDT.Services.Providers;
 using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.CRDT.Distributed.Extensions;
@@ -26,7 +27,18 @@ using Moq;
 using Shouldly;
 using Xunit;
 
-public sealed partial class ShardCatalogIndexAndHotPathTests
+[CrdtAotType(typeof(ShardCatalogIndexAndHotPathTests.IndexedItemState))]
+public sealed partial class ShardCatalogTestCrdtAotContext : CrdtAotContext
+{
+}
+
+[JsonSerializable(typeof(ShardCatalogIndexAndHotPathTests.IndexedItemState))]
+[JsonSerializable(typeof(CrdtDocument<ShardCatalogIndexAndHotPathTests.IndexedItemState>))]
+public sealed partial class ShardCatalogTestJsonContext : JsonSerializerContext
+{
+}
+
+public sealed class ShardCatalogIndexAndHotPathTests
 {
     public sealed class IndexedItemState : IEquatable<IndexedItemState>
     {
@@ -48,17 +60,6 @@ public sealed partial class ShardCatalogIndexAndHotPathTests
         public override bool Equals(object? obj) => Equals(obj as IndexedItemState);
 
         public override int GetHashCode() => HashCode.Combine(Id, Label);
-    }
-
-    [CrdtAotType(typeof(IndexedItemState))]
-    internal sealed partial class ShardCatalogTestCrdtAotContext : CrdtAotContext
-    {
-    }
-
-    [JsonSerializable(typeof(IndexedItemState))]
-    [JsonSerializable(typeof(CrdtDocument<IndexedItemState>))]
-    internal sealed partial class ShardCatalogTestJsonContext : JsonSerializerContext
-    {
     }
 
     [Fact]
@@ -112,16 +113,19 @@ public sealed partial class ShardCatalogIndexAndHotPathTests
 
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddCrdtAotContext<ShardCatalogTestCrdtAotContext>();
-        services.AddCrdtSystemTextJsonSerializer(ShardCatalogTestJsonContext.Default);
-        services.AddDistributedCrdt(options =>
+        services.AddDistributedCrdtCore(options =>
         {
             options.UseDevelopment();
             options.EnableSharding = false;
+            options.EnableGracefulShutdown = false;
         });
-        services.AddDistributedCrdtReplica("node-indexed");
-        services.AddDistributedCrdtDocument<IndexedItemState>("indexed-item");
+        services.AddCrdt()
+            .AddCrdtAotContext(new ShardCatalogTestCrdtAotContext())
+            .AddCrdtJsonTypeInfoResolver(ShardCatalogTestJsonContext.Default)
+            .AddCrdtSerializableType<IndexedItemState>("indexed-item");
+        services.AddDistributedDocumentType<IndexedItemState>("indexed-item");
         services.AddScoped<IShardIdProvider>(_ => shardProvider);
+        services.AddDistributedCrdtReplica("node-indexed");
         services.AddSingleton(mockDirectSender.Object);
 
         await using var provider = services.BuildServiceProvider();
@@ -134,7 +138,7 @@ public sealed partial class ShardCatalogIndexAndHotPathTests
         try
         {
             var scopeManager = provider.GetRequiredService<DistributedCrdtScopeManager>();
-            var scope = await scopeManager.GetOrCreateScopeAsync("node-indexed", CancellationToken.None);
+            var scope = await scopeManager.GetOrCreateScopeAsync("node-indexed", cancellationToken: CancellationToken.None);
             var orchestrator = scope.Orchestrator;
             var shardCatalogIndex = scope.ServiceProvider.GetRequiredService<IShardCatalogIndex>();
 
@@ -143,9 +147,11 @@ public sealed partial class ShardCatalogIndexAndHotPathTests
                 for (int i = 0; i < docsPerShard; i++)
                 {
                     var docId = $"shard-{shardIdx:D2}-doc-{i:D3}";
-                    await orchestrator.ApplyOperationAsync<IndexedItemState>(
+                    await orchestrator.CreateDocumentAsync(docId, "indexed-item", CancellationToken.None);
+                    await orchestrator.ApplyIntentAsync<IndexedItemState>(
                         docId,
-                        b => b.Set(x => x.Label, $"Label-{docId}"),
+                        new SetIntent($"Label-{docId}"),
+                        nameof(IndexedItemState.Label),
                         CancellationToken.None);
                 }
             }
@@ -174,7 +180,7 @@ public sealed partial class ShardCatalogIndexAndHotPathTests
                 CorrelationId = Guid.NewGuid(),
                 RequesterReplicaId = "remote-requester",
                 ShardId = targetShardId,
-                PageSize = 50,
+                MaxDocuments = 50,
                 MaxPayloadBytes = 4 * 1024 * 1024
             };
 
@@ -196,16 +202,19 @@ public sealed partial class ShardCatalogIndexAndHotPathTests
 
             sentPayloads.TryDequeue(out var responseWrapperBytes).ShouldBeTrue();
             var responseWrapper = serializer.DeserializeFromBytes<CrdtMessageWrapper>(responseWrapperBytes!);
+            responseWrapper.ShouldNotBeNull();
             responseWrapper.MessageType.ShouldBe("CrdtSnapshotPullRes");
 
             var pullRes = serializer.DeserializeFromBytes<CrdtSnapshotPullResponseDto>(responseWrapper.Payload!);
+            pullRes.ShouldNotBeNull();
             pullRes.Status.ShouldBe(CrdtSnapshotPullStatus.Ok);
             pullRes.Documents.Count.ShouldBe(docsPerShard);
+            pullRes.ShardDocumentIds.ShouldNotBeNull();
             pullRes.ShardDocumentIds.Count.ShouldBe(docsPerShard);
 
             // Deleting a document should remove it immediately from the secondary shard index
             var deletedDocId = "shard-07-doc-000";
-            await orchestrator.DeleteDocumentAsync<IndexedItemState>(deletedDocId, CancellationToken.None);
+            await orchestrator.DeleteDocumentAsync(deletedDocId, "indexed-item", CancellationToken.None);
             await orchestrator.FlushAsync(CancellationToken.None);
 
             shardCatalogIndex.GetDocumentKeysForShard(targetShardId).Count.ShouldBe(docsPerShard - 1);
@@ -234,15 +243,13 @@ public sealed partial class ShardCatalogIndexAndHotPathTests
 
         public void ResetCount() => Interlocked.Exchange(ref callCount, 0);
 
-        public string GetShardId<T>(string documentId)
+        public string GetShardId<T>(CrdtDocument<T> document) where T : class
         {
-            ArgumentException.ThrowIfNullOrWhiteSpace(documentId);
-            Interlocked.Increment(ref callCount);
-            return ExtractShardId(documentId);
-        }
+            if (document.Data is CrdtRegistryState)
+            {
+                return Constants.SystemRegistryDocumentId;
+            }
 
-        public string GetShardId<T>(CrdtDocument<T> document)
-        {
             Interlocked.Increment(ref callCount);
             if (document.Data is IndexedItemState item && !string.IsNullOrWhiteSpace(item.Id))
             {
@@ -250,6 +257,24 @@ public sealed partial class ShardCatalogIndexAndHotPathTests
             }
 
             return "shard-00";
+        }
+
+        public string GetShardId<T>(IComparable documentId) where T : class
+            => GetShardId(documentId, typeof(T));
+
+        public string GetShardId(IComparable documentId, Type documentType)
+        {
+            ArgumentNullException.ThrowIfNull(documentId);
+
+            var idString = documentId.ToString() ?? string.Empty;
+            if (documentType == typeof(CrdtRegistryState) ||
+                string.Equals(idString, Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
+            {
+                return Constants.SystemRegistryDocumentId;
+            }
+
+            Interlocked.Increment(ref callCount);
+            return ExtractShardId(idString);
         }
 
         private string ExtractShardId(string documentId)

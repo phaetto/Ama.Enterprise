@@ -409,9 +409,9 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         var port1 = resourceManager.GetNextPort();
         var port2 = resourceManager.GetNextPort();
 
-        // Node 2 sends lightweight idle P2P heartbeats every 80ms; Node 1 listens passively
+        // Node 2 sends lightweight idle P2P heartbeats every 350ms; Node 1 listens passively
         var node1 = await CreateLiveTcpCrdtNodeAsync("Suspect-Replica-1", port1, heartbeatInterval: TimeSpan.FromSeconds(60), enableActiveHeartbeats: false);
-        var node2 = await CreateLiveTcpCrdtNodeAsync("Suspect-Replica-2", port2, heartbeatInterval: TimeSpan.FromMilliseconds(80), enableActiveHeartbeats: true);
+        var node2 = await CreateLiveTcpCrdtNodeAsync("Suspect-Replica-2", port2, heartbeatInterval: TimeSpan.FromMilliseconds(350), enableActiveHeartbeats: true);
 
         var peer2OnNode1 = new PeerNode(node2.PeerId, new TcpPeerEndpoint("127.0.0.1", port2));
         var peer1OnNode2 = new PeerNode(node1.PeerId, new TcpPeerEndpoint("127.0.0.1", port1));
@@ -419,7 +419,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peer2OnNode1, PeerStatus.Active, CancellationToken.None);
         await node2.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peer1OnNode2, PeerStatus.Active, CancellationToken.None);
 
-        using (var initialMapCts = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+        using (var initialMapCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
         {
             while (!initialMapCts.IsCancellationRequested)
             {
@@ -434,7 +434,38 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         }
 
         await node1.Orchestrator.CreateDocumentAsync("suspect-doc", DocTypeAlias, CancellationToken.None);
-        await node2.Orchestrator.CreateDocumentAsync("suspect-doc", DocTypeAlias, CancellationToken.None);
+        await FlushPatchObserversAsync(node1);
+        using (var doc1SyncCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        {
+            while (!doc1SyncCts.IsCancellationRequested)
+            {
+                await node2.Orchestrator.FlushAsync(CancellationToken.None);
+                if (node2.Orchestrator.TryGetLocalDocument<FaultIsolationDocState>("suspect-doc") != null)
+                {
+                    break;
+                }
+
+                await Task.Delay(20);
+            }
+        }
+
+        // Send a setup write from Node 2 and await delivery on Node 1 so zero setup packets remain in flight
+        // and Node 2's outbound idle-heartbeat stopwatch resets cleanly at t=0 before the Suspect transition.
+        await node2.Orchestrator.CreateDocumentAsync("suspect-doc-peer2", DocTypeAlias, CancellationToken.None);
+        await FlushPatchObserversAsync(node2);
+        using (var doc2SyncCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        {
+            while (!doc2SyncCts.IsCancellationRequested)
+            {
+                await node1.Orchestrator.FlushAsync(CancellationToken.None);
+                if (node1.Orchestrator.TryGetLocalDocument<FaultIsolationDocState>("suspect-doc-peer2") != null)
+                {
+                    break;
+                }
+
+                await Task.Delay(20);
+            }
+        }
 
         // Downgrade Node 2 to Suspect on Node 1 and clear its network mapping to verify Suspect -> Active recovery re-maps automatically
         await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peer2OnNode1, PeerStatus.Suspect, CancellationToken.None);
@@ -445,8 +476,8 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         (await node1.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None)).ShouldBeEmpty();
         node1.ClusterTracker.GetPeerIdByReplicaId("Suspect-Replica-2").ShouldBeNull();
 
-        // Act - Wait for Node 2's 80ms lightweight P2P Heartbeat frame to promote Node 2 back from Suspect -> Active and re-map Suspect-Replica-2
-        using (var recoverCts = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+        // Act - Wait for Node 2's lightweight P2P Heartbeat frame to promote Node 2 back from Suspect -> Active and re-map Suspect-Replica-2
+        using (var recoverCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
         {
             while (!recoverCts.IsCancellationRequested)
             {

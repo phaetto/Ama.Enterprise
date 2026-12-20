@@ -47,7 +47,7 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
     }
 
     private readonly IServiceProvider serviceProvider;
-    private readonly IP2pAlgorithm p2pAlgorithm;
+    private readonly IP2pAlgorithm? p2pAlgorithm;
     private readonly ReplicaContext replicaContext;
     private readonly ICrdtSerializer serializer;
     private readonly ILogger<CrdtPatchBroadcaster> logger;
@@ -67,18 +67,18 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
 
     public CrdtPatchBroadcaster(
         IServiceProvider serviceProvider,
-        IP2pAlgorithm p2pAlgorithm,
         ReplicaContext replicaContext,
         ICrdtSerializer serializer,
         ILogger<CrdtPatchBroadcaster> logger,
+        IP2pAlgorithm? p2pAlgorithm = null,
         IMeterFactory? meterFactory = null,
         IOptions<DistributedCrdtOptions>? options = null)
     {
         this.serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
-        this.p2pAlgorithm = p2pAlgorithm ?? throw new ArgumentNullException(nameof(p2pAlgorithm));
         this.replicaContext = replicaContext ?? throw new ArgumentNullException(nameof(replicaContext));
         this.serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        this.p2pAlgorithm = p2pAlgorithm;
         this.perPeerSendTimeoutMs = options?.Value.RpcTimeoutMilliseconds is > 0 ? options.Value.RpcTimeoutMilliseconds : 5_000;
 
         this.broadcastChannel = Channel.CreateUnbounded<OutboundPatchItem>(new UnboundedChannelOptions
@@ -260,7 +260,7 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
             broadcastBytesCounter.Add(finalBytes.Length, new KeyValuePair<string, object?>("document_id", documentId));
 
             var sentViaDirect = await TryDispatchToScopeAuthorizedPeersAsync(logicalScopeId, finalBytes, disposeCts.Token).ConfigureAwait(false);
-            if (!sentViaDirect)
+            if (!sentViaDirect && p2pAlgorithm is not null)
             {
                 await p2pAlgorithm.BroadcastAsync(finalBytes, disposeCts.Token).ConfigureAwait(false);
             }

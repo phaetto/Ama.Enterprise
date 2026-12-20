@@ -516,7 +516,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
     {
         try
         {
-            var consecutiveBacklogDeferrals = 0;
+            long backlogDeferralStartedAtTicks = 0;
 
             while (!cancellationToken.IsCancellationRequested && Volatile.Read(ref disposed) == 0)
             {
@@ -525,16 +525,34 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                     break;
                 }
 
-                if (HasHeavyInboundNetworkBacklog() && consecutiveBacklogDeferrals < 4)
+                if (HasInboundNetworkBacklog())
                 {
-                    consecutiveBacklogDeferrals++;
-                    Interlocked.Exchange(ref evaluationRequested, 1);
-                    var retryDelayMs = Math.Max(1, Math.Min(options.RpcRetryDelayMilliseconds > 0 ? options.RpcRetryDelayMilliseconds : options.SnapshotPullTimeoutMilliseconds, 50));
-                    await Task.Delay(TimeSpan.FromMilliseconds(retryDelayMs), cancellationToken).ConfigureAwait(false);
-                    continue;
-                }
+                    var nowTicks = Environment.TickCount64;
+                    if (backlogDeferralStartedAtTicks == 0)
+                    {
+                        backlogDeferralStartedAtTicks = nowTicks;
+                    }
 
-                consecutiveBacklogDeferrals = 0;
+                    var fallbackDelayMs = options.RpcRetryDelayMilliseconds > 0
+                        ? options.RpcRetryDelayMilliseconds
+                        : options.SnapshotPullTimeoutMilliseconds;
+                    var baseDelayMs = options.EnableSharding && options.TopologyStabilizationDelayMilliseconds > 0
+                        ? options.TopologyStabilizationDelayMilliseconds
+                        : fallbackDelayMs;
+                    var maxDeferralWindowMs = Math.Max((long)baseDelayMs, baseDelayMs * 5L);
+
+                    if ((nowTicks - backlogDeferralStartedAtTicks) < maxDeferralWindowMs)
+                    {
+                        Interlocked.Exchange(ref evaluationRequested, 1);
+                        var retryDelayMs = Math.Clamp(baseDelayMs / 4, 25, 250);
+                        await Task.Delay(TimeSpan.FromMilliseconds(retryDelayMs), cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+                }
+                else
+                {
+                    backlogDeferralStartedAtTicks = 0;
+                }
 
                 var orchestrator = Volatile.Read(ref lastKnownOrchestrator);
                 if (orchestrator == null || orchestrator.InitializationStage != OrchestratorInitializationStage.Initialized)
@@ -593,8 +611,12 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                         }
                         else
                         {
-                            // Another worker is already bootstrapping the registry; Stage 2 will be triggered upon its completion.
-                            continue;
+                            if (activeShardLeases.TryGetValue(registryShardId, out var existingRegLease))
+                            {
+                                await existingRegLease.CompletionTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                            }
+
+                            trackedPeersSnapshot = clusterStateTracker.GetTrackedPeerStates();
                         }
                     }
                 }
@@ -1444,25 +1466,17 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         return hasAnyRegisteredPeer ? activePeersSet : null;
     }
 
-    private bool HasHeavyInboundNetworkBacklog()
+    private bool HasInboundNetworkBacklog()
     {
         try
         {
-            var backlogThreshold = options.AntiEntropyBusyQueueThreshold > 0
-                ? options.AntiEntropyBusyQueueThreshold
-                : 100;
-            var totalPending = 0;
             var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext.ReplicaId);
             foreach (var meshId in boundMeshIds)
             {
                 var inboundQueue = serviceProvider.GetKeyedService<IInboundMessageQueue<IMeshMessage>>(meshId);
-                if (inboundQueue is not null)
+                if (inboundQueue is { PendingCount: > 0 })
                 {
-                    totalPending += inboundQueue.PendingCount;
-                    if (totalPending >= backlogThreshold)
-                    {
-                        return true;
-                    }
+                    return true;
                 }
             }
         }
