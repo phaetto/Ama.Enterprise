@@ -20,6 +20,7 @@ using Microsoft.Extensions.Options;
 public sealed class StaticPeerDiscovery : IPeerDiscovery, IDisposable
 {
     private readonly string meshId;
+    private readonly KeyValuePair<string, object?> meshTag;
     private readonly IOptionsMonitor<StaticPeerDiscoveryOptions> discoveryOptionsMonitor;
     private readonly IPeerHandshakeCoordinator handshakeCoordinator;
     private readonly ILogger<StaticPeerDiscovery> logger;
@@ -51,6 +52,7 @@ public sealed class StaticPeerDiscovery : IPeerDiscovery, IDisposable
         }
 
         this.meshId = CrdtStringPool.Shared.GetOrAdd(meshId);
+        this.meshTag = new KeyValuePair<string, object?>("mesh_id", this.meshId);
         this.discoveryOptionsMonitor = discoveryOptionsMonitor ?? throw new ArgumentNullException(nameof(discoveryOptionsMonitor));
         this.handshakeCoordinator = handshakeCoordinator ?? throw new ArgumentNullException(nameof(handshakeCoordinator));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -100,47 +102,26 @@ public sealed class StaticPeerDiscovery : IPeerDiscovery, IDisposable
     {
         ObjectDisposedException.ThrowIf(isDisposed, this);
 
-        var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
-        discoveriesAttemptedCounter.Add(1, tags);
+        discoveriesAttemptedCounter.Add(1, meshTag);
 
         var options = discoveryOptionsMonitor.Get(meshId);
         var uniqueTargets = GetUniqueTargets(options);
-        var discoveredPeers = new HashSet<PeerNode>();
 
         if (uniqueTargets.Count == 0)
         {
             logger.LogWarning("[{MeshId}] Static Peer Discovery has no targets configured.", meshId);
-            return discoveredPeers;
+            return Array.Empty<PeerNode>();
         }
 
-        var localAddress = handshakeCoordinator.LocalHandshakeAddress;
-        var handshakeTasks = new List<Task<PeerNode?>>(uniqueTargets.Count);
+        var discoveredPeers = await handshakeCoordinator
+            .HandshakeBatchAsync(
+                uniqueTargets,
+                options.DiscoveryTimeout,
+                registerPeer: false,
+                cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
 
-        foreach (var target in uniqueTargets)
-        {
-            if (!localAddress.IsEmpty && target.Equals(localAddress))
-            {
-                continue;
-            }
-
-            handshakeTasks.Add(HandshakeTargetAsync(target, options.DiscoveryTimeout, cancellationToken));
-        }
-
-        if (handshakeTasks.Count == 0)
-        {
-            return discoveredPeers;
-        }
-
-        var results = await Task.WhenAll(handshakeTasks).ConfigureAwait(false);
-        foreach (var peer in results)
-        {
-            if (peer.HasValue)
-            {
-                discoveredPeers.Add(peer.Value);
-            }
-        }
-
-        peersFoundCounter.Add(discoveredPeers.Count, tags);
+        peersFoundCounter.Add(discoveredPeers.Count, meshTag);
         return discoveredPeers;
     }
 
@@ -173,35 +154,5 @@ public sealed class StaticPeerDiscovery : IPeerDiscovery, IDisposable
         }
 
         return uniqueTargets;
-    }
-
-    private async Task<PeerNode?> HandshakeTargetAsync(
-        HandshakeAddress target,
-        TimeSpan timeout,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(timeout);
-
-            return await handshakeCoordinator
-                .HandshakeAsync(target, registerPeer: false, timeoutCts.Token)
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (OperationCanceledException)
-        {
-            logger.LogTrace("[{MeshId}] Static peer discovery handshake timed out for target {Target}.", meshId, target);
-            return null;
-        }
-        catch (Exception ex)
-        {
-            logger.LogTrace(ex, "[{MeshId}] Static peer discovery handshake failed for target {Target}.", meshId, target);
-            return null;
-        }
     }
 }

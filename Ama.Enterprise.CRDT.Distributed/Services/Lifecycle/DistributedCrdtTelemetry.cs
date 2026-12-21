@@ -73,12 +73,12 @@ public sealed class DistributedCrdtTelemetry : IDistributedCrdtTelemetry, IDispo
         this.scopesGeneratedCounter = this.scopeMeter.CreateCounter<long>(
             "crdt.scope.generated",
             "scopes",
-            "Total explicitly distinct internal generic bounds generated dynamically");
+            "Total CRDT scopes created dynamically");
 
         this.documentCreatedCounter = this.orchestratorMeter.CreateCounter<long>(
             "crdt.orchestrator.documents_created",
             "documents",
-            "Total CRDT documents mapped");
+            "Total CRDT documents created");
         this.documentDeletedCounter = this.orchestratorMeter.CreateCounter<long>(
             "crdt.orchestrator.documents_deleted",
             "documents",

@@ -199,4 +199,24 @@ public sealed class HandshakeAddressTests
         var mqttB = HandshakeAddress.Parse("mqtt://peer_a");
         mqttA.ShouldNotBe(mqttB);
     }
+
+    [Theory]
+    [InlineData("ws://Node-A.Internal/signaling/", "ws://node-a.internal/signaling", "node-a.internal", 80, "/signaling")]
+    [InlineData("WSS://[2001:DB8::2]/signaling?mesh=alpha", "wss://[2001:db8::2]/signaling?mesh=alpha", "2001:db8::2", 443, "/signaling")]
+    public void Parse_WithWebSocketSchemes_ShouldNormalizeAndResolveDefaultPorts(
+        string input,
+        string expectedNormalized,
+        string expectedHost,
+        int expectedPort,
+        string expectedPath)
+    {
+        var address = HandshakeAddress.Parse(input);
+
+        address.Value.ShouldBe(expectedNormalized);
+        address.TryGetHostAndPort(out var host, out var port).ShouldBeTrue();
+        host.ShouldBe(expectedHost);
+        port.ShouldBe(expectedPort);
+        address.TryGetPath(out var path).ShouldBeTrue();
+        path.ShouldBe(expectedPath);
+    }
 }

@@ -42,19 +42,23 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
     private readonly ICrdtStringPool stringPool;
     private readonly ILogger<CrdtSnapshotPullCoordinator> logger;
     private readonly DistributedCrdtOptions options;
+    private readonly IScopeMeshResolver scopeMeshResolver;
+    private readonly ISnapshotPullPeerSelector peerSelector;
+    private readonly IShardCatalogIndex? shardCatalogIndex;
+    private readonly IDirectMessageSender? directSender;
+    private readonly IP2pRpcCorrelator? rpcCorrelator;
 
     private readonly SemaphoreSlim pullConcurrencySemaphore;
     private readonly ConcurrentDictionary<string, ShardPullLeaseState> activeShardLeases = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, int> activePeerLeaseCounts = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> pendingAdvisoryShards = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> recentlyPromotedShards = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> departingPeerReplicas = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<string> queuedStage2Shards = new();
     private readonly ConcurrentDictionary<long, Task> activeBackgroundTasks = new();
     private readonly CancellationTokenSource disposeCts = new();
 
     private ICrdtShutdownCoordinator? shutdownCoordinator;
     private int shutdownCoordinatorResolved;
+    private IInboundMessageQueue<IMeshMessage>[]? cachedInboundQueues;
     private ICrdtDocumentOrchestrator? lastKnownOrchestrator;
     private long nextTaskId;
     private int evaluationLoopRunning;
@@ -75,7 +79,13 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         IDistributedCrdtTelemetry telemetry,
         IOptions<DistributedCrdtOptions> options,
         ILogger<CrdtSnapshotPullCoordinator> logger,
-        ICrdtStringPool? stringPool = null)
+        ICrdtStringPool? stringPool = null,
+        IScopeMeshResolver? scopeMeshResolver = null,
+        IShardCatalogIndex? shardCatalogIndex = null,
+        IDirectMessageSender? directSender = null,
+        IP2pRpcCorrelator? rpcCorrelator = null,
+        IPeerRegistry? peerRegistry = null,
+        ISnapshotPullPeerSelector? peerSelector = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -91,6 +101,22 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
         this.stringPool = stringPool ?? CrdtStringPool.Shared;
         this.options = options.Value;
+        this.scopeMeshResolver = scopeMeshResolver
+            ?? this.serviceProvider.GetService<IScopeMeshResolver>()
+            ?? new ScopeMeshResolver(this.serviceProvider, this.replicaContext);
+        this.shardCatalogIndex = shardCatalogIndex ?? this.serviceProvider.GetService<IShardCatalogIndex>();
+        this.directSender = directSender ?? this.serviceProvider.GetService<IDirectMessageSender>();
+        this.rpcCorrelator = rpcCorrelator ?? this.serviceProvider.GetService<IP2pRpcCorrelator>();
+        this.peerSelector = peerSelector
+            ?? this.serviceProvider.GetService<ISnapshotPullPeerSelector>()
+            ?? new SnapshotPullPeerSelector(
+                this.replicaContext,
+                this.clusterStateTracker,
+                this.versionVectorManager,
+                this.syncService,
+                this.scopeMeshResolver,
+                this.stringPool,
+                peerRegistry ?? this.serviceProvider.GetService<IPeerRegistry>());
         this.pullConcurrencySemaphore = new SemaphoreSlim(
             Math.Max(1, this.options.MaxConcurrentSnapshotPulls),
             Math.Max(1, this.options.MaxConcurrentSnapshotPulls));
@@ -171,7 +197,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
 
         if (!string.IsNullOrWhiteSpace(peerReplicaId) && isDepartingNode)
         {
-            departingPeerReplicas[stringPool.GetOrAdd(peerReplicaId)] = 1;
+            peerSelector.MarkPeerDeparting(peerReplicaId);
             RecordAdvisoryShards(announcedState);
             RecordAdvisoryShards(availableHandoffState);
             TriggerBackgroundPullEvaluation(orchestrator);
@@ -209,7 +235,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
 
         if (!string.IsNullOrWhiteSpace(peerReplicaId) && isDepartingNode)
         {
-            departingPeerReplicas[stringPool.GetOrAdd(peerReplicaId)] = 1;
+            peerSelector.MarkPeerDeparting(peerReplicaId);
         }
 
         RecordAdvisoryShards(advisoryState);
@@ -262,7 +288,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
 
             var pooledShardId = stringPool.GetOrAdd(rawShardId);
             recentlyPromotedShards[pooledShardId] = 1;
-            if (IsShardBehindAnyTrackedPeer(pooledShardId, preloadedLocalDvv: null, trackedPeers))
+            if (peerSelector.IsShardBehindAnyTrackedPeer(pooledShardId, preloadedLocalDvv: null, trackedPeers))
             {
                 pendingAdvisoryShards[pooledShardId] = 1;
                 recordedAny = true;
@@ -349,10 +375,10 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
             {
                 EnsureStage2WorkersStarted();
                 var completedResult = await existingLease.CompletionTcs.Task.WaitAsync(ct).ConfigureAwait(false);
-                return completedResult || !IsShardBehindAnyTrackedPeer(shardId);
+                return completedResult || !peerSelector.IsShardBehindAnyTrackedPeer(shardId);
             }
 
-            return !IsShardBehindAnyTrackedPeer(shardId);
+            return !peerSelector.IsShardBehindAnyTrackedPeer(shardId);
         }
 
         var pulledResult = false;
@@ -426,10 +452,9 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         }
 
         activeShardLeases.Clear();
-        activePeerLeaseCounts.Clear();
+        peerSelector.Clear();
         pendingAdvisoryShards.Clear();
         recentlyPromotedShards.Clear();
-        departingPeerReplicas.Clear();
         pullConcurrencySemaphore.Dispose();
     }
 
@@ -560,8 +585,6 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                     break;
                 }
 
-                var directSender = serviceProvider.GetService<IDirectMessageSender>();
-                var rpcCorrelator = serviceProvider.GetService<IP2pRpcCorrelator>();
                 if (directSender == null || rpcCorrelator == null)
                 {
                     break;
@@ -707,10 +730,10 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                         }
 
                         var trackedPeers = clusterStateTracker.GetTrackedPeerStates();
-                        if (!IsShardBehindAnyTrackedPeer(shardId, preloadedLocalDvv: null, trackedPeers))
+                        if (!peerSelector.IsShardBehindAnyTrackedPeer(shardId, preloadedLocalDvv: null, trackedPeers))
                         {
                             pendingAdvisoryShards.TryRemove(shardId, out _);
-                            if (AnyTrackedPeerReportsShard(shardId, trackedPeers))
+                            if (peerSelector.AnyTrackedPeerReportsShard(shardId, trackedPeers))
                             {
                                 recentlyPromotedShards.TryRemove(shardId, out _);
                             }
@@ -780,13 +803,12 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
             }
         }
 
-        var shardCatalogIndex = (orchestrator as CrdtDocumentOrchestrator)?.ShardCatalogIndex
-            ?? serviceProvider.GetService<IShardCatalogIndex>();
+        var effectiveShardCatalogIndex = (orchestrator as CrdtDocumentOrchestrator)?.ShardCatalogIndex ?? shardCatalogIndex;
 
-        if (shardCatalogIndex != null)
+        if (effectiveShardCatalogIndex != null)
         {
-            await shardCatalogIndex.EnsureSynchronizedAsync(orchestrator, cancellationToken).ConfigureAwait(false);
-            foreach (var indexedShardId in shardCatalogIndex.GetIndexedShardIds())
+            await effectiveShardCatalogIndex.EnsureSynchronizedAsync(orchestrator, cancellationToken).ConfigureAwait(false);
+            foreach (var indexedShardId in effectiveShardCatalogIndex.GetIndexedShardIds())
             {
                 if (!string.IsNullOrWhiteSpace(indexedShardId) &&
                     !string.Equals(indexedShardId, registryShardId, StringComparison.Ordinal))
@@ -857,7 +879,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
             if (!ShouldPullShard(shardId, isRegistryShard: false, trackedPeers))
             {
                 pendingAdvisoryShards.TryRemove(shardId, out _);
-                if (AnyTrackedPeerReportsShard(shardId, trackedPeers))
+                if (peerSelector.AnyTrackedPeerReportsShard(shardId, trackedPeers))
                 {
                     recentlyPromotedShards.TryRemove(shardId, out _);
                 }
@@ -899,89 +921,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
             return false;
         }
 
-        return IsShardBehindAnyTrackedPeer(shardId, localDvv, preloadedTrackedPeers);
-    }
-
-    private bool AnyTrackedPeerReportsShard(
-        string shardId,
-        IReadOnlyList<TrackedClusterPeerStateDto>? preloadedTrackedPeers = null)
-    {
-        var trackedPeers = preloadedTrackedPeers ?? clusterStateTracker.GetTrackedPeerStates();
-        for (int i = 0; i < trackedPeers.Count; i++)
-        {
-            var peer = trackedPeers[i];
-            if (!string.IsNullOrWhiteSpace(peer.ReplicaId) &&
-                !string.Equals(peer.ReplicaId, replicaContext.ReplicaId, StringComparison.Ordinal) &&
-                !string.IsNullOrWhiteSpace(peer.ActiveNetworkPeerId) &&
-                peer.State != null &&
-                peer.State.ContainsKey(shardId))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private bool IsShardBehindAnyTrackedPeer(
-        string shardId,
-        DottedVersionVector? preloadedLocalDvv = null,
-        IReadOnlyList<TrackedClusterPeerStateDto>? preloadedTrackedPeers = null)
-    {
-        var localDvv = preloadedLocalDvv;
-        if (localDvv == null)
-        {
-            var localSnap = versionVectorManager.GetShardSnapshot(shardId);
-            localSnap.TryGetValue(shardId, out localDvv);
-        }
-
-        localDvv ??= new DottedVersionVector();
-        var trackedPeers = preloadedTrackedPeers ?? clusterStateTracker.GetTrackedPeerStates();
-        for (int i = 0; i < trackedPeers.Count; i++)
-        {
-            var peer = trackedPeers[i];
-            if (string.IsNullOrWhiteSpace(peer.ReplicaId) ||
-                string.Equals(peer.ReplicaId, replicaContext.ReplicaId, StringComparison.Ordinal) ||
-                string.IsNullOrWhiteSpace(peer.ActiveNetworkPeerId) ||
-                peer.State == null ||
-                !peer.State.TryGetValue(shardId, out var peerDvv))
-            {
-                continue;
-            }
-
-            if (IsLocalDvvBehindRemote(localDvv, peer.ReplicaId, peerDvv, shardId))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private bool IsLocalDvvBehindRemote(
-        DottedVersionVector localDvv,
-        string peerReplicaId,
-        DottedVersionVector peerDvv,
-        string shardId)
-    {
-        if (peerDvv.IsEmpty())
-        {
-            return false;
-        }
-
-        var req = syncService.CalculateRequirement(
-            replicaContext.ReplicaId,
-            localDvv,
-            peerReplicaId,
-            peerDvv,
-            shardId);
-        if (req.IsBehind)
-        {
-            return true;
-        }
-
-        // Cold-start or amnesia recovery where the remote peer holds causal history for our own replica ID while our local shard DVV is empty.
-        return localDvv.IsEmpty() && !peerDvv.IsEmpty();
+        return peerSelector.IsShardBehindAnyTrackedPeer(shardId, localDvv, preloadedTrackedPeers);
     }
 
     private async Task<bool> ExecuteSingleShardPullWithFailoverAsync(
@@ -990,8 +930,6 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         ShardPullLeaseState lease,
         CancellationToken cancellationToken)
     {
-        var directSender = serviceProvider.GetService<IDirectMessageSender>();
-        var rpcCorrelator = serviceProvider.GetService<IP2pRpcCorrelator>();
         if (directSender == null || rpcCorrelator == null)
         {
             return false;
@@ -1003,15 +941,15 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
 
         while (!cancellationToken.IsCancellationRequested && Volatile.Read(ref disposed) == 0)
         {
-            var candidateOpt = await SelectBestSourcePeerAsync(shardId, triedReplicas, cancellationToken).ConfigureAwait(false);
+            var candidateOpt = await peerSelector.SelectBestSourcePeerAsync(shardId, triedReplicas, cancellationToken).ConfigureAwait(false);
             if (candidateOpt == null)
             {
-                return !IsShardBehindAnyTrackedPeer(shardId);
+                return !peerSelector.IsShardBehindAnyTrackedPeer(shardId);
             }
 
             var candidate = candidateOpt.Value;
             triedReplicas.Add(candidate.ReplicaId);
-            IncrementPeerLeaseCount(candidate.ReplicaId);
+            peerSelector.AcquirePeerLease(candidate.ReplicaId);
             lease.AssignedPeerReplicaId = candidate.ReplicaId;
 
             using var peerAttemptCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1061,7 +999,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
             {
                 lease.SetCurrentAttemptCts(null);
                 lease.AssignedPeerReplicaId = null;
-                DecrementPeerLeaseCount(candidate.ReplicaId);
+                peerSelector.ReleasePeerLease(candidate.ReplicaId);
             }
         }
 
@@ -1074,7 +1012,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         IP2pRpcCorrelator rpcCorrelator,
         string shardId,
         bool isRegistryShard,
-        PullPeerCandidateDto candidate,
+        SnapshotPullPeerCandidateDto candidate,
         ShardPullLeaseState lease,
         CancellationToken cancellationToken)
     {
@@ -1082,7 +1020,7 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         var pageSize = Math.Max(1, options.SnapshotPullPageSize);
         var maxPayloadBytes = Math.Max(1024, options.SnapshotPullMaxResponseBytes);
         var timeout = TimeSpan.FromMilliseconds(Math.Max(100, options.SnapshotPullTimeoutMilliseconds));
-        var wireScopeId = ScopeMeshResolver.GetWireScopeId(serviceProvider);
+        var wireScopeId = scopeMeshResolver.GetWireScopeId();
 
         IList<string>? pinnedShardDocIds = null;
         var mergedCompositeKeys = new HashSet<string>(StringComparer.Ordinal);
@@ -1303,188 +1241,55 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         return compositeDocId;
     }
 
-    private async ValueTask<PullPeerCandidateDto?> SelectBestSourcePeerAsync(
-        string shardId,
-        HashSet<string> triedReplicas,
-        CancellationToken cancellationToken)
-    {
-        var localSnap = versionVectorManager.GetShardSnapshot(shardId);
-        localSnap.TryGetValue(shardId, out var localDvv);
-        localDvv ??= new DottedVersionVector();
-
-        var activeMeshPeerSet = await TryGetActiveMeshPeerSetAsync(cancellationToken).ConfigureAwait(false);
-        var topologyProvider = serviceProvider.GetService<IScopeTopologyProvider>();
-        var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
-
-        var trackedPeers = clusterStateTracker.GetTrackedPeerStates();
-        if (trackedPeers.Count == 0)
-        {
-            return null;
-        }
-
-        var startOffset = Random.Shared.Next(trackedPeers.Count);
-        PullPeerCandidateDto? bestCandidate = null;
-
-        for (int idx = 0; idx < trackedPeers.Count; idx++)
-        {
-            var peer = trackedPeers[(idx + startOffset) % trackedPeers.Count];
-            if (string.IsNullOrWhiteSpace(peer.ReplicaId) ||
-                string.Equals(peer.ReplicaId, replicaContext.ReplicaId, StringComparison.Ordinal) ||
-                triedReplicas.Contains(peer.ReplicaId) ||
-                clusterStateTracker.IsReplicaTombstoned(peer.ReplicaId))
-            {
-                continue;
-            }
-
-            if (string.IsNullOrWhiteSpace(peer.ActiveNetworkPeerId) ||
-                !Guid.TryParse(peer.ActiveNetworkPeerId, out var peerGuid) ||
-                peerGuid == Guid.Empty)
-            {
-                continue;
-            }
-
-            if (activeMeshPeerSet != null && !activeMeshPeerSet.Contains(peerGuid))
-            {
-                continue;
-            }
-
-            if (peer.State == null || !peer.State.TryGetValue(shardId, out var peerShardDvv))
-            {
-                continue;
-            }
-
-            if (!IsLocalDvvBehindRemote(localDvv, peer.ReplicaId, peerShardDvv, shardId))
-            {
-                continue;
-            }
-
-            if (topologyProvider != null)
-            {
-                var accessCtx = new ScopeAccessContext(logicalScopeId, peer.ActiveNetworkPeerId, null, "CrdtSnapshot");
-                var canAccept = await topologyProvider.CanAcceptScopeFromPeerAsync(accessCtx, cancellationToken).ConfigureAwait(false);
-                if (!canAccept)
-                {
-                    continue;
-                }
-            }
-
-            var isDeparting = departingPeerReplicas.ContainsKey(peer.ReplicaId);
-            activePeerLeaseCounts.TryGetValue(peer.ReplicaId, out var activeLeases);
-            var versionScore = ComputeDvvMagnitude(peerShardDvv);
-
-            var candidate = new PullPeerCandidateDto(
-                peer.ReplicaId,
-                new PeerId(peerGuid),
-                isDeparting,
-                Math.Max(0, activeLeases),
-                versionScore);
-
-            if (bestCandidate == null || IsBetterPeerCandidate(candidate, bestCandidate.Value))
-            {
-                bestCandidate = candidate;
-            }
-        }
-
-        return bestCandidate;
-    }
-
-    private static bool IsBetterPeerCandidate(PullPeerCandidateDto candidate, PullPeerCandidateDto currentBest)
-    {
-        if (candidate.IsDeparting != currentBest.IsDeparting)
-        {
-            return candidate.IsDeparting;
-        }
-
-        if (candidate.ActiveLeaseCount != currentBest.ActiveLeaseCount)
-        {
-            return candidate.ActiveLeaseCount < currentBest.ActiveLeaseCount;
-        }
-
-        return candidate.VersionMagnitude > currentBest.VersionMagnitude;
-    }
-
-    private static long ComputeDvvMagnitude(DottedVersionVector dvv)
-    {
-        long sum = 0;
-        if (dvv.Versions != null)
-        {
-            foreach (var v in dvv.Versions.Values)
-            {
-                if (v > 0)
-                {
-                    sum += v;
-                }
-            }
-        }
-
-        if (dvv.Dots != null)
-        {
-            foreach (var dots in dvv.Dots.Values)
-            {
-                if (dots != null)
-                {
-                    sum += dots.Count;
-                }
-            }
-        }
-
-        return sum;
-    }
-
-    private async ValueTask<HashSet<Guid>?> TryGetActiveMeshPeerSetAsync(CancellationToken cancellationToken)
-    {
-        var peerRegistry = serviceProvider.GetService<IPeerRegistry>();
-        if (peerRegistry == null)
-        {
-            return null;
-        }
-
-        var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext.ReplicaId);
-        if (boundMeshIds.Count == 0)
-        {
-            return null;
-        }
-
-        var hasAnyRegisteredPeer = false;
-        var activePeersSet = new HashSet<Guid>();
-
-        foreach (var meshId in boundMeshIds)
-        {
-            var allPeers = await peerRegistry.GetAllPeersAsync(meshId, cancellationToken).ConfigureAwait(false);
-            if (allPeers.Any())
-            {
-                hasAnyRegisteredPeer = true;
-            }
-
-            var activePeers = await peerRegistry.GetPeersByStatusAsync(meshId, PeerStatus.Active, cancellationToken).ConfigureAwait(false);
-            foreach (var activePeer in activePeers)
-            {
-                activePeersSet.Add(activePeer.Id.Value);
-            }
-        }
-
-        return hasAnyRegisteredPeer ? activePeersSet : null;
-    }
-
     private bool HasInboundNetworkBacklog()
     {
         try
         {
-            var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext.ReplicaId);
-            foreach (var meshId in boundMeshIds)
+            var queues = GetBoundInboundQueues();
+            for (int i = 0; i < queues.Length; i++)
             {
-                var inboundQueue = serviceProvider.GetKeyedService<IInboundMessageQueue<IMeshMessage>>(meshId);
-                if (inboundQueue is { PendingCount: > 0 })
+                if (queues[i].PendingCount > 0)
                 {
                     return true;
                 }
             }
         }
-        catch
+        catch (ObjectDisposedException)
         {
         }
 
         return false;
+    }
+
+    private IInboundMessageQueue<IMeshMessage>[] GetBoundInboundQueues()
+    {
+        var cached = Volatile.Read(ref cachedInboundQueues);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var boundMeshIds = scopeMeshResolver.GetBoundMeshIds(replicaContext.ReplicaId);
+        if (boundMeshIds.Count == 0)
+        {
+            var empty = Array.Empty<IInboundMessageQueue<IMeshMessage>>();
+            Volatile.Write(ref cachedInboundQueues, empty);
+            return empty;
+        }
+
+        List<IInboundMessageQueue<IMeshMessage>>? resolved = null;
+        foreach (var meshId in boundMeshIds)
+        {
+            var inboundQueue = serviceProvider.GetKeyedService<IInboundMessageQueue<IMeshMessage>>(meshId);
+            if (inboundQueue is not null)
+            {
+                resolved ??= new List<IInboundMessageQueue<IMeshMessage>>(boundMeshIds.Count);
+                resolved.Add(inboundQueue);
+            }
+        }
+
+        var result = resolved is not null ? resolved.ToArray() : Array.Empty<IInboundMessageQueue<IMeshMessage>>();
+        return Interlocked.CompareExchange(ref cachedInboundQueues, result, null) ?? result;
     }
 
     private long ComputeNewLeaseExpirationTicks(bool isQueued)
@@ -1505,29 +1310,6 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
                 {
                     kvp.Value.CompletionTcs.TrySetResult(false);
                 }
-            }
-        }
-    }
-
-    private void IncrementPeerLeaseCount(string peerReplicaId)
-    {
-        activePeerLeaseCounts.AddOrUpdate(peerReplicaId, 1, static (_, current) => current + 1);
-    }
-
-    private void DecrementPeerLeaseCount(string peerReplicaId)
-    {
-        while (activePeerLeaseCounts.TryGetValue(peerReplicaId, out var current))
-        {
-            if (current <= 1)
-            {
-                if (activePeerLeaseCounts.TryRemove(new KeyValuePair<string, int>(peerReplicaId, current)))
-                {
-                    return;
-                }
-            }
-            else if (activePeerLeaseCounts.TryUpdate(peerReplicaId, current - 1, current))
-            {
-                return;
             }
         }
     }
@@ -1590,13 +1372,6 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         previousFloor[shardId] = new DottedVersionVector(minVersions, minDots);
         return previousFloor;
     }
-
-    private readonly record struct PullPeerCandidateDto(
-        string ReplicaId,
-        PeerId PeerId,
-        bool IsDeparting,
-        int ActiveLeaseCount,
-        long VersionMagnitude);
 
     private sealed class ShardPullLeaseState
     {

@@ -78,13 +78,30 @@ public sealed class P2pMeshRegistrationTracker
     /// <exception cref="ArgumentException">Thrown if the mesh identifier is null or empty.</exception>
     public bool TryRegister(string meshId)
     {
+        return TryRegister(meshId, "Parameterless");
+    }
+
+    /// <summary>
+    /// Validates if a named parameterless component is already registered for the specified mesh identifier.
+    /// </summary>
+    /// <param name="meshId">The mesh identifier.</param>
+    /// <param name="componentName">The logical component name within the mesh.</param>
+    /// <returns>True if uniquely registered, false if already securely registered.</returns>
+    /// <exception cref="ArgumentException">Thrown if the mesh identifier or component name is null or empty.</exception>
+    public bool TryRegister(string meshId, string componentName)
+    {
         if (string.IsNullOrWhiteSpace(meshId))
         {
             throw new ArgumentException("Mesh ID cannot be null or empty.", nameof(meshId));
         }
 
+        if (string.IsNullOrWhiteSpace(componentName))
+        {
+            throw new ArgumentException("Component name cannot be null or empty.", nameof(componentName));
+        }
+
         meshId = CrdtStringPool.Shared.GetOrAdd(meshId);
-        var key = CrdtStringPool.Shared.GetOrAdd($"{meshId}_Parameterless");
+        var key = CrdtStringPool.Shared.GetOrAdd($"{meshId}_{componentName}");
 
         return registeredOptions.TryAdd(key, true);
     }

@@ -7,44 +7,53 @@ using Ama.Enterprise.P2p.Models.Transports;
 using Ama.Enterprise.P2p.Services.Core;
 using Ama.Enterprise.P2p.Services.Transports;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Provides extension methods for registering robust UDP datagram transports decoupled to multi-mesh pipelines.
+/// Provides extension methods for registering UDP datagram transports on a P2P mesh.
 /// </summary>
 public static class UdpTransportServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers the robust datagram UDP transport structuring standalone explicitly natively decoupled multi-mesh pipelines.
+    /// Registers the UDP transport, listener, and endpoint for the current P2P mesh.
     /// </summary>
+    /// <param name="builder">The P2P mesh builder.</param>
+    /// <param name="configureOptions">An optional delegate to configure <see cref="UdpTransportOptions"/>.</param>
+    /// <returns>The P2P mesh builder for chaining.</returns>
     public static IP2pMeshBuilder AddUdpTransport(
         this IP2pMeshBuilder builder,
         Action<UdpTransportOptions>? configureOptions = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(builder.Services);
 
         var meshId = CrdtStringPool.Shared.GetOrAdd(builder.MeshId);
-        Action<UdpTransportOptions> configAction = options => 
-        {
-            configureOptions?.Invoke(options);
-        };
-
         var tracker = P2pMeshRegistrationTracker.GetOrCreate(builder.Services);
-        if (!tracker.TryRegister(CrdtStringPool.Shared.GetOrAdd($"{meshId}_UdpTransport"), configAction))
+        if (!tracker.TryRegister(meshId, configureOptions))
         {
             return builder;
         }
 
-        builder.Services.Configure(meshId, configAction);
+        if (configureOptions is null)
+        {
+            builder.Services.Configure<UdpTransportOptions>(meshId, _ => { });
+        }
+        else
+        {
+            builder.Services.Configure(meshId, configureOptions);
+        }
+
+        builder.Services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<UdpTransportOptions>, UdpTransportOptionsValidator>());
 
         builder.Services.AddKeyedSingleton<PeerEndpoint>(meshId, (sp, key) =>
         {
             var options = sp.GetRequiredService<IOptionsMonitor<UdpTransportOptions>>().Get((string)key!);
-            var host = string.Equals(options.ListenHost, "+", StringComparison.OrdinalIgnoreCase) 
-                ? "localhost" 
+            var host = string.Equals(options.ListenHost, "+", StringComparison.OrdinalIgnoreCase)
+                ? "localhost"
                 : options.ListenHost;
-                
+
             return new UdpPeerEndpoint(CrdtStringPool.Shared.GetOrAdd(host), options.ListenPort);
         });
 

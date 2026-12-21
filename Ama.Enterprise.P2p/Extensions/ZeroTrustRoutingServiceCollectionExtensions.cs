@@ -7,6 +7,7 @@ using Ama.CRDT.Services.Pooling;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -30,17 +31,30 @@ public static class ZeroTrustRoutingServiceCollectionExtensions
     public static IP2pMeshBuilder EnableZeroTrustRouting(this IP2pMeshBuilder builder)
     {
         ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(builder.Services);
+
+        if (string.IsNullOrWhiteSpace(builder.MeshId))
+        {
+            throw new ArgumentException("Mesh ID cannot be null or empty.", nameof(builder));
+        }
 
         var meshId = CrdtStringPool.Shared.GetOrAdd(builder.MeshId);
         var services = builder.Services;
 
-        var routerDescriptor = services.FirstOrDefault(s => s.ServiceType == typeof(ITransportRouter) && Equals(s.ServiceKey, meshId));
-        if (routerDescriptor is not null && routerDescriptor.ImplementationType != typeof(PolicyEnforcingTransportRouter))
+        var tracker = P2pMeshRegistrationTracker.GetOrCreate(services);
+        if (!tracker.TryRegister(meshId, "ZeroTrustRouting"))
         {
-            services.Remove(routerDescriptor);
-            services.AddKeyedSingleton<ITransportRouter>(meshId, (sp, key) => 
+            return builder;
+        }
+
+        SessionAuthenticationServiceCollectionExtensions.TryAddDefaultPeerSessionRegistry(services);
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<SessionAuthenticatorOptions>, SessionAuthenticatorOptionsValidator>());
+
+        if (services.Any(s => s.ServiceType == typeof(ITransportRouter) && s.IsKeyedService && Equals(s.ServiceKey, meshId)))
+        {
+            services.ReplaceKeyedSingleton<ITransportRouter>(meshId, (sp, key) =>
             {
-                var inner = new TransportRouter(sp.GetKeyedServices<ITransport>(key));
+                var inner = sp.GetRequiredKeyedService<TransportRouter>(key);
                 return new PolicyEnforcingTransportRouter(
                     CrdtStringPool.Shared.GetOrAdd((string)key!),
                     inner,
@@ -52,17 +66,14 @@ public static class ZeroTrustRoutingServiceCollectionExtensions
             });
         }
 
-        var dispatcherDescriptor = services.FirstOrDefault(s => s.ServiceType == typeof(IApplicationPayloadDispatcher) && Equals(s.ServiceKey, meshId));
-        if (dispatcherDescriptor is not null && dispatcherDescriptor.ImplementationType != typeof(PolicyEnforcingPayloadDispatcher))
+        if (services.Any(s => s.ServiceType == typeof(IApplicationPayloadDispatcher) && s.IsKeyedService && Equals(s.ServiceKey, meshId)))
         {
-            services.Remove(dispatcherDescriptor);
-            services.AddKeyedSingleton<IApplicationPayloadDispatcher>(meshId, (sp, key) =>
+            services.ReplaceKeyedSingleton<IApplicationPayloadDispatcher>(meshId, (sp, key) =>
             {
                 var inner = new ApplicationPayloadDispatcher(
-                    CrdtStringPool.Shared.GetOrAdd((string)key!),
                     sp.GetKeyedServices<IApplicationPayloadHandler>(key),
                     sp.GetRequiredService<ILogger<ApplicationPayloadDispatcher>>());
-                    
+
                 return new PolicyEnforcingPayloadDispatcher(
                     CrdtStringPool.Shared.GetOrAdd((string)key!),
                     inner,
@@ -86,9 +97,15 @@ public static class ZeroTrustRoutingServiceCollectionExtensions
         where TPolicy : class, IMeshRoutingPolicy
     {
         ArgumentNullException.ThrowIfNull(builder);
-        
+        ArgumentNullException.ThrowIfNull(builder.Services);
+
+        if (string.IsNullOrWhiteSpace(builder.MeshId))
+        {
+            throw new ArgumentException("Mesh ID cannot be null or empty.", nameof(builder));
+        }
+
         builder.Services.AddKeyedSingleton<IMeshRoutingPolicy, TPolicy>(CrdtStringPool.Shared.GetOrAdd(builder.MeshId));
-        
+
         return builder;
     }
 }

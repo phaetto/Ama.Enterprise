@@ -262,6 +262,41 @@ public sealed class StripePipelineDagArchitectureTests
                     $"ICrdtTopologyReconciler.{reconcilerMethod.Name} must be marked with [StripeExecutionContext].");
             }
         }
+
+        foreach (var demotionMethod in typeof(IDocumentDemotionCoordinator).GetMethods())
+        {
+            if (demotionMethod.Name.StartsWith("WaitFor", StringComparison.Ordinal))
+            {
+                demotionMethod.IsDefined(typeof(ForbidFromStripeContextAttribute), inherit: false).ShouldBeTrue(
+                    $"IDocumentDemotionCoordinator.{demotionMethod.Name} must be marked with [ForbidFromStripeContext].");
+            }
+            else if (demotionMethod.Name is nameof(IDocumentDemotionCoordinator.ScheduleDemotionsOnDocumentStripes)
+                     or nameof(IDocumentDemotionCoordinator.TryReclaimInFlightDemotedDocument))
+            {
+                demotionMethod.IsDefined(typeof(StripeExecutionContextAttribute), inherit: false).ShouldBeTrue(
+                    $"IDocumentDemotionCoordinator.{demotionMethod.Name} must be marked with [StripeExecutionContext].");
+            }
+        }
+
+        typeof(IDocumentPromoter)
+            .GetMethod(nameof(IDocumentPromoter.PromoteKnownLocalEntryAsync))!
+            .IsDefined(typeof(StripeExecutionContextAttribute), inherit: false)
+            .ShouldBeTrue();
+
+        typeof(IDocumentPromoter)
+            .GetMethod(nameof(IDocumentPromoter.PromoteLocalDocumentOnStripeAsync))!
+            .IsDefined(typeof(StripeExecutionContextAttribute), inherit: false)
+            .ShouldBeTrue();
+
+        typeof(IDocumentPromoter)
+            .GetMethod(nameof(IDocumentPromoter.NotifyShardsPromoted))!
+            .IsDefined(typeof(StripeExecutionContextAttribute), inherit: false)
+            .ShouldBeTrue();
+
+        typeof(IStabilizedRingRebalanceScheduler)
+            .GetMethod(nameof(IStabilizedRingRebalanceScheduler.Schedule))!
+            .IsDefined(typeof(AllowDetachedStripeDispatchAttribute), inherit: false)
+            .ShouldBeTrue();
     }
 
     private static bool IsInLowerLayerNamespace(Type type)

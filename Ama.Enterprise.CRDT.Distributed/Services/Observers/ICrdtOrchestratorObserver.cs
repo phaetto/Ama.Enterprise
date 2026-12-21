@@ -4,14 +4,26 @@ using System.Threading;
 using System.Threading.Tasks;
 
 /// <summary>
-/// Observer interface for domain components relying on broader topological changes within the active CRDT document matrix.
+/// Notifies subscribers when the CRDT document orchestrator promotes, demotes, creates, or deletes active documents.
 /// </summary>
+/// <example>
+/// <code>
+/// public sealed class CatalogCacheInvalidator : ICrdtOrchestratorObserver
+/// {
+///     public Task OnTopologyChangedAsync(CancellationToken cancellationToken = default)
+///     {
+///         // Refresh cached document list when local shard ownership or catalog changes.
+///         return Task.CompletedTask;
+///     }
+/// }
+/// </code>
+/// </example>
 public interface ICrdtOrchestratorObserver
 {
     /// <summary>
-    /// Invoked asynchronously when the orchestrator dynamically maps, promotes, demotes, or deletes documents.
+    /// Called asynchronously after active documents are registered, promoted, demoted, or deleted.
     /// </summary>
     /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>A task representing the asynchronous operation.</returns>
+    /// <returns>A task representing the asynchronous notification.</returns>
     Task OnTopologyChangedAsync(CancellationToken cancellationToken = default);
 }

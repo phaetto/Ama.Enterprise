@@ -1,8 +1,9 @@
 namespace Ama.Enterprise.P2p.AspNetCore.Extensions;
 
 using System;
-using System.Net.Http;
 using System.Diagnostics.Metrics;
+using System.Net.Http;
+using Ama.CRDT.Services.Pooling;
 using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.Licensing.Services;
 using Ama.Enterprise.P2p.AspNetCore.Models;
@@ -32,35 +33,37 @@ public static class AspNetCoreDiscoveryServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(configureOptions);
+        ArgumentNullException.ThrowIfNull(builder.Services);
 
+        var meshId = CrdtStringPool.Shared.GetOrAdd(builder.MeshId);
         var tracker = P2pMeshRegistrationTracker.GetOrCreate(builder.Services);
-        if (!tracker.TryRegister(builder.MeshId + "_AspNetCoreHandshaker", configureOptions))
+        if (!tracker.TryRegister(meshId, configureOptions))
         {
             return builder;
         }
 
-        builder.Services.Configure(builder.MeshId, configureOptions);
+        builder.Services.Configure(meshId, configureOptions);
 
         ServiceCollectionExtensions.TryAddAspNetCoreSerialization(builder.Services);
 
-        builder.Services.AddHttpClient($"{builder.MeshId}_P2pAspNetCoreHandshaker")
+        builder.Services.AddHttpClient($"{meshId}_P2pAspNetCoreHandshaker")
             .ConfigurePrimaryHttpMessageHandler(sp =>
             {
                 var handler = new HttpClientHandler();
                 var optionsMonitor = sp.GetRequiredService<IOptionsMonitor<AspNetCoreHandshakeOptions>>();
-                var options = optionsMonitor.Get(builder.MeshId);
-                
+                var options = optionsMonitor.Get(meshId);
+
                 if (options.IgnoreOutboundSslErrors)
                 {
                     handler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
                 }
-                
+
                 return handler;
             });
 
-        builder.Services.AddKeyedSingleton<IPeerHandshaker>(builder.MeshId, (sp, key) =>
+        builder.Services.AddKeyedSingleton<IPeerHandshaker>(meshId, (sp, key) =>
             new AspNetCorePeerHandshaker(
-                (string)key!,
+                CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<AspNetCoreHandshakeOptions>>(),
                 sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
                 sp.GetRequiredKeyedService<PeerEndpoint>(key),

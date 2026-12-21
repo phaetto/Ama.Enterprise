@@ -13,7 +13,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// Implementation explicitly enforcing bounded mapping limits.
+/// Applies cluster replica evictions across active CRDT documents and re-bootstraps the local replica identity if tombstoned.
 /// </summary>
 public sealed class CrdtEvictionService : ICrdtEvictionService, IDisposable
 {
@@ -24,6 +24,12 @@ public sealed class CrdtEvictionService : ICrdtEvictionService, IDisposable
     private readonly Counter<long> replicasEvictedCounter;
     private readonly Counter<long> identitiesRebootedCounter;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="CrdtEvictionService"/> class.
+    /// </summary>
+    /// <param name="serviceProvider">The scoped service provider.</param>
+    /// <param name="logger">The logger instance.</param>
+    /// <param name="meterFactory">The optional meter factory for metrics.</param>
     public CrdtEvictionService(
         IServiceProvider serviceProvider,
         ILogger<CrdtEvictionService> logger,
@@ -33,8 +39,8 @@ public sealed class CrdtEvictionService : ICrdtEvictionService, IDisposable
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
         this.meter = meterFactory?.Create("Ama.Enterprise.CRDT.Distributed.CrdtEvictionService") ?? new Meter("Ama.Enterprise.CRDT.Distributed.CrdtEvictionService");
-        this.replicasEvictedCounter = this.meter.CreateCounter<long>("crdt.eviction.replicas_evicted", "replicas", "Total replica evictions processed natively across active structures");
-        this.identitiesRebootedCounter = this.meter.CreateCounter<long>("crdt.eviction.identities_rebooted", "reboots", "Total local identities forcibly re-bootstrapped following cluster tombstones");
+        this.replicasEvictedCounter = this.meter.CreateCounter<long>("crdt.eviction.replicas_evicted", "replicas", "Total replica evictions applied across active documents");
+        this.identitiesRebootedCounter = this.meter.CreateCounter<long>("crdt.eviction.identities_rebooted", "reboots", "Total local replica identities re-bootstrapped after cluster tombstoning");
     }
 
     /// <inheritdoc />

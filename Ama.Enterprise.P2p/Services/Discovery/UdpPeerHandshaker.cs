@@ -1,6 +1,7 @@
 namespace Ama.Enterprise.P2p.Services.Discovery;
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
 using System.Net;
@@ -21,19 +22,19 @@ using Microsoft.Extensions.Options;
 public sealed class UdpPeerHandshaker : IPeerHandshaker, IDisposable
 {
     private readonly string meshId;
+    private readonly KeyValuePair<string, object?> meshTag;
     private readonly IOptionsMonitor<UdpHandshakeOptions> optionsMonitor;
-    private readonly IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor;
-    private readonly PeerEndpoint localEndpoint;
+    private readonly IPeerHandshakeCoordinator handshakeCoordinator;
     private readonly ICrdtSerializer serializer;
     private readonly ILogger<UdpPeerHandshaker> logger;
-    private readonly IPeerAuthenticator authenticator;
-    private readonly IPeerRegistry peerRegistry;
-    private readonly IFailureDetector failureDetector;
+    private readonly ConcurrentDictionary<long, Task> activeHandshakeTasks = new();
 
     private UdpClient? listener;
+    private SemaphoreSlim? handshakeConcurrencyGate;
     private int boundPort;
     private CancellationTokenSource? backgroundTaskCancellationSource;
     private Task? listenTask;
+    private long nextHandshakeTaskId;
     private bool isDisposed;
 
     private readonly Meter meter;
@@ -45,24 +46,16 @@ public sealed class UdpPeerHandshaker : IPeerHandshaker, IDisposable
     /// </summary>
     /// <param name="meshId">The identifier of the mesh this handshaker belongs to.</param>
     /// <param name="optionsMonitor">The options monitor providing <see cref="UdpHandshakeOptions"/>.</param>
-    /// <param name="nodeOptionsMonitor">The options monitor providing <see cref="P2pNodeOptions"/>.</param>
-    /// <param name="localEndpoint">The local data-plane endpoint advertised during handshakes.</param>
+    /// <param name="handshakeCoordinator">The coordinator handling inbound payload authentication and local payload creation.</param>
     /// <param name="serializer">The serializer used to encode and decode handshake payloads.</param>
     /// <param name="logger">The logger instance.</param>
-    /// <param name="authenticator">The peer authenticator used to generate and validate credentials.</param>
-    /// <param name="peerRegistry">The peer registry updated with authenticated inbound peers.</param>
-    /// <param name="failureDetector">The failure detector notified when an inbound peer authenticates.</param>
     /// <param name="meterFactory">Optional meter factory for OpenTelemetry metrics.</param>
     public UdpPeerHandshaker(
         string meshId,
         IOptionsMonitor<UdpHandshakeOptions> optionsMonitor,
-        IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor,
-        PeerEndpoint localEndpoint,
+        IPeerHandshakeCoordinator handshakeCoordinator,
         ICrdtSerializer serializer,
         ILogger<UdpPeerHandshaker> logger,
-        IPeerAuthenticator authenticator,
-        IPeerRegistry peerRegistry,
-        IFailureDetector failureDetector,
         IMeterFactory? meterFactory = null)
     {
         if (string.IsNullOrWhiteSpace(meshId))
@@ -71,23 +64,16 @@ public sealed class UdpPeerHandshaker : IPeerHandshaker, IDisposable
         }
 
         ArgumentNullException.ThrowIfNull(optionsMonitor);
-        ArgumentNullException.ThrowIfNull(nodeOptionsMonitor);
-        ArgumentNullException.ThrowIfNull(localEndpoint);
+        ArgumentNullException.ThrowIfNull(handshakeCoordinator);
         ArgumentNullException.ThrowIfNull(serializer);
         ArgumentNullException.ThrowIfNull(logger);
-        ArgumentNullException.ThrowIfNull(authenticator);
-        ArgumentNullException.ThrowIfNull(peerRegistry);
-        ArgumentNullException.ThrowIfNull(failureDetector);
 
         this.meshId = CrdtStringPool.Shared.GetOrAdd(meshId);
+        this.meshTag = new KeyValuePair<string, object?>("mesh_id", this.meshId);
         this.optionsMonitor = optionsMonitor;
-        this.nodeOptionsMonitor = nodeOptionsMonitor;
-        this.localEndpoint = localEndpoint;
+        this.handshakeCoordinator = handshakeCoordinator;
         this.serializer = serializer;
         this.logger = logger;
-        this.authenticator = authenticator;
-        this.peerRegistry = peerRegistry;
-        this.failureDetector = failureDetector;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.UdpPeerHandshaker") ?? new Meter("Ama.Enterprise.P2p.UdpPeerHandshaker");
         this.requestsSentCounter = this.meter.CreateCounter<long>("p2p.handshaker.udp.requests_sent", "requests", "Total UDP handshake requests sent");
@@ -119,6 +105,7 @@ public sealed class UdpPeerHandshaker : IPeerHandshaker, IDisposable
     {
         ObjectDisposedException.ThrowIf(isDisposed, this);
         var options = optionsMonitor.Get(meshId);
+        var maxConcurrency = Math.Max(1, options.MaxConcurrentHandshakes);
 
         listener = new UdpClient(AddressFamily.InterNetworkV6);
         listener.Client.DualMode = true;
@@ -126,8 +113,9 @@ public sealed class UdpPeerHandshaker : IPeerHandshaker, IDisposable
         listener.Client.Bind(new IPEndPoint(IPAddress.IPv6Any, options.ListenPort));
         boundPort = (listener.Client.LocalEndPoint as IPEndPoint)?.Port ?? options.ListenPort;
 
+        handshakeConcurrencyGate = new SemaphoreSlim(maxConcurrency, maxConcurrency);
         backgroundTaskCancellationSource = new CancellationTokenSource();
-        listenTask = ListenLoopAsync(backgroundTaskCancellationSource.Token);
+        listenTask = ListenLoopAsync(listener, handshakeConcurrencyGate, backgroundTaskCancellationSource.Token);
 
         logger.LogInformation(
             "[{MeshId}] UDP Peer Handshaker started listening on port {Port} (advertised as {Address}).",
@@ -140,26 +128,41 @@ public sealed class UdpPeerHandshaker : IPeerHandshaker, IDisposable
     /// <inheritdoc />
     public async Task StopListeningAsync(CancellationToken cancellationToken)
     {
-        if (backgroundTaskCancellationSource is null)
+        var cts = Interlocked.Exchange(ref backgroundTaskCancellationSource, null);
+        if (cts is null)
         {
             return;
         }
 
-        await backgroundTaskCancellationSource.CancelAsync().ConfigureAwait(false);
+        await cts.CancelAsync().ConfigureAwait(false);
+        cts.Dispose();
 
-        if (listenTask is not null)
+        var udpListener = Interlocked.Exchange(ref listener, null);
+        udpListener?.Close();
+        boundPort = 0;
+
+        var task = Interlocked.Exchange(ref listenTask, null);
+        if (task is not null)
         {
             try
             {
-                await listenTask.ConfigureAwait(false);
+                await task.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
             }
         }
 
-        listener?.Close();
-        boundPort = 0;
+        if (!activeHandshakeTasks.IsEmpty)
+        {
+            try
+            {
+                await Task.WhenAll(activeHandshakeTasks.Values).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
     }
 
     /// <inheritdoc />
@@ -215,8 +218,8 @@ public sealed class UdpPeerHandshaker : IPeerHandshaker, IDisposable
 
             var requestBytes = serializer.SerializeToBytes(localPayload);
 
-            await client.SendAsync(requestBytes, requestBytes.Length, endpoint).ConfigureAwait(false);
-            requestsSentCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", meshId));
+            await client.SendAsync(requestBytes, endpoint, timeoutCts.Token).ConfigureAwait(false);
+            requestsSentCounter.Add(1, meshTag);
 
             var result = await client.ReceiveAsync(timeoutCts.Token).ConfigureAwait(false);
             return serializer.DeserializeFromBytes<PeerHandshakePayload>(result.Buffer);
@@ -241,95 +244,150 @@ public sealed class UdpPeerHandshaker : IPeerHandshaker, IDisposable
             return;
         }
 
-        backgroundTaskCancellationSource?.Cancel();
-        backgroundTaskCancellationSource?.Dispose();
-        listener?.Dispose();
+        var cts = Interlocked.Exchange(ref backgroundTaskCancellationSource, null);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            cts.Dispose();
+        }
+
+        Interlocked.Exchange(ref listenTask, null);
+
+        var udpListener = Interlocked.Exchange(ref listener, null);
+        udpListener?.Dispose();
+        boundPort = 0;
+
         meter.Dispose();
         isDisposed = true;
     }
 
-    private async Task ListenLoopAsync(CancellationToken token)
+    private async Task ListenLoopAsync(UdpClient udpListener, SemaphoreSlim concurrencyGate, CancellationToken token)
     {
-        if (listener is null)
+        while (!token.IsCancellationRequested)
         {
-            return;
-        }
-
-        var nodeOptions = nodeOptionsMonitor.Get(meshId);
-        var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
-
-        try
-        {
-            while (!token.IsCancellationRequested)
+            var permitAcquired = false;
+            try
             {
-                var result = await listener.ReceiveAsync(token).ConfigureAwait(false);
+                await concurrencyGate.WaitAsync(token).ConfigureAwait(false);
+                permitAcquired = true;
 
-                try
+                var result = await udpListener.ReceiveAsync(token).ConfigureAwait(false);
+
+                var taskId = Interlocked.Increment(ref nextHandshakeTaskId);
+                permitAcquired = false;
+                var handshakeTask = Task.Run(
+                    () => ProcessInboundHandshakeAsync(udpListener, result, concurrencyGate, taskId, token),
+                    CancellationToken.None);
+
+                activeHandshakeTasks[taskId] = handshakeTask;
+                if (handshakeTask.IsCompleted)
                 {
-                    requestsReceivedCounter.Add(1, tags);
-                    var remotePayload = serializer.DeserializeFromBytes<PeerHandshakePayload>(result.Buffer);
-
-                    if (remotePayload.Node.Id.Value == nodeOptions.LocalPeerId ||
-                        remotePayload.Node.Id.Value == Guid.Empty ||
-                        remotePayload.Node.Endpoint is null)
-                    {
-                        continue;
-                    }
-
-                    bool isAuthenticated;
-                    try
-                    {
-                        var remoteHandshakeData = remotePayload.HandshakeData ?? Array.Empty<byte>();
-                        isAuthenticated = await authenticator
-                            .AuthenticateAsync(remotePayload.Node, remoteHandshakeData, token)
-                            .ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (token.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception authEx)
-                    {
-                        logger.LogWarning(authEx, "[{MeshId}] Inbound UDP handshake authentication failed for {PeerId}.", meshId, remotePayload.Node.Id.Value);
-                        continue;
-                    }
-
-                    if (!isAuthenticated)
-                    {
-                        logger.LogDebug("[{MeshId}] Rejected unauthenticated inbound UDP handshake from {PeerId}.", meshId, remotePayload.Node.Id.Value);
-                        continue;
-                    }
-
-                    await failureDetector.RecordHeartbeatAsync(remotePayload.Node.Id, token).ConfigureAwait(false);
-                    await peerRegistry.AddOrUpdatePeerAsync(meshId, remotePayload.Node, PeerStatus.Active, token).ConfigureAwait(false);
-
-                    var localNode = new PeerNode(new PeerId(nodeOptions.LocalPeerId), localEndpoint);
-                    var localHandshakeData = await authenticator.GetLocalHandshakeDataAsync(token).ConfigureAwait(false);
-                    var responsePayload = new PeerHandshakePayload
-                    {
-                        Node = localNode,
-                        HandshakeData = localHandshakeData.IsEmpty ? Array.Empty<byte>() : localHandshakeData.ToArray()
-                    };
-
-                    var responseBytes = serializer.SerializeToBytes(responsePayload);
-                    await listener.SendAsync(responseBytes, responseBytes.Length, result.RemoteEndPoint).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (token.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogTrace(ex, "[{MeshId}] Failed to process inbound UDP handshake request.", meshId);
+                    activeHandshakeTasks.TryRemove(taskId, out _);
                 }
             }
+            catch (OperationCanceledException)
+            {
+                if (permitAcquired)
+                {
+                    concurrencyGate.Release();
+                }
+
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                if (permitAcquired)
+                {
+                    concurrencyGate.Release();
+                }
+
+                break;
+            }
+            catch (SocketException ex)
+            {
+                if (permitAcquired)
+                {
+                    concurrencyGate.Release();
+                }
+
+                if (token.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                logger.LogDebug(ex, "[{MeshId}] UDP handshaker listener socket exception.", meshId);
+            }
+            catch (Exception ex)
+            {
+                if (permitAcquired)
+                {
+                    concurrencyGate.Release();
+                }
+
+                if (token.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                logger.LogTrace(ex, "[{MeshId}] Unexpected error in UDP handshaker receive loop.", meshId);
+            }
+        }
+    }
+
+    private async Task ProcessInboundHandshakeAsync(
+        UdpClient udpListener,
+        UdpReceiveResult result,
+        SemaphoreSlim concurrencyGate,
+        long taskId,
+        CancellationToken token)
+    {
+        try
+        {
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            requestsReceivedCounter.Add(1, meshTag);
+
+            var remotePayload = serializer.DeserializeFromBytes<PeerHandshakePayload>(result.Buffer);
+            var authenticatedPeer = await handshakeCoordinator
+                .AuthenticateInboundHandshakeAsync(remotePayload, registerPeer: true, token)
+                .ConfigureAwait(false);
+
+            if (!authenticatedPeer.HasValue)
+            {
+                return;
+            }
+
+            var responsePayload = await handshakeCoordinator
+                .CreateLocalPayloadAsync(token)
+                .ConfigureAwait(false);
+
+            var responseBytes = serializer.SerializeToBytes(responsePayload);
+            await udpListener.SendAsync(responseBytes, result.RemoteEndPoint, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
         }
-        catch (SocketException ex)
+        catch (ObjectDisposedException)
         {
-            logger.LogDebug(ex, "[{MeshId}] UDP handshaker listener socket exception.", meshId);
+        }
+        catch (Exception ex)
+        {
+            logger.LogTrace(ex, "[{MeshId}] Failed to process inbound UDP handshake request.", meshId);
+        }
+        finally
+        {
+            activeHandshakeTasks.TryRemove(taskId, out _);
+            concurrencyGate.Release();
         }
     }
 

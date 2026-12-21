@@ -81,28 +81,32 @@ public sealed class StaticPeerDiscoveryTests
             .AddTarget("mqtt://peer-1")
             .AddTarget("10.0.0.6:8081");
 
-        var mockCoordinator = new Mock<IPeerHandshakeCoordinator>();
-        mockCoordinator
-            .Setup(c => c.HandshakeAsync(It.IsAny<HandshakeAddress>(), false, It.IsAny<CancellationToken>()))
-            .ReturnsAsync((HandshakeAddress address, bool _, CancellationToken _) =>
-                new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("127.0.0.1", Math.Abs(address.GetHashCode() % 50000) + 1000)));
+        var harness = CreateDiscoveryWithCoordinator(options);
+        harness.Handshaker
+            .Setup(h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), It.IsAny<HandshakeAddress>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((PeerHandshakePayload _, HandshakeAddress address, CancellationToken _) =>
+                new PeerHandshakePayload
+                {
+                    Node = new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("127.0.0.1", Math.Abs(address.GetHashCode() % 50000) + 1000)),
+                    HandshakeData = Array.Empty<byte>()
+                });
 
-        using var discovery = CreateDiscovery(options, mockCoordinator.Object);
+        using var discovery = harness.Discovery;
 
         var discovered = (await discovery.DiscoverPeersAsync(CancellationToken.None)).ToList();
 
         discovered.Count.ShouldBe(4);
-        mockCoordinator.Verify(
-            c => c.HandshakeAsync(HandshakeAddress.Parse("https://node-a.example.com:8443/prefix"), false, It.IsAny<CancellationToken>()),
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), HandshakeAddress.Parse("https://node-a.example.com:8443/prefix"), It.IsAny<CancellationToken>()),
             Times.Once);
-        mockCoordinator.Verify(
-            c => c.HandshakeAsync(HandshakeAddress.Parse("udp://10.0.0.5:9001"), false, It.IsAny<CancellationToken>()),
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), HandshakeAddress.Parse("udp://10.0.0.5:9001"), It.IsAny<CancellationToken>()),
             Times.Once);
-        mockCoordinator.Verify(
-            c => c.HandshakeAsync(HandshakeAddress.Parse("mqtt://peer-1"), false, It.IsAny<CancellationToken>()),
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), HandshakeAddress.Parse("mqtt://peer-1"), It.IsAny<CancellationToken>()),
             Times.Once);
-        mockCoordinator.Verify(
-            c => c.HandshakeAsync(HandshakeAddress.Parse("10.0.0.6:8081"), false, It.IsAny<CancellationToken>()),
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), HandshakeAddress.Parse("10.0.0.6:8081"), It.IsAny<CancellationToken>()),
             Times.Once);
     }
 
@@ -117,22 +121,26 @@ public sealed class StaticPeerDiscoveryTests
             .AddTarget(remoteAddress);
 
         var remotePeer = new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("10.0.0.2", 8080));
-        var mockCoordinator = new Mock<IPeerHandshakeCoordinator>();
-        mockCoordinator.Setup(c => c.LocalHandshakeAddress).Returns(localAddress);
-        mockCoordinator
-            .Setup(c => c.HandshakeAsync(remoteAddress, false, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(remotePeer);
+        var harness = CreateDiscoveryWithCoordinator(options);
+        harness.Handshaker.Setup(h => h.LocalHandshakeAddress).Returns(localAddress);
+        harness.Handshaker
+            .Setup(h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), remoteAddress, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PeerHandshakePayload
+            {
+                Node = remotePeer,
+                HandshakeData = Array.Empty<byte>()
+            });
 
-        using var discovery = CreateDiscovery(options, mockCoordinator.Object);
+        using var discovery = harness.Discovery;
 
         var discovered = (await discovery.DiscoverPeersAsync(CancellationToken.None)).ToList();
 
         discovered.ShouldBe(new[] { remotePeer });
-        mockCoordinator.Verify(
-            c => c.HandshakeAsync(localAddress, It.IsAny<bool>(), It.IsAny<CancellationToken>()),
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), localAddress, It.IsAny<CancellationToken>()),
             Times.Never);
-        mockCoordinator.Verify(
-            c => c.HandshakeAsync(remoteAddress, false, It.IsAny<CancellationToken>()),
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), remoteAddress, It.IsAny<CancellationToken>()),
             Times.Once);
     }
 
@@ -152,22 +160,26 @@ public sealed class StaticPeerDiscoveryTests
             .AddTarget(slowTarget)
             .AddTarget(healthyTarget);
 
-        var mockCoordinator = new Mock<IPeerHandshakeCoordinator>();
-        mockCoordinator
-            .Setup(c => c.HandshakeAsync(failingTarget, false, It.IsAny<CancellationToken>()))
+        var harness = CreateDiscoveryWithCoordinator(options);
+        harness.Handshaker
+            .Setup(h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), failingTarget, It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("Simulated network failure."));
-        mockCoordinator
-            .Setup(c => c.HandshakeAsync(slowTarget, false, It.IsAny<CancellationToken>()))
-            .Returns(async (HandshakeAddress _, bool _, CancellationToken ct) =>
+        harness.Handshaker
+            .Setup(h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), slowTarget, It.IsAny<CancellationToken>()))
+            .Returns(async (PeerHandshakePayload _, HandshakeAddress _, CancellationToken ct) =>
             {
                 await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
-                return (PeerNode?)null;
+                return (PeerHandshakePayload?)null;
             });
-        mockCoordinator
-            .Setup(c => c.HandshakeAsync(healthyTarget, false, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(healthyPeer);
+        harness.Handshaker
+            .Setup(h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), healthyTarget, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PeerHandshakePayload
+            {
+                Node = healthyPeer,
+                HandshakeData = Array.Empty<byte>()
+            });
 
-        using var discovery = CreateDiscovery(options, mockCoordinator.Object);
+        using var discovery = harness.Discovery;
 
         var discovered = (await discovery.DiscoverPeersAsync(CancellationToken.None)).ToList();
 
@@ -183,16 +195,16 @@ public sealed class StaticPeerDiscoveryTests
             DiscoveryTimeout = TimeSpan.FromSeconds(10)
         }.AddTarget(target);
 
-        var mockCoordinator = new Mock<IPeerHandshakeCoordinator>();
-        mockCoordinator
-            .Setup(c => c.HandshakeAsync(target, false, It.IsAny<CancellationToken>()))
-            .Returns(async (HandshakeAddress _, bool _, CancellationToken ct) =>
+        var harness = CreateDiscoveryWithCoordinator(options);
+        harness.Handshaker
+            .Setup(h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), target, It.IsAny<CancellationToken>()))
+            .Returns(async (PeerHandshakePayload _, HandshakeAddress _, CancellationToken ct) =>
             {
                 await Task.Delay(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
-                return (PeerNode?)null;
+                return (PeerHandshakePayload?)null;
             });
 
-        using var discovery = CreateDiscovery(options, mockCoordinator.Object);
+        using var discovery = harness.Discovery;
         using var cts = new CancellationTokenSource();
         await cts.CancelAsync();
 
@@ -212,7 +224,12 @@ public sealed class StaticPeerDiscoveryTests
 
         discovered.ShouldBeEmpty();
         mockCoordinator.Verify(
-            c => c.HandshakeAsync(It.IsAny<HandshakeAddress>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
+            c => c.HandshakeBatchAsync(
+                It.IsAny<System.Collections.Generic.IEnumerable<HandshakeAddress>>(),
+                It.IsAny<TimeSpan>(),
+                It.IsAny<bool>(),
+                It.IsAny<int?>(),
+                It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
@@ -245,6 +262,37 @@ public sealed class StaticPeerDiscoveryTests
         discovery.ShouldBeOfType<StaticPeerDiscovery>();
     }
 
+    private static StaticDiscoveryHarness CreateDiscoveryWithCoordinator(StaticPeerDiscoveryOptions options)
+    {
+        var nodeOptions = new P2pNodeOptions { LocalPeerId = Guid.NewGuid() };
+        var mockNodeOptionsMonitor = new Mock<IOptionsMonitor<P2pNodeOptions>>();
+        mockNodeOptionsMonitor.Setup(m => m.Get(TestMeshId)).Returns(nodeOptions);
+
+        var mockHandshaker = new Mock<IPeerHandshaker>();
+        var mockAuthenticator = new Mock<IPeerAuthenticator>();
+        var mockFailureDetector = new Mock<IFailureDetector>();
+        var mockPeerRegistry = new Mock<IPeerRegistry>();
+
+        mockAuthenticator
+            .Setup(a => a.GetLocalHandshakeDataAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(ReadOnlyMemory<byte>.Empty);
+        mockAuthenticator
+            .Setup(a => a.AuthenticateAsync(It.IsAny<PeerNode>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        var coordinator = new PeerHandshakeCoordinator(
+            TestMeshId,
+            mockNodeOptionsMonitor.Object,
+            new TcpPeerEndpoint("127.0.0.1", 8080),
+            mockHandshaker.Object,
+            mockAuthenticator.Object,
+            mockFailureDetector.Object,
+            mockPeerRegistry.Object,
+            NullLogger<PeerHandshakeCoordinator>.Instance);
+
+        return new StaticDiscoveryHarness(CreateDiscovery(options, coordinator), mockHandshaker);
+    }
+
     private static StaticPeerDiscovery CreateDiscovery(
         StaticPeerDiscoveryOptions options,
         IPeerHandshakeCoordinator coordinator)
@@ -258,4 +306,8 @@ public sealed class StaticPeerDiscoveryTests
             coordinator,
             NullLogger<StaticPeerDiscovery>.Instance);
     }
+
+    private readonly record struct StaticDiscoveryHarness(
+        StaticPeerDiscovery Discovery,
+        Mock<IPeerHandshaker> Handshaker);
 }

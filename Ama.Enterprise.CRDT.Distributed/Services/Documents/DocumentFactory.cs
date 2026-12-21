@@ -4,7 +4,10 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Ama.CRDT.Models.Aot;
 using Ama.CRDT.Services;
+using Ama.CRDT.Services.GarbageCollection;
+using Ama.CRDT.Services.Journaling;
 using Ama.CRDT.Services.Pooling;
 using Ama.CRDT.Services.Providers;
 using Ama.CRDT.Services.Serialization;
@@ -12,6 +15,7 @@ using Ama.Enterprise.CRDT.Distributed;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
+using Ama.Enterprise.CRDT.Distributed.Services.Documents.Buffers;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
 using Ama.Enterprise.CRDT.Distributed.Services.Observers;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
@@ -75,7 +79,7 @@ internal sealed class DocumentFactory<TState> : IDocumentFactory where TState : 
         return doc;
     }
 
-    public async ValueTask<byte[]> TryLoadSerializedDocumentFromStorageAsync(
+    public ValueTask<byte[]> TryLoadSerializedDocumentFromStorageAsync(
         IServiceProvider serviceProvider,
         string shardId,
         string documentId,
@@ -84,55 +88,18 @@ internal sealed class DocumentFactory<TState> : IDocumentFactory where TState : 
         ArgumentNullException.ThrowIfNull(serviceProvider);
         if (string.IsNullOrWhiteSpace(documentId))
         {
-            return Array.Empty<byte>();
+            return new ValueTask<byte[]>(Array.Empty<byte>());
         }
 
         var deps = GetOrCreateDependencies(serviceProvider);
-        var compositeKey = string.IsNullOrWhiteSpace(TypeAlias) || typeof(TState) == typeof(CrdtRegistryState)
-            ? documentId
-            : CrdtRegistryEntry.GetRegistryKey(TypeAlias, documentId);
-
-        var rawBytes = await deps.Storage.LoadSerializedDocumentAsync(shardId, compositeKey, cancellationToken).ConfigureAwait(false);
-        if ((rawBytes == null || rawBytes.Length == 0) && !string.Equals(compositeKey, documentId, StringComparison.Ordinal))
-        {
-            rawBytes = await deps.Storage.LoadSerializedDocumentAsync(shardId, documentId, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (rawBytes == null || rawBytes.Length == 0)
-        {
-            rawBytes = await deps.Storage.LoadSerializedDocumentFromAnyShardAsync(compositeKey, cancellationToken).ConfigureAwait(false);
-            if ((rawBytes == null || rawBytes.Length == 0) && !string.Equals(compositeKey, documentId, StringComparison.Ordinal))
-            {
-                rawBytes = await deps.Storage.LoadSerializedDocumentFromAnyShardAsync(documentId, cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        if (rawBytes is { Length: > 0 })
-        {
-            return rawBytes;
-        }
-
-        var loaded = await deps.Storage.LoadDocumentAsync<TState>(shardId, compositeKey, cancellationToken).ConfigureAwait(false);
-        if (loaded == null && !string.Equals(compositeKey, documentId, StringComparison.Ordinal))
-        {
-            loaded = await deps.Storage.LoadDocumentAsync<TState>(shardId, documentId, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (loaded == null)
-        {
-            loaded = await deps.Storage.LoadDocumentFromAnyShardAsync<TState>(compositeKey, cancellationToken).ConfigureAwait(false);
-            if (loaded == null && !string.Equals(compositeKey, documentId, StringComparison.Ordinal))
-            {
-                loaded = await deps.Storage.LoadDocumentFromAnyShardAsync<TState>(documentId, cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        if (loaded == null)
-        {
-            return Array.Empty<byte>();
-        }
-
-        return deps.Serializer.SerializeToBytes(loaded.Value);
+        var effectiveAlias = typeof(TState) == typeof(CrdtRegistryState) ? null : TypeAlias;
+        return DocumentStorageHydrator<TState>.TryLoadSerializedBytesAsync(
+            deps.Storage,
+            deps.Serializer,
+            shardId,
+            documentId,
+            effectiveAlias,
+            cancellationToken);
     }
 
     internal static DistributedCrdtDocument<TState> CreateDocumentInstance(
@@ -160,11 +127,21 @@ internal sealed class DocumentFactory<TState> : IDocumentFactory where TState : 
             deps.DistributionManager,
             deps.CommandPipeline,
             deps.Telemetry,
+            deps.MemoryEstimator,
+            stringPool ?? deps.StringPool,
             deps.StateObservers,
             deps.PatchObservers,
             typeAlias,
-            stringPool ?? deps.StringPool,
-            residencyMode);
+            residencyMode,
+            deps.PackedBufferLruCache,
+            deps.Patcher,
+            deps.OperationJournal,
+            deps.ReplicaContext,
+            deps.ScopeContext,
+            deps.CompactionPolicyFactories,
+            deps.AotContexts,
+            deps.PostMutationHook,
+            postMutationHookResolved: true);
     }
 
     private DistributedCrdtDocument<TState> CreateTypedDocument(IServiceProvider serviceProvider, string documentId)
@@ -196,16 +173,27 @@ internal sealed class DocumentFactory<TState> : IDocumentFactory where TState : 
             deps.DistributionManager,
             deps.CommandPipeline,
             deps.Telemetry,
+            deps.MemoryEstimator,
+            deps.StringPool,
             deps.StateObservers,
             deps.PatchObservers,
             TypeAlias,
-            deps.StringPool,
-            residencyModeOverride);
+            residencyModeOverride,
+            deps.PackedBufferLruCache,
+            deps.Patcher,
+            deps.OperationJournal,
+            deps.ReplicaContext,
+            deps.ScopeContext,
+            deps.CompactionPolicyFactories,
+            deps.AotContexts,
+            deps.PostMutationHook,
+            postMutationHookResolved: true);
     }
 
     private static ScopedDocumentDependencies GetOrCreateDependencies(IServiceProvider serviceProvider)
     {
-        return ScopedCache.GetValue(serviceProvider, static sp => new ScopedDocumentDependencies(sp));
+        var decoratedSp = SystemRegistryServiceProvider.ResolveOrWrap(serviceProvider);
+        return ScopedCache.GetValue(decoratedSp, static sp => new ScopedDocumentDependencies(sp));
     }
 
     private sealed class ScopedDocumentDependencies
@@ -216,50 +204,51 @@ internal sealed class DocumentFactory<TState> : IDocumentFactory where TState : 
         public ICrdtApplicator SyncApplicator { get; }
         public IAsyncCrdtMerger Merger { get; }
         public ICrdtMetadataManager MetadataManager { get; }
+        public IAsyncCrdtPatcher? Patcher { get; }
         public IOptions<DistributedCrdtOptions> Options { get; }
         public ICrdtSerializer Serializer { get; }
         public IDistributedCrdtStorage Storage { get; }
+        public ICrdtOperationJournal? OperationJournal { get; }
+        public ReplicaContext? ReplicaContext { get; }
+        public CrdtScopeContext? ScopeContext { get; }
         public ILogger<DistributedCrdtDocument<TState>> Logger { get; }
         public IDocumentIdProvider DocumentIdProvider { get; }
         public IShardIdProvider ShardIdProvider { get; }
         public IShardDistributionManager DistributionManager { get; }
         public IDocumentCommandPipeline CommandPipeline { get; }
         public IDistributedCrdtTelemetry Telemetry { get; }
+        public ICrdtMemoryEstimator MemoryEstimator { get; }
         public IDocumentStateObserver<TState>[] StateObservers { get; }
         public IDocumentPatchObserver[] PatchObservers { get; }
         public ICrdtStringPool StringPool { get; }
+        public ICrdtPackedBufferLruCache? PackedBufferLruCache { get; }
+        public ICompactionPolicyFactory[] CompactionPolicyFactories { get; }
+        public CrdtAotContext[] AotContexts { get; }
+        public IDocumentPostMutationHook<TState>? PostMutationHook { get; }
 
         public ScopedDocumentDependencies(IServiceProvider sp)
         {
-            DecoratedServiceProvider = sp is SystemRegistryServiceProvider ? sp : new SystemRegistryServiceProvider(sp);
+            DecoratedServiceProvider = SystemRegistryServiceProvider.ResolveOrWrap(sp);
             VersionVectorManager = DecoratedServiceProvider.GetRequiredService<IShardVersionVectorManager>();
             Applicator = DecoratedServiceProvider.GetRequiredService<IAsyncCrdtApplicator>();
             SyncApplicator = DecoratedServiceProvider.GetRequiredService<ICrdtApplicator>();
             Merger = DecoratedServiceProvider.GetRequiredService<IAsyncCrdtMerger>();
             MetadataManager = DecoratedServiceProvider.GetRequiredService<ICrdtMetadataManager>();
+            Patcher = DecoratedServiceProvider.GetService<IAsyncCrdtPatcher>();
             Options = DecoratedServiceProvider.GetRequiredService<IOptions<DistributedCrdtOptions>>();
             Serializer = DecoratedServiceProvider.GetRequiredService<ICrdtSerializer>();
             Storage = DecoratedServiceProvider.GetRequiredService<IDistributedCrdtStorage>();
+            OperationJournal = DecoratedServiceProvider.GetService<ICrdtOperationJournal>();
+            ReplicaContext = DecoratedServiceProvider.GetService<ReplicaContext>();
+            ScopeContext = DecoratedServiceProvider.GetService<CrdtScopeContext>();
             Logger = DecoratedServiceProvider.GetRequiredService<ILogger<DistributedCrdtDocument<TState>>>();
-
-            var rawDocIdProvider = DecoratedServiceProvider.GetRequiredService<IDocumentIdProvider>();
-            DocumentIdProvider = rawDocIdProvider as SystemRegistryDocumentIdProviderDecorator
-                ?? new SystemRegistryDocumentIdProviderDecorator(rawDocIdProvider);
-
-            var resolvedShardProvider = DecoratedServiceProvider.GetRequiredService<IShardIdProvider>();
-            if (resolvedShardProvider is SystemRegistryShardIdProviderDecorator existingShardDecorator)
-            {
-                existingShardDecorator.EnsureInnerResolved(DecoratedServiceProvider);
-                ShardIdProvider = existingShardDecorator;
-            }
-            else
-            {
-                ShardIdProvider = new SystemRegistryShardIdProviderDecorator(resolvedShardProvider);
-            }
+            DocumentIdProvider = DecoratedServiceProvider.GetRequiredService<IDocumentIdProvider>();
+            ShardIdProvider = DecoratedServiceProvider.GetRequiredService<IShardIdProvider>();
 
             DistributionManager = DecoratedServiceProvider.GetRequiredService<IShardDistributionManager>();
             CommandPipeline = DecoratedServiceProvider.GetRequiredService<IDocumentCommandPipeline>();
             Telemetry = DecoratedServiceProvider.GetRequiredService<IDistributedCrdtTelemetry>();
+            MemoryEstimator = DecoratedServiceProvider.GetRequiredService<ICrdtMemoryEstimator>();
 
             var stateObs = DecoratedServiceProvider.GetServices<IDocumentStateObserver<TState>>();
             StateObservers = stateObs as IDocumentStateObserver<TState>[] ?? new List<IDocumentStateObserver<TState>>(stateObs).ToArray();
@@ -268,6 +257,14 @@ internal sealed class DocumentFactory<TState> : IDocumentFactory where TState : 
             PatchObservers = patchObs as IDocumentPatchObserver[] ?? new List<IDocumentPatchObserver>(patchObs).ToArray();
 
             StringPool = DecoratedServiceProvider.GetService<ICrdtStringPool>() ?? CrdtStringPool.Shared;
+            PackedBufferLruCache = DecoratedServiceProvider.GetService<ICrdtPackedBufferLruCache>();
+
+            var policyFactories = DecoratedServiceProvider.GetServices<ICompactionPolicyFactory>();
+            CompactionPolicyFactories = policyFactories as ICompactionPolicyFactory[] ?? new List<ICompactionPolicyFactory>(policyFactories).ToArray();
+
+            var resolvedAotContexts = DecoratedServiceProvider.GetServices<CrdtAotContext>();
+            AotContexts = resolvedAotContexts as CrdtAotContext[] ?? new List<CrdtAotContext>(resolvedAotContexts).ToArray();
+            PostMutationHook = DecoratedServiceProvider.GetService<IDocumentPostMutationHook<TState>>();
         }
     }
 }

@@ -1,9 +1,12 @@
 namespace Ama.Enterprise.CRDT.Distributed.Models;
 
+using System;
+using System.Collections.Generic;
+
 /// <summary>
 /// Configuration options for the Distributed CRDT module.
 /// </summary>
-public sealed class DistributedCrdtOptions
+public sealed class DistributedCrdtOptions : IEquatable<DistributedCrdtOptions>
 {
     /// <summary>
     /// Gets or sets a value indicating whether active mode is enabled.
@@ -416,4 +419,179 @@ public sealed class DistributedCrdtOptions
     /// Defaults to 5,000 milliseconds (5 seconds). Must be greater than 0.
     /// </summary>
     public int StripeWatchdogStallThresholdMilliseconds { get; set; } = 5_000;
+
+    /// <inheritdoc />
+    public bool Equals(DistributedCrdtOptions? other)
+    {
+        if (other is null)
+        {
+            return false;
+        }
+
+        if (ReferenceEquals(this, other))
+        {
+            return true;
+        }
+
+        return ActiveSyncEnabled == other.ActiveSyncEnabled &&
+               DefaultDocumentResidencyMode == other.DefaultDocumentResidencyMode &&
+               PackedDocumentLruCacheSize == other.PackedDocumentLruCacheSize &&
+               ActiveSyncDebounceMilliseconds == other.ActiveSyncDebounceMilliseconds &&
+               ActiveSyncMaxBatchSize == other.ActiveSyncMaxBatchSize &&
+               CheckpointIntervalSeconds == other.CheckpointIntervalSeconds &&
+               MaintenanceIntervalSeconds == other.MaintenanceIntervalSeconds &&
+               AntiEntropyInitialDelaySeconds == other.AntiEntropyInitialDelaySeconds &&
+               AntiEntropyInitialMaxJitterMilliseconds == other.AntiEntropyInitialMaxJitterMilliseconds &&
+               AntiEntropyIntervalSeconds == other.AntiEntropyIntervalSeconds &&
+               AntiEntropyStartupDurationSeconds == other.AntiEntropyStartupDurationSeconds &&
+               AntiEntropyStartupIntervalSeconds == other.AntiEntropyStartupIntervalSeconds &&
+               TopologyStabilizationDelayMilliseconds == other.TopologyStabilizationDelayMilliseconds &&
+               AntiEntropyBusyQueueThreshold == other.AntiEntropyBusyQueueThreshold &&
+               AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds == other.AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds &&
+               AntiEntropyMaxAdaptiveIntervalSeconds == other.AntiEntropyMaxAdaptiveIntervalSeconds &&
+               MaxConcurrentSnapshotPulls == other.MaxConcurrentSnapshotPulls &&
+               SnapshotPullPageSize == other.SnapshotPullPageSize &&
+               SnapshotPullMaxResponseBytes == other.SnapshotPullMaxResponseBytes &&
+               SnapshotPullTimeoutMilliseconds == other.SnapshotPullTimeoutMilliseconds &&
+               MaxServingConcurrentSnapshotPulls == other.MaxServingConcurrentSnapshotPulls &&
+               PeerEvictionTtlSeconds == other.PeerEvictionTtlSeconds &&
+               PeerTombstoneCooldownSeconds == other.PeerTombstoneCooldownSeconds &&
+               DynamicScopeIdleTtlSeconds == other.DynamicScopeIdleTtlSeconds &&
+               JournalSoftTrimThreshold == other.JournalSoftTrimThreshold &&
+               JournalHardTrimThreshold == other.JournalHardTrimThreshold &&
+               CompactionTtlSeconds == other.CompactionTtlSeconds &&
+               CompactionIntervalSeconds == other.CompactionIntervalSeconds &&
+               AvoidBlindCheckpointWrites == other.AvoidBlindCheckpointWrites &&
+               ChannelCapacity == other.ChannelCapacity &&
+               ShardReplicationFactor == other.ShardReplicationFactor &&
+               VirtualNodesPerReplica == other.VirtualNodesPerReplica &&
+               EnableSharding == other.EnableSharding &&
+               RpcTimeoutMilliseconds == other.RpcTimeoutMilliseconds &&
+               RpcMaxRetries == other.RpcMaxRetries &&
+               RpcRetryDelayMilliseconds == other.RpcRetryDelayMilliseconds &&
+               JournalMode == other.JournalMode &&
+               WalChannelCapacity == other.WalChannelCapacity &&
+               WalMaxBatchSize == other.WalMaxBatchSize &&
+               WalFlushIntervalMilliseconds == other.WalFlushIntervalMilliseconds &&
+               string.Equals(WalDirectoryPath, other.WalDirectoryPath, StringComparison.Ordinal) &&
+               InitializationMaxRetries == other.InitializationMaxRetries &&
+               InitializationRetryDelayMilliseconds == other.InitializationRetryDelayMilliseconds &&
+               EnableGracefulShutdown == other.EnableGracefulShutdown &&
+               ShutdownTimeoutMilliseconds == other.ShutdownTimeoutMilliseconds &&
+               FlushModeOnShutdown == other.FlushModeOnShutdown &&
+               AreStringListsEqual(ShutdownPosixSignals, other.ShutdownPosixSignals) &&
+               WatchAzureWebJobsShutdownFile == other.WatchAzureWebJobsShutdownFile &&
+               MaintenanceSoftGcMode == other.MaintenanceSoftGcMode &&
+               MaintenanceSoftGcFragmentationPercent == other.MaintenanceSoftGcFragmentationPercent &&
+               MaintenanceHardGcFragmentationPercent == other.MaintenanceHardGcFragmentationPercent &&
+               MaintenanceCompactLohOnHardGc == other.MaintenanceCompactLohOnHardGc &&
+               ThrowOnCrossStripeSynchronousWait == other.ThrowOnCrossStripeSynchronousWait &&
+               MaxCommandSpawnDepth == other.MaxCommandSpawnDepth &&
+               ThrowOnMaxCommandSpawnDepthExceeded == other.ThrowOnMaxCommandSpawnDepthExceeded &&
+               EnableStripeWatchdog == other.EnableStripeWatchdog &&
+               StripeWatchdogStallThresholdMilliseconds == other.StripeWatchdogStallThresholdMilliseconds;
+    }
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as DistributedCrdtOptions);
+
+    /// <inheritdoc />
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(ActiveSyncEnabled);
+        hash.Add(DefaultDocumentResidencyMode);
+        hash.Add(PackedDocumentLruCacheSize);
+        hash.Add(ActiveSyncDebounceMilliseconds);
+        hash.Add(ActiveSyncMaxBatchSize);
+        hash.Add(CheckpointIntervalSeconds);
+        hash.Add(MaintenanceIntervalSeconds);
+        hash.Add(AntiEntropyInitialDelaySeconds);
+        hash.Add(AntiEntropyInitialMaxJitterMilliseconds);
+        hash.Add(AntiEntropyIntervalSeconds);
+        hash.Add(AntiEntropyStartupDurationSeconds);
+        hash.Add(AntiEntropyStartupIntervalSeconds);
+        hash.Add(TopologyStabilizationDelayMilliseconds);
+        hash.Add(AntiEntropyBusyQueueThreshold);
+        hash.Add(AntiEntropyAdaptiveDelayPerThousandItemsMilliseconds);
+        hash.Add(AntiEntropyMaxAdaptiveIntervalSeconds);
+        hash.Add(MaxConcurrentSnapshotPulls);
+        hash.Add(SnapshotPullPageSize);
+        hash.Add(SnapshotPullMaxResponseBytes);
+        hash.Add(SnapshotPullTimeoutMilliseconds);
+        hash.Add(MaxServingConcurrentSnapshotPulls);
+        hash.Add(PeerEvictionTtlSeconds);
+        hash.Add(PeerTombstoneCooldownSeconds);
+        hash.Add(DynamicScopeIdleTtlSeconds);
+        hash.Add(JournalSoftTrimThreshold);
+        hash.Add(JournalHardTrimThreshold);
+        hash.Add(CompactionTtlSeconds);
+        hash.Add(CompactionIntervalSeconds);
+        hash.Add(AvoidBlindCheckpointWrites);
+        hash.Add(ChannelCapacity);
+        hash.Add(ShardReplicationFactor);
+        hash.Add(VirtualNodesPerReplica);
+        hash.Add(EnableSharding);
+        hash.Add(RpcTimeoutMilliseconds);
+        hash.Add(RpcMaxRetries);
+        hash.Add(RpcRetryDelayMilliseconds);
+        hash.Add(JournalMode);
+        hash.Add(WalChannelCapacity);
+        hash.Add(WalMaxBatchSize);
+        hash.Add(WalFlushIntervalMilliseconds);
+        hash.Add(WalDirectoryPath, StringComparer.Ordinal);
+        hash.Add(InitializationMaxRetries);
+        hash.Add(InitializationRetryDelayMilliseconds);
+        hash.Add(EnableGracefulShutdown);
+        hash.Add(ShutdownTimeoutMilliseconds);
+        hash.Add(FlushModeOnShutdown);
+
+        if (ShutdownPosixSignals is not null)
+        {
+            hash.Add(ShutdownPosixSignals.Count);
+            for (int i = 0; i < ShutdownPosixSignals.Count; i++)
+            {
+                hash.Add(ShutdownPosixSignals[i], StringComparer.Ordinal);
+            }
+        }
+        else
+        {
+            hash.Add(-1);
+        }
+
+        hash.Add(WatchAzureWebJobsShutdownFile);
+        hash.Add(MaintenanceSoftGcMode);
+        hash.Add(MaintenanceSoftGcFragmentationPercent);
+        hash.Add(MaintenanceHardGcFragmentationPercent);
+        hash.Add(MaintenanceCompactLohOnHardGc);
+        hash.Add(ThrowOnCrossStripeSynchronousWait);
+        hash.Add(MaxCommandSpawnDepth);
+        hash.Add(ThrowOnMaxCommandSpawnDepthExceeded);
+        hash.Add(EnableStripeWatchdog);
+        hash.Add(StripeWatchdogStallThresholdMilliseconds);
+        return hash.ToHashCode();
+    }
+
+    private static bool AreStringListsEqual(IList<string>? left, IList<string>? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left is null || right is null || left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (!string.Equals(left[i], right[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 }

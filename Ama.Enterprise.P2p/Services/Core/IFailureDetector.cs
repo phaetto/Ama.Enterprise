@@ -56,4 +56,16 @@ public interface IFailureDetector
     {
         return Task.CompletedTask;
     }
+
+    /// <summary>
+    /// Removes any tracked heartbeat or outbound send-failure history for a departed or dead peer.
+    /// </summary>
+    /// <param name="peerId">The unique identifier of the peer to forget.</param>
+    void ForgetPeer(PeerId peerId)
+    {
+        if (peerId.Value == System.Guid.Empty)
+        {
+            throw new System.ArgumentException("Peer ID cannot be empty.", nameof(peerId));
+        }
+    }
 }

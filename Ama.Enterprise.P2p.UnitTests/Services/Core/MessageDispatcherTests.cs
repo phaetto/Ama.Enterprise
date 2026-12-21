@@ -25,7 +25,7 @@ public sealed class ApplicationPayloadDispatcherTests
     public void Constructor_ThrowsArgumentNullException_WhenHandlersIsNull()
     {
         // Act
-        var exception = Record.Exception(() => new ApplicationPayloadDispatcher(TestMeshId, null!, loggerMock.Object));
+        var exception = Record.Exception(() => new ApplicationPayloadDispatcher(null!, loggerMock.Object));
 
         // Assert
         exception.ShouldNotBeNull();
@@ -40,12 +40,42 @@ public sealed class ApplicationPayloadDispatcherTests
         var handlers = Enumerable.Empty<IApplicationPayloadHandler>();
 
         // Act
-        var exception = Record.Exception(() => new ApplicationPayloadDispatcher(TestMeshId, handlers, null!));
+        var exception = Record.Exception(() => new ApplicationPayloadDispatcher(handlers, null!));
 
         // Assert
         exception.ShouldNotBeNull();
         exception.ShouldBeOfType<ArgumentNullException>();
         ((ArgumentNullException)exception).ParamName.ShouldBe("logger");
+    }
+
+    [Fact]
+    public async Task DispatchAsync_ThrowsArgumentNullException_WhenMeshIdIsNull()
+    {
+        // Arrange
+        var dispatcher = new ApplicationPayloadDispatcher(Enumerable.Empty<IApplicationPayloadHandler>(), loggerMock.Object);
+        var senderId = new PeerId(Guid.NewGuid());
+        var payload = new ReadOnlyMemory<byte>(new byte[] { 1, 2, 3 });
+
+        // Act & Assert
+        var ex = await Should.ThrowAsync<ArgumentNullException>(() =>
+            dispatcher.DispatchAsync(null!, senderId, payload, CancellationToken.None));
+        ex.ParamName.ShouldBe("meshId");
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task DispatchAsync_ThrowsArgumentException_WhenMeshIdIsEmptyOrWhitespace(string invalidMeshId)
+    {
+        // Arrange
+        var dispatcher = new ApplicationPayloadDispatcher(Enumerable.Empty<IApplicationPayloadHandler>(), loggerMock.Object);
+        var senderId = new PeerId(Guid.NewGuid());
+        var payload = new ReadOnlyMemory<byte>(new byte[] { 1, 2, 3 });
+
+        // Act & Assert
+        var ex = await Should.ThrowAsync<ArgumentException>(() =>
+            dispatcher.DispatchAsync(invalidMeshId, senderId, payload, CancellationToken.None));
+        ex.ParamName.ShouldBe("meshId");
     }
 
     [Fact]
@@ -56,7 +86,7 @@ public sealed class ApplicationPayloadDispatcherTests
         var handler2Mock = new Mock<IApplicationPayloadHandler>();
         
         var handlers = new[] { handler1Mock.Object, handler2Mock.Object };
-        var dispatcher = new ApplicationPayloadDispatcher(TestMeshId, handlers, loggerMock.Object);
+        var dispatcher = new ApplicationPayloadDispatcher(handlers, loggerMock.Object);
 
         var senderId = new PeerId(Guid.NewGuid());
         var payload = new ReadOnlyMemory<byte>(new byte[] { 1, 2, 3 });
@@ -82,7 +112,7 @@ public sealed class ApplicationPayloadDispatcherTests
         var successfulHandlerMock = new Mock<IApplicationPayloadHandler>();
         
         var handlers = new[] { failingHandlerMock.Object, successfulHandlerMock.Object };
-        var dispatcher = new ApplicationPayloadDispatcher(TestMeshId, handlers, loggerMock.Object);
+        var dispatcher = new ApplicationPayloadDispatcher(handlers, loggerMock.Object);
 
         var senderId = new PeerId(Guid.NewGuid());
         var payload = new ReadOnlyMemory<byte>(new byte[] { 1, 2, 3 });
@@ -92,7 +122,7 @@ public sealed class ApplicationPayloadDispatcherTests
         var exception = await Record.ExceptionAsync(() => dispatcher.DispatchAsync(TestMeshId, senderId, payload, cancellationToken));
 
         // Assert
-        exception.ShouldBeNull(); // Dispatcher should swallow domain handler exceptions natively gracefully cleanly
+        exception.ShouldBeNull();
         failingHandlerMock.Verify(h => h.HandlePayloadAsync(TestMeshId, senderId, payload, cancellationToken), Times.Once);
         successfulHandlerMock.Verify(h => h.HandlePayloadAsync(TestMeshId, senderId, payload, cancellationToken), Times.Once);
     }
@@ -102,7 +132,7 @@ public sealed class ApplicationPayloadDispatcherTests
     {
         // Arrange
         var handlers = Enumerable.Empty<IApplicationPayloadHandler>();
-        var dispatcher = new ApplicationPayloadDispatcher(TestMeshId, handlers, loggerMock.Object);
+        var dispatcher = new ApplicationPayloadDispatcher(handlers, loggerMock.Object);
 
         var senderId = new PeerId(Guid.NewGuid());
         var payload = new ReadOnlyMemory<byte>(new byte[] { 1, 2, 3 });
@@ -121,12 +151,12 @@ public sealed class ApplicationPayloadDispatcherTests
         // Arrange
         var handlerMock = new Mock<IApplicationPayloadHandler>();
         var handlers = new[] { handlerMock.Object };
-        var dispatcher = new ApplicationPayloadDispatcher(TestMeshId, handlers, loggerMock.Object);
+        var dispatcher = new ApplicationPayloadDispatcher(handlers, loggerMock.Object);
 
         var senderId = new PeerId(Guid.NewGuid());
         var payload = new ReadOnlyMemory<byte>(new byte[] { 1, 2, 3 });
         using var cts = new CancellationTokenSource();
-        cts.Cancel(); // Pre-cancel to trigger immediate throw
+        cts.Cancel();
 
         // Act
         var exception = await Record.ExceptionAsync(() => dispatcher.DispatchAsync(TestMeshId, senderId, payload, cts.Token));

@@ -1,9 +1,7 @@
 namespace Ama.Enterprise.P2p.Models.Core;
 
 using System;
-using System.Globalization;
 using System.Net;
-using System.Net.Sockets;
 
 /// <summary>
 /// Represents a normalized control-plane address used during Phase 2 peer handshaking.
@@ -22,7 +20,7 @@ public readonly record struct HandshakeAddress : IEquatable<HandshakeAddress>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when an explicit port is outside the valid range (1-65535).</exception>
     public HandshakeAddress(string value)
     {
-        this.value = ParseCore(value);
+        this.value = HandshakeAddressParser.ParseHandshakeAddress(value, nameof(value));
     }
 
     private HandshakeAddress(string normalizedValue, bool skipValidation)
@@ -71,7 +69,7 @@ public readonly record struct HandshakeAddress : IEquatable<HandshakeAddress>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when an explicit port is outside the valid range (1-65535).</exception>
     public static HandshakeAddress Parse(string value)
     {
-        return new HandshakeAddress(ParseCore(value), skipValidation: true);
+        return new HandshakeAddress(HandshakeAddressParser.ParseHandshakeAddress(value, nameof(value)), skipValidation: true);
     }
 
     /// <summary>
@@ -82,7 +80,7 @@ public readonly record struct HandshakeAddress : IEquatable<HandshakeAddress>
     /// <returns><see langword="true"/> if parsing succeeded; otherwise, <see langword="false"/>.</returns>
     public static bool TryParse(string? value, out HandshakeAddress address)
     {
-        if (TryParseCore(value, out var normalized, out _, out _))
+        if (HandshakeAddressParser.TryParseHandshakeAddress(value, out var normalized, out _, out _))
         {
             address = new HandshakeAddress(normalized, skipValidation: true);
             return true;
@@ -120,7 +118,7 @@ public readonly record struct HandshakeAddress : IEquatable<HandshakeAddress>
             trimmedHost = trimmedHost[1..^1];
         }
 
-        var formattedHost = FormatHost(trimmedHost.ToLowerInvariant());
+        var formattedHost = HandshakeAddressParser.FormatHost(trimmedHost.ToLowerInvariant());
 
         if (string.IsNullOrWhiteSpace(scheme))
         {
@@ -132,7 +130,7 @@ public readonly record struct HandshakeAddress : IEquatable<HandshakeAddress>
             return Parse($"{formattedHost}:{port}");
         }
 
-        var normalizedPath = NormalizePathInput(path);
+        var normalizedPath = HandshakeAddressParser.NormalizePathInput(path);
         return Parse($"{scheme.Trim()}://{formattedHost}:{port}{normalizedPath}");
     }
 
@@ -241,54 +239,7 @@ public readonly record struct HandshakeAddress : IEquatable<HandshakeAddress>
     /// <returns><see langword="true"/> if a valid host and port were extracted; otherwise, <see langword="false"/>.</returns>
     public bool TryGetHostAndPort(out string host, out int port, int defaultPort = 0)
     {
-        if (IsEmpty)
-        {
-            host = string.Empty;
-            port = 0;
-            return false;
-        }
-
-        var schemeIndex = Value.IndexOf("://", StringComparison.Ordinal);
-        string? scheme = null;
-        ReadOnlySpan<char> authority;
-
-        if (schemeIndex > 0)
-        {
-            scheme = Value[..schemeIndex];
-            if (!IsHostPortScheme(scheme))
-            {
-                host = string.Empty;
-                port = 0;
-                return false;
-            }
-
-            var remainder = Value.AsSpan(schemeIndex + 3);
-            var suffixIndex = remainder.IndexOfAny('/', '?');
-            authority = suffixIndex >= 0 ? remainder[..suffixIndex] : remainder;
-        }
-        else
-        {
-            authority = Value.AsSpan();
-        }
-
-        if (!TryParseAuthority(authority, requirePort: scheme is null, out var parsedHost, out var explicitPort, out _))
-        {
-            host = string.Empty;
-            port = 0;
-            return false;
-        }
-
-        var resolvedPort = explicitPort ?? GetDefaultPortForScheme(scheme) ?? defaultPort;
-        if (resolvedPort is < 1 or > 65535)
-        {
-            host = string.Empty;
-            port = 0;
-            return false;
-        }
-
-        host = parsedHost;
-        port = resolvedPort;
-        return true;
+        return HandshakeAddressParser.TryExtractHostAndPort(Value, defaultPort, out host, out port);
     }
 
     /// <summary>
@@ -298,46 +249,7 @@ public readonly record struct HandshakeAddress : IEquatable<HandshakeAddress>
     /// <returns><see langword="true"/> if this address is non-empty; otherwise, <see langword="false"/>.</returns>
     public bool TryGetPath(out string path)
     {
-        if (IsEmpty)
-        {
-            path = string.Empty;
-            return false;
-        }
-
-        var schemeIndex = Value.IndexOf("://", StringComparison.Ordinal);
-        if (schemeIndex < 0)
-        {
-            path = string.Empty;
-            return true;
-        }
-
-        var scheme = Value[..schemeIndex];
-        if (!IsHostPortScheme(scheme))
-        {
-            path = string.Empty;
-            return true;
-        }
-
-        var remainder = Value.AsSpan(schemeIndex + 3);
-        var slashIndex = remainder.IndexOf('/');
-        if (slashIndex < 0)
-        {
-            path = string.Empty;
-            return true;
-        }
-
-        var queryIndex = remainder.IndexOf('?');
-        if (queryIndex >= 0 && queryIndex < slashIndex)
-        {
-            path = string.Empty;
-            return true;
-        }
-
-        path = queryIndex > slashIndex
-            ? remainder[slashIndex..queryIndex].ToString()
-            : remainder[slashIndex..].ToString();
-
-        return true;
+        return HandshakeAddressParser.TryExtractPath(Value, out path);
     }
 
     /// <summary>
@@ -347,36 +259,7 @@ public readonly record struct HandshakeAddress : IEquatable<HandshakeAddress>
     /// <returns><see langword="true"/> if the host is a wildcard address; otherwise, <see langword="false"/>.</returns>
     public bool HasWildcardHost()
     {
-        if (IsEmpty)
-        {
-            return false;
-        }
-
-        var schemeIndex = Value.IndexOf("://", StringComparison.Ordinal);
-        ReadOnlySpan<char> authority;
-        if (schemeIndex > 0)
-        {
-            var scheme = Value[..schemeIndex];
-            if (!IsHostPortScheme(scheme))
-            {
-                return false;
-            }
-
-            var remainder = Value.AsSpan(schemeIndex + 3);
-            var suffixIndex = remainder.IndexOfAny('/', '?');
-            authority = suffixIndex >= 0 ? remainder[..suffixIndex] : remainder;
-        }
-        else
-        {
-            authority = Value.AsSpan();
-        }
-
-        if (!TryParseAuthority(authority, requirePort: schemeIndex < 0, out var host, out _, out _))
-        {
-            return false;
-        }
-
-        return IsWildcardHostString(host);
+        return HandshakeAddressParser.HasWildcardHost(Value);
     }
 
     /// <summary>
@@ -391,67 +274,9 @@ public readonly record struct HandshakeAddress : IEquatable<HandshakeAddress>
     {
         ArgumentNullException.ThrowIfNull(fallbackHost);
 
-        if (IsEmpty)
-        {
-            return this;
-        }
-
-        var normalizedIp = fallbackHost.IsIPv4MappedToIPv6
-            ? fallbackHost.MapToIPv4()
-            : fallbackHost;
-
-        if (normalizedIp.Equals(IPAddress.Any) || normalizedIp.Equals(IPAddress.IPv6Any))
-        {
-            return this;
-        }
-
-        var schemeIndex = Value.IndexOf("://", StringComparison.Ordinal);
-        string? scheme = null;
-        ReadOnlySpan<char> authority;
-        ReadOnlySpan<char> suffix = ReadOnlySpan<char>.Empty;
-
-        if (schemeIndex > 0)
-        {
-            scheme = Value[..schemeIndex];
-            if (!IsHostPortScheme(scheme))
-            {
-                return this;
-            }
-
-            var remainder = Value.AsSpan(schemeIndex + 3);
-            var suffixIndex = remainder.IndexOfAny('/', '?');
-            if (suffixIndex >= 0)
-            {
-                authority = remainder[..suffixIndex];
-                suffix = remainder[suffixIndex..];
-            }
-            else
-            {
-                authority = remainder;
-            }
-        }
-        else
-        {
-            authority = Value.AsSpan();
-        }
-
-        if (!TryParseAuthority(authority, requirePort: scheme is null, out var host, out var explicitPort, out _))
-        {
-            return this;
-        }
-
-        if (!IsWildcardHostString(host))
-        {
-            return this;
-        }
-
-        var formattedReplacementHost = FormatHost(normalizedIp.ToString().ToLowerInvariant());
-        var portPart = explicitPort.HasValue ? $":{explicitPort.Value.ToString(CultureInfo.InvariantCulture)}" : string.Empty;
-        var updated = scheme is not null
-            ? $"{scheme}://{formattedReplacementHost}{portPart}{suffix.ToString()}"
-            : $"{formattedReplacementHost}{portPart}";
-
-        return new HandshakeAddress(updated, skipValidation: true);
+        return HandshakeAddressParser.TrySubstituteWildcardHost(Value, fallbackHost, out var updated)
+            ? new HandshakeAddress(updated, skipValidation: true)
+            : this;
     }
 
     /// <inheritdoc />
@@ -470,344 +295,5 @@ public readonly record struct HandshakeAddress : IEquatable<HandshakeAddress>
     public override string ToString()
     {
         return Value;
-    }
-
-    private static string ParseCore(string value)
-    {
-        if (!TryParseCore(value, out var normalized, out var errorMessage, out var isPortRangeError))
-        {
-            if (isPortRangeError)
-            {
-                throw new ArgumentOutOfRangeException(nameof(value), errorMessage);
-            }
-
-            throw new ArgumentException(errorMessage, nameof(value));
-        }
-
-        return normalized;
-    }
-
-    private static bool TryParseCore(
-        string? rawValue,
-        out string normalized,
-        out string errorMessage,
-        out bool isPortRangeError)
-    {
-        normalized = string.Empty;
-        errorMessage = string.Empty;
-        isPortRangeError = false;
-
-        if (string.IsNullOrWhiteSpace(rawValue))
-        {
-            errorMessage = "Handshake address cannot be null or whitespace.";
-            return false;
-        }
-
-        var trimmed = rawValue.AsSpan().Trim();
-        for (var i = 0; i < trimmed.Length; i++)
-        {
-            var ch = trimmed[i];
-            if (char.IsWhiteSpace(ch) || char.IsControl(ch))
-            {
-                errorMessage = $"Handshake address '{rawValue}' cannot contain whitespace or control characters.";
-                return false;
-            }
-        }
-
-        var schemeIndex = trimmed.IndexOf("://", StringComparison.Ordinal);
-        if (schemeIndex >= 0)
-        {
-            var schemeSpan = trimmed[..schemeIndex];
-            if (!IsValidScheme(schemeSpan))
-            {
-                errorMessage = $"Invalid URI scheme in handshake address '{rawValue}'.";
-                return false;
-            }
-
-            var remainder = trimmed[(schemeIndex + 3)..];
-            if (remainder.IsEmpty)
-            {
-                errorMessage = $"Handshake address '{rawValue}' is missing a target after the scheme.";
-                return false;
-            }
-
-            var scheme = schemeSpan.ToString().ToLowerInvariant();
-            if (IsHostPortScheme(scheme))
-            {
-                if (remainder.IndexOf('#') >= 0)
-                {
-                    errorMessage = $"Handshake address '{rawValue}' cannot contain URI fragments.";
-                    return false;
-                }
-
-                var suffixIndex = remainder.IndexOfAny('/', '?');
-                var authoritySpan = suffixIndex >= 0 ? remainder[..suffixIndex] : remainder;
-                var suffixSpan = suffixIndex >= 0 ? remainder[suffixIndex..] : ReadOnlySpan<char>.Empty;
-
-                if (!TryParseAuthority(authoritySpan, requirePort: false, out var host, out var explicitPort, out isPortRangeError))
-                {
-                    errorMessage = isPortRangeError
-                        ? $"Port in handshake address '{rawValue}' must be between 1 and 65535."
-                        : $"Invalid authority in handshake address '{rawValue}'.";
-                    return false;
-                }
-
-                var formattedHost = FormatHost(host);
-                var portPart = explicitPort.HasValue ? $":{explicitPort.Value.ToString(CultureInfo.InvariantCulture)}" : string.Empty;
-                var normalizedSuffix = NormalizeSuffix(suffixSpan);
-
-                normalized = $"{scheme}://{formattedHost}{portPart}{normalizedSuffix}";
-                return true;
-            }
-
-            var opaqueTarget = remainder.TrimEnd('/');
-            if (opaqueTarget.IsEmpty)
-            {
-                errorMessage = $"Handshake address '{rawValue}' has an empty target.";
-                return false;
-            }
-
-            normalized = $"{scheme}://{opaqueTarget.ToString()}";
-            return true;
-        }
-
-        if (trimmed.IndexOfAny('/', '?', '#') >= 0)
-        {
-            errorMessage = $"Bare handshake address '{rawValue}' cannot contain path, query, or fragment components without a URI scheme.";
-            return false;
-        }
-
-        if (!TryParseAuthority(trimmed, requirePort: true, out var bareHost, out var barePort, out isPortRangeError))
-        {
-            errorMessage = isPortRangeError
-                ? $"Port in handshake address '{rawValue}' must be between 1 and 65535."
-                : $"Invalid handshake address '{rawValue}'. Expected a URI with scheme (for example, 'https://host' or 'mqtt://peer-1') or a bare 'host:port' locator.";
-            return false;
-        }
-
-        var formattedBareHost = FormatHost(bareHost);
-        normalized = $"{formattedBareHost}:{barePort!.Value.ToString(CultureInfo.InvariantCulture)}";
-        return true;
-    }
-
-    private static bool TryParseAuthority(
-        ReadOnlySpan<char> authority,
-        bool requirePort,
-        out string host,
-        out int? port,
-        out bool isPortRangeError)
-    {
-        host = string.Empty;
-        port = null;
-        isPortRangeError = false;
-
-        if (authority.IsEmpty)
-        {
-            return false;
-        }
-
-        if (authority[0] == '[')
-        {
-            var closingBracket = authority.IndexOf(']');
-            if (closingBracket <= 1)
-            {
-                return false;
-            }
-
-            var ipv6Span = authority[1..closingBracket];
-            if (!IPAddress.TryParse(ipv6Span, out var parsedIp) || parsedIp.AddressFamily != AddressFamily.InterNetworkV6)
-            {
-                return false;
-            }
-
-            host = parsedIp.ToString().ToLowerInvariant();
-            var remainder = authority[(closingBracket + 1)..];
-            if (remainder.IsEmpty)
-            {
-                return !requirePort;
-            }
-
-            if (remainder[0] != ':' || remainder.Length == 1)
-            {
-                return false;
-            }
-
-            return TryParsePort(remainder[1..], out port, out isPortRangeError);
-        }
-
-        var firstColon = authority.IndexOf(':');
-        var lastColon = authority.LastIndexOf(':');
-        if (firstColon != lastColon)
-        {
-            return false;
-        }
-
-        if (firstColon < 0)
-        {
-            if (requirePort)
-            {
-                return false;
-            }
-
-            if (!IsValidHostToken(authority))
-            {
-                return false;
-            }
-
-            host = authority.ToString().ToLowerInvariant();
-            return true;
-        }
-
-        var hostSpan = authority[..firstColon];
-        var portSpan = authority[(firstColon + 1)..];
-        if (!IsValidHostToken(hostSpan) || portSpan.IsEmpty)
-        {
-            return false;
-        }
-
-        if (!TryParsePort(portSpan, out port, out isPortRangeError))
-        {
-            return false;
-        }
-
-        host = hostSpan.ToString().ToLowerInvariant();
-        return true;
-    }
-
-    private static bool TryParsePort(ReadOnlySpan<char> portSpan, out int? port, out bool isPortRangeError)
-    {
-        port = null;
-        isPortRangeError = false;
-
-        if (!int.TryParse(portSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed))
-        {
-            return false;
-        }
-
-        if (parsed is < 1 or > 65535)
-        {
-            isPortRangeError = true;
-            return false;
-        }
-
-        port = parsed;
-        return true;
-    }
-
-    private static bool IsValidScheme(ReadOnlySpan<char> scheme)
-    {
-        if (scheme.IsEmpty || !char.IsAsciiLetter(scheme[0]))
-        {
-            return false;
-        }
-
-        for (var i = 1; i < scheme.Length; i++)
-        {
-            var ch = scheme[i];
-            if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('+' or '-' or '.'))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static bool IsValidHostToken(ReadOnlySpan<char> host)
-    {
-        if (host.IsEmpty)
-        {
-            return false;
-        }
-
-        if (host.SequenceEqual("*"))
-        {
-            return true;
-        }
-
-        for (var i = 0; i < host.Length; i++)
-        {
-            var ch = host[i];
-            if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('.' or '-' or '_'))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static bool IsHostPortScheme(string scheme)
-    {
-        return scheme is "http" or "https" or "udp" or "tcp" or "quic" or "ws" or "wss";
-    }
-
-    private static int? GetDefaultPortForScheme(string? scheme)
-    {
-        return scheme switch
-        {
-            "http" or "ws" => 80,
-            "https" or "wss" => 443,
-            _ => null
-        };
-    }
-
-    private static bool IsWildcardHostString(string host)
-    {
-        if (string.IsNullOrEmpty(host) || host is "*" or "0.0.0.0" or "::")
-        {
-            return true;
-        }
-
-        if (IPAddress.TryParse(host, out var ip))
-        {
-            return ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any);
-        }
-
-        return false;
-    }
-
-    private static string FormatHost(string host)
-    {
-        return host.Contains(':', StringComparison.Ordinal)
-            ? $"[{host}]"
-            : host;
-    }
-
-    private static string NormalizeSuffix(ReadOnlySpan<char> suffix)
-    {
-        if (suffix.IsEmpty)
-        {
-            return string.Empty;
-        }
-
-        var queryIndex = suffix.IndexOf('?');
-        if (queryIndex < 0)
-        {
-            var trimmedPath = suffix.TrimEnd('/');
-            return trimmedPath.IsEmpty ? string.Empty : trimmedPath.ToString();
-        }
-
-        var pathPart = suffix[..queryIndex].TrimEnd('/');
-        var queryPart = suffix[queryIndex..];
-        return pathPart.IsEmpty
-            ? queryPart.ToString()
-            : $"{pathPart.ToString()}{queryPart.ToString()}";
-    }
-
-    private static string NormalizePathInput(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return string.Empty;
-        }
-
-        var trimmed = path.Trim().TrimEnd('/');
-        if (trimmed.Length == 0)
-        {
-            return string.Empty;
-        }
-
-        return trimmed.StartsWith('/') ? trimmed : $"/{trimmed}";
     }
 }

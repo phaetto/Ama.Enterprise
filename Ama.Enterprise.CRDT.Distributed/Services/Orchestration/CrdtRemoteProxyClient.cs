@@ -31,8 +31,13 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
     private readonly ICrdtSerializer serializer;
     private readonly ReplicaContext replicaContext;
     private readonly IDistributedCrdtTelemetry telemetry;
+    private readonly IScopeMeshResolver scopeMeshResolver;
+    private readonly IP2pRpcCorrelator? rpcCorrelator;
+    private readonly IDirectMessageSender? directSender;
+    private readonly IP2pAlgorithm? p2pAlgorithm;
     private readonly ILogger<CrdtRemoteProxyClient> logger;
     private readonly DistributedCrdtOptions options;
+    private IP2pAlgorithm[]? cachedMeshAlgorithms;
 
     public CrdtRemoteProxyClient(
         IServiceProvider serviceProvider,
@@ -42,7 +47,11 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
         ReplicaContext replicaContext,
         IDistributedCrdtTelemetry telemetry,
         IOptions<DistributedCrdtOptions> options,
-        ILogger<CrdtRemoteProxyClient> logger)
+        ILogger<CrdtRemoteProxyClient> logger,
+        IScopeMeshResolver? scopeMeshResolver = null,
+        IP2pRpcCorrelator? rpcCorrelator = null,
+        IDirectMessageSender? directSender = null,
+        IP2pAlgorithm? p2pAlgorithm = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -54,6 +63,12 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
         this.telemetry = telemetry ?? throw new ArgumentNullException(nameof(telemetry));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
         this.options = options.Value;
+        this.scopeMeshResolver = scopeMeshResolver
+            ?? this.serviceProvider.GetService<IScopeMeshResolver>()
+            ?? new ScopeMeshResolver(this.serviceProvider, this.replicaContext);
+        this.rpcCorrelator = rpcCorrelator ?? this.serviceProvider.GetService<IP2pRpcCorrelator>();
+        this.directSender = directSender ?? this.serviceProvider.GetService<IDirectMessageSender>();
+        this.p2pAlgorithm = p2pAlgorithm ?? this.serviceProvider.GetService<IP2pAlgorithm>();
     }
 
     /// <inheritdoc />
@@ -67,8 +82,8 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
         if (string.IsNullOrWhiteSpace(documentId)) throw new ArgumentException("Document ID cannot be null or empty.", nameof(documentId));
         if (string.IsNullOrWhiteSpace(shardId)) throw new ArgumentException("Shard ID cannot be null or empty.", nameof(shardId));
 
-        var directSender = serviceProvider.GetRequiredService<IDirectMessageSender>();
-        var rpcCorrelator = serviceProvider.GetRequiredService<IP2pRpcCorrelator>();
+        var sender = GetRequiredDirectSender();
+        var correlator = GetRequiredRpcCorrelator();
 
         var candidateReplicas = await GetCandidateRemoteReplicasForShardAsync(shardId, cancellationToken).ConfigureAwait(false);
         if (candidateReplicas.Count == 0)
@@ -81,7 +96,7 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
         var maxRetries = Math.Max(1, options.RpcMaxRetries);
         var rpcTimeout = TimeSpan.FromMilliseconds(Math.Max(1, options.RpcTimeoutMilliseconds));
         var retryDelayMs = Math.Max(0, options.RpcRetryDelayMilliseconds);
-        var wireScopeId = ScopeMeshResolver.GetWireScopeId(serviceProvider);
+        var wireScopeId = scopeMeshResolver.GetWireScopeId();
         Exception? lastException = null;
 
         for (int attempt = 0; attempt < maxRetries; attempt++)
@@ -134,8 +149,8 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
 
                 try
                 {
-                    var waitTask = rpcCorrelator.RegisterRequestAsync<CrdtReadResponseDto>(correlationId, rpcTimeout, cancellationToken);
-                    await directSender.SendDirectAsync(new PeerId(Guid.Parse(candidatePeer)), wrapperBytes, cancellationToken).ConfigureAwait(false);
+                    var waitTask = correlator.RegisterRequestAsync<CrdtReadResponseDto>(correlationId, rpcTimeout, cancellationToken);
+                    await sender.SendDirectAsync(new PeerId(Guid.Parse(candidatePeer)), wrapperBytes, cancellationToken).ConfigureAwait(false);
                     var response = await waitTask.ConfigureAwait(false);
 
                     if (response.StatePayload == null || response.StatePayload.Length == 0)
@@ -191,8 +206,8 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
         if (string.IsNullOrWhiteSpace(shardId)) throw new ArgumentException("Shard ID cannot be null or empty.", nameof(shardId));
         ArgumentNullException.ThrowIfNull(intent);
 
-        var directSender = serviceProvider.GetRequiredService<IDirectMessageSender>();
-        var rpcCorrelator = serviceProvider.GetRequiredService<IP2pRpcCorrelator>();
+        var sender = GetRequiredDirectSender();
+        var correlator = GetRequiredRpcCorrelator();
 
         var activeNodes = await distributionManager.GetTargetNodesForShardAsync(shardId, cancellationToken).ConfigureAwait(false);
         if (activeNodes == null || activeNodes.Count == 0)
@@ -204,7 +219,7 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
 
         var intentTypeAlias = CrdtTypeRegistry.GetDiscriminator(intent.GetType());
         var serializedIntent = serializer.SerializeToBytes(intent);
-        var wireScopeId = ScopeMeshResolver.GetWireScopeId(serviceProvider);
+        var wireScopeId = scopeMeshResolver.GetWireScopeId();
 
         if (deliveryMode == IntentDeliveryMode.FireAndForget)
         {
@@ -247,7 +262,7 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
 
                 try
                 {
-                    await directSender.SendDirectAsync(new PeerId(Guid.Parse(candidatePeer)), ffWrapperBytes, cancellationToken).ConfigureAwait(false);
+                    await sender.SendDirectAsync(new PeerId(Guid.Parse(candidatePeer)), ffWrapperBytes, cancellationToken).ConfigureAwait(false);
                     return true;
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -324,8 +339,8 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
 
                 try
                 {
-                    var waitTask = rpcCorrelator.RegisterRequestAsync<CrdtIntentForwardResponseDto>(correlationId, rpcTimeout, cancellationToken);
-                    await directSender.SendDirectAsync(new PeerId(Guid.Parse(candidatePeer)), wrapperBytes, cancellationToken).ConfigureAwait(false);
+                    var waitTask = correlator.RegisterRequestAsync<CrdtIntentForwardResponseDto>(correlationId, rpcTimeout, cancellationToken);
+                    await sender.SendDirectAsync(new PeerId(Guid.Parse(candidatePeer)), wrapperBytes, cancellationToken).ConfigureAwait(false);
                     var response = await waitTask.ConfigureAwait(false);
 
                     if (response.IsSuccess)
@@ -383,9 +398,8 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
         if (string.IsNullOrWhiteSpace(documentId)) throw new ArgumentException("Document ID cannot be null or empty.", nameof(documentId));
         if (string.IsNullOrWhiteSpace(shardId)) throw new ArgumentException("Shard ID cannot be null or empty.", nameof(shardId));
 
-        var directSender = serviceProvider.GetRequiredService<IDirectMessageSender>();
-        var p2pAlgorithm = serviceProvider.GetService<IP2pAlgorithm>();
-        var wireScopeId = ScopeMeshResolver.GetWireScopeId(serviceProvider);
+        var sender = GetRequiredDirectSender();
+        var wireScopeId = scopeMeshResolver.GetWireScopeId();
 
         var patchMsg = new CrdtPatchMessage(replicaContext.ReplicaId, patch);
         var payload = serializer.SerializeToBytes(patchMsg);
@@ -415,13 +429,23 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
                 {
                     logger.LogTrace("Forwarding patch for document {DocumentId} to remote replica {TargetReplica} (peer {TargetPeer}).", documentId, targetReplicaId, targetPeerId);
                     telemetry.RecordOrchestratorPatchForwarded(documentId);
-                    await directSender.SendDirectAsync(new PeerId(Guid.Parse(targetPeerId)), wrapperBytes, cancellationToken).ConfigureAwait(false);
+                    await sender.SendDirectAsync(new PeerId(Guid.Parse(targetPeerId)), wrapperBytes, cancellationToken).ConfigureAwait(false);
                     sentToTarget = true;
                 }
             }
         }
 
-        if (p2pAlgorithm != null)
+        var meshAlgorithms = GetBoundMeshAlgorithms();
+        if (meshAlgorithms.Length > 0)
+        {
+            for (int i = 0; i < meshAlgorithms.Length; i++)
+            {
+                await meshAlgorithms[i].BroadcastAsync(wrapperBytes, cancellationToken).ConfigureAwait(false);
+            }
+
+            sentToTarget = true;
+        }
+        else if (p2pAlgorithm != null)
         {
             await p2pAlgorithm.BroadcastAsync(wrapperBytes, cancellationToken).ConfigureAwait(false);
             sentToTarget = true;
@@ -470,5 +494,35 @@ public sealed class CrdtRemoteProxyClient : ICrdtRemoteProxyClient
         }
 
         return candidates;
+    }
+
+    private IDirectMessageSender GetRequiredDirectSender() =>
+        directSender ?? throw new InvalidOperationException($"No service for type '{typeof(IDirectMessageSender)}' has been registered.");
+
+    private IP2pRpcCorrelator GetRequiredRpcCorrelator() =>
+        rpcCorrelator ?? throw new InvalidOperationException($"No service for type '{typeof(IP2pRpcCorrelator)}' has been registered.");
+
+    private IP2pAlgorithm[] GetBoundMeshAlgorithms()
+    {
+        var cached = Volatile.Read(ref cachedMeshAlgorithms);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var boundMeshes = scopeMeshResolver.GetBoundMeshIds(replicaContext.ReplicaId);
+        List<IP2pAlgorithm>? resolved = null;
+        foreach (var meshId in boundMeshes)
+        {
+            var meshAlgorithm = serviceProvider.GetKeyedService<IP2pAlgorithm>(meshId);
+            if (meshAlgorithm is not null)
+            {
+                resolved ??= new List<IP2pAlgorithm>(boundMeshes.Count);
+                resolved.Add(meshAlgorithm);
+            }
+        }
+
+        var result = resolved is not null ? resolved.ToArray() : Array.Empty<IP2pAlgorithm>();
+        return Interlocked.CompareExchange(ref cachedMeshAlgorithms, result, null) ?? result;
     }
 }

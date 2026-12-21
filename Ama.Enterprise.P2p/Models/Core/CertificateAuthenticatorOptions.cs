@@ -50,14 +50,20 @@ public sealed class CertificateAuthenticatorOptions : IEquatable<CertificateAuth
             return true;
         }
 
-        bool localCertificatesEqual = (LocalCertificateBytes is null && other.LocalCertificateBytes is null) ||
-                                      (LocalCertificateBytes is not null && other.LocalCertificateBytes is not null && LocalCertificateBytes.SequenceEqual(other.LocalCertificateBytes));
-            
+        var localCertificatesEqual = (LocalCertificateBytes is null && other.LocalCertificateBytes is null) ||
+                                     (LocalCertificateBytes is not null && other.LocalCertificateBytes is not null && LocalCertificateBytes.AsSpan().SequenceEqual(other.LocalCertificateBytes));
+
+        var thumbprintsEqual = (AllowedThumbprints is null && other.AllowedThumbprints is null) ||
+                               (AllowedThumbprints is not null &&
+                                other.AllowedThumbprints is not null &&
+                                AllowedThumbprints.Count == other.AllowedThumbprints.Count &&
+                                AllowedThumbprints.All(other.AllowedThumbprints.Contains) &&
+                                other.AllowedThumbprints.All(AllowedThumbprints.Contains));
+
         return ValidateCertificateChain == other.ValidateCertificateChain &&
                AllowUnknownCertificateAuthorities == other.AllowUnknownCertificateAuthorities &&
                RevocationMode == other.RevocationMode &&
-               AllowedThumbprints.Count == other.AllowedThumbprints.Count &&
-               AllowedThumbprints.All(other.AllowedThumbprints.Contains) &&
+               thumbprintsEqual &&
                localCertificatesEqual;
     }
 
@@ -65,5 +71,42 @@ public sealed class CertificateAuthenticatorOptions : IEquatable<CertificateAuth
     public override bool Equals(object? obj) => Equals(obj as CertificateAuthenticatorOptions);
 
     /// <inheritdoc />
-    public override int GetHashCode() => HashCode.Combine(ValidateCertificateChain, AllowUnknownCertificateAuthorities, RevocationMode, AllowedThumbprints.Count, LocalCertificateBytes?.Length ?? 0);
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(ValidateCertificateChain);
+        hash.Add(AllowUnknownCertificateAuthorities);
+        hash.Add(RevocationMode);
+
+        if (AllowedThumbprints is not null)
+        {
+            hash.Add(AllowedThumbprints.Count);
+            var thumbprintsXor = 0;
+            var thumbprintsSum = 0;
+
+            foreach (var thumbprint in AllowedThumbprints)
+            {
+                var elementHash = thumbprint is null ? 0 : StringComparer.OrdinalIgnoreCase.GetHashCode(thumbprint);
+                thumbprintsXor ^= elementHash;
+                unchecked
+                {
+                    thumbprintsSum += elementHash;
+                }
+            }
+
+            hash.Add(thumbprintsXor);
+            hash.Add(thumbprintsSum);
+        }
+
+        if (LocalCertificateBytes is not null)
+        {
+            hash.Add(LocalCertificateBytes.Length);
+            if (LocalCertificateBytes.Length > 0)
+            {
+                hash.AddBytes(LocalCertificateBytes);
+            }
+        }
+
+        return hash.ToHashCode();
+    }
 }

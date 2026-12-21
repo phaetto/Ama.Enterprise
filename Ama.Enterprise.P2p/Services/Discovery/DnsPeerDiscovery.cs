@@ -21,6 +21,7 @@ using Microsoft.Extensions.Options;
 public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
 {
     private readonly string meshId;
+    private readonly KeyValuePair<string, object?> meshTag;
     private readonly IOptionsMonitor<DnsDiscoveryOptions> discoveryOptionsMonitor;
     private readonly IPeerHandshakeCoordinator handshakeCoordinator;
     private readonly ILogger<DnsPeerDiscovery> logger;
@@ -55,6 +56,7 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
         }
 
         this.meshId = CrdtStringPool.Shared.GetOrAdd(meshId);
+        this.meshTag = new KeyValuePair<string, object?>("mesh_id", this.meshId);
         this.discoveryOptionsMonitor = discoveryOptionsMonitor ?? throw new ArgumentNullException(nameof(discoveryOptionsMonitor));
         this.handshakeCoordinator = handshakeCoordinator ?? throw new ArgumentNullException(nameof(handshakeCoordinator));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -105,17 +107,15 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
     {
         ObjectDisposedException.ThrowIf(isDisposed, this);
 
-        var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
-        discoveriesAttemptedCounter.Add(1, tags);
+        discoveriesAttemptedCounter.Add(1, meshTag);
 
         var options = discoveryOptionsMonitor.Get(meshId);
-        var discoveredPeers = new HashSet<PeerNode>();
         var effectiveTargets = GetEffectiveTargets(options);
 
         if (effectiveTargets.Count == 0)
         {
             logger.LogWarning("[{MeshId}] DNS Peer Discovery has no hostnames or targets configured.", meshId);
-            return discoveredPeers;
+            return Array.Empty<PeerNode>();
         }
 
         var resolutionTasks = new List<Task<IReadOnlyList<ResolvedDnsCandidate>>>(effectiveTargets.Count);
@@ -129,18 +129,18 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
 
         if (uniqueAddresses.Count == 0)
         {
-            return discoveredPeers;
+            return Array.Empty<PeerNode>();
         }
 
-        var handshakeTasks = new List<Task>(uniqueAddresses.Count);
-        foreach (var address in uniqueAddresses)
-        {
-            handshakeTasks.Add(PerformHandshakeAsync(address, options.HandshakeTimeout, discoveredPeers, cancellationToken));
-        }
+        var discoveredPeers = await handshakeCoordinator
+            .HandshakeBatchAsync(
+                uniqueAddresses,
+                options.HandshakeTimeout,
+                registerPeer: false,
+                cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
 
-        await Task.WhenAll(handshakeTasks).ConfigureAwait(false);
-
-        peersFoundCounter.Add(discoveredPeers.Count, tags);
+        peersFoundCounter.Add(discoveredPeers.Count, meshTag);
         return discoveredPeers;
     }
 
@@ -346,38 +346,6 @@ public sealed class DnsPeerDiscovery : IPeerDiscovery, IDisposable
             }
 
             return [];
-        }
-    }
-
-    private async Task PerformHandshakeAsync(
-        HandshakeAddress targetAddress,
-        TimeSpan handshakeTimeout,
-        HashSet<PeerNode> discoveredPeers,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            using var timeoutCancellationSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCancellationSource.CancelAfter(handshakeTimeout);
-
-            var discoveredPeer = await handshakeCoordinator
-                .HandshakeAsync(targetAddress, registerPeer: false, timeoutCancellationSource.Token)
-                .ConfigureAwait(false);
-
-            if (discoveredPeer.HasValue)
-            {
-                lock (discoveredPeers)
-                {
-                    discoveredPeers.Add(discoveredPeer.Value);
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            logger.LogTrace(ex, "[{MeshId}] Active handshake failed for target {TargetAddress}.", meshId, targetAddress);
         }
     }
 

@@ -9,7 +9,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Decorator validating distinct inbound multi-mesh payload logic applying explicit policy checks safely prior to structural executions.
+/// Decorator over <see cref="IApplicationPayloadDispatcher"/> that enforces <see cref="IMeshRoutingPolicy"/> rules on inbound payloads before delivery.
 /// </summary>
 public sealed class PolicyEnforcingPayloadDispatcher : IApplicationPayloadDispatcher
 {
@@ -49,9 +49,11 @@ public sealed class PolicyEnforcingPayloadDispatcher : IApplicationPayloadDispat
     /// <inheritdoc />
     public async Task DispatchAsync(string mappedMeshId, PeerId senderId, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(mappedMeshId);
+
         if (!string.Equals(mappedMeshId, meshId, StringComparison.Ordinal))
         {
-            throw new InvalidOperationException($"Dispatcher tracking targeted mismatches. Evaluated '{mappedMeshId}' explicitly bound to '{meshId}'.");
+            throw new InvalidOperationException($"Cannot dispatch payload for mesh '{mappedMeshId}' using dispatcher bound to mesh '{meshId}'.");
         }
 
         var options = optionsMonitor.Get(meshId);
@@ -64,14 +66,14 @@ public sealed class PolicyEnforcingPayloadDispatcher : IApplicationPayloadDispat
                 var isAllowed = await policy.EvaluateInboundAsync(meshId, session.Value, payload, cancellationToken).ConfigureAwait(false);
                 if (!isAllowed)
                 {
-                    logger.LogWarning("[{MeshId}] Discarded inbound boundaries gracefully limiting {PeerId} explicitly via policy constraints.", meshId, senderId.Value);
+                    logger.LogWarning("[{MeshId}] Dropped inbound payload from peer {PeerId} due to routing policy rejection.", meshId, senderId.Value);
                     return;
                 }
             }
         }
         else if (options.RequireSession)
         {
-            logger.LogWarning("[{MeshId}] Inbound allocations bypassing generic evaluations dropped structurally tracking blank sessions {PeerId}.", meshId, senderId.Value);
+            logger.LogWarning("[{MeshId}] Dropped inbound payload from peer {PeerId} because no active session was found.", meshId, senderId.Value);
             return;
         }
 

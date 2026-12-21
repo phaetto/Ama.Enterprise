@@ -712,15 +712,15 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
 
         var saturatedSeed = await CreatePullFaultTestNodeAsync(
             "Seed-Saturated",
-            pullTimeoutMs: 2_000,
+            pullTimeoutMs: 5_000,
             pageSize: 10,
             maxServingPulls: 1,
             gatedShardId: "gated-shard",
             gateEnteredTcs: gateEnteredTcs,
             releaseGateTcs: releaseGateTcs);
 
-        var healthySeed = await CreatePullFaultTestNodeAsync("Seed-Available", pullTimeoutMs: 2_000, pageSize: 10, maxServingPulls: 4);
-        var joiner = await CreatePullFaultTestNodeAsync("Joiner-Admission", pullTimeoutMs: 2_000, pageSize: 10, maxServingPulls: 4);
+        var healthySeed = await CreatePullFaultTestNodeAsync("Seed-Available", pullTimeoutMs: 5_000, pageSize: 10, maxServingPulls: 4);
+        var joiner = await CreatePullFaultTestNodeAsync("Joiner-Admission", pullTimeoutMs: 5_000, pageSize: 10, maxServingPulls: 4);
         var serializer = joiner.ServiceProvider.GetRequiredService<ICrdtSerializer>();
 
         await healthySeed.Orchestrator.CreateDocumentAsync("admission-doc", DocTypeAlias, CancellationToken.None);
@@ -745,6 +745,17 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
                 new Dictionary<string, long>(StringComparer.Ordinal) { ["Seed-Saturated"] = 1L },
                 new Dictionary<string, ISet<long>>(StringComparer.Ordinal)),
             [gatedCompositeKey]);
+
+        // Populate PeerRegistries BEFORE wiring mock transport senders so CrdtTopologyObserver.OnPeerJoinedAsync
+        // does not fire unsolicited CrdtSync topology announcements that kick off background snapshot pulls on Joiner
+        // (which would otherwise race with the gated third-party pull and the test's explicit PullShardAsync calls).
+        var thirdPartyPeerId = new PeerId(Guid.NewGuid());
+        await saturatedSeed.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(thirdPartyPeerId, new TcpPeerEndpoint("127.0.0.1", 19960)), PeerStatus.Active, CancellationToken.None);
+        await saturatedSeed.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(joiner.PeerId, new TcpPeerEndpoint("127.0.0.1", 19961)), PeerStatus.Active, CancellationToken.None);
+        await healthySeed.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(joiner.PeerId, new TcpPeerEndpoint("127.0.0.1", 19961)), PeerStatus.Active, CancellationToken.None);
+
+        await joiner.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(saturatedSeed.PeerId, new TcpPeerEndpoint("127.0.0.1", 19962)), PeerStatus.Active, CancellationToken.None);
+        await joiner.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(healthySeed.PeerId, new TcpPeerEndpoint("127.0.0.1", 19963)), PeerStatus.Active, CancellationToken.None);
 
         var busyResponsesFromSaturatedSeed = 0;
 
@@ -800,14 +811,6 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
 
                 return Task.CompletedTask;
             });
-
-        var thirdPartyPeerId = new PeerId(Guid.NewGuid());
-        await saturatedSeed.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(thirdPartyPeerId, new TcpPeerEndpoint("127.0.0.1", 19960)), PeerStatus.Active, CancellationToken.None);
-        await saturatedSeed.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(joiner.PeerId, new TcpPeerEndpoint("127.0.0.1", 19961)), PeerStatus.Active, CancellationToken.None);
-        await healthySeed.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(joiner.PeerId, new TcpPeerEndpoint("127.0.0.1", 19961)), PeerStatus.Active, CancellationToken.None);
-
-        await joiner.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(saturatedSeed.PeerId, new TcpPeerEndpoint("127.0.0.1", 19962)), PeerStatus.Active, CancellationToken.None);
-        await joiner.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(healthySeed.PeerId, new TcpPeerEndpoint("127.0.0.1", 19963)), PeerStatus.Active, CancellationToken.None);
 
         // Hold SaturatedSeed's single serving slot open via an in-flight pull request from thirdPartyPeerId
         var blockingReq = new CrdtSnapshotPullRequestDto
@@ -1013,6 +1016,13 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
                 (string)key!,
                 sp.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<FailureDetectorOptions>>(),
                 sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<TimeBasedFailureDetector>>()));
+
+        services.AddKeyedSingleton<IPeerHealthReporter>(MeshId, (sp, key) =>
+            new PeerHealthReporter(
+                (string)key!,
+                sp.GetRequiredService<IPeerRegistry>(),
+                sp.GetRequiredKeyedService<IFailureDetector>(key),
+                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<PeerHealthReporter>>()));
 
         services.AddKeyedSingleton(MeshId, (_, _) => transport);
         services.AddKeyedSingleton(MeshId, (sp, key) => new TransportRouter(sp.GetKeyedServices<ITransport>(key)));

@@ -8,14 +8,20 @@ using Ama.CRDT.Services.Journaling;
 using Ama.Enterprise.CRDT.Distributed.Models;
 
 /// <summary>
-/// Defines a unified persistence and journaling mechanism for distributed CRDT documents.
-/// Combines document state, global DVV, and operation journaling to prevent gaps in reconstruction.
+/// Defines unified persistence and operation journaling for distributed CRDT documents, shard version vectors, and cluster state.
 /// </summary>
+/// <example>
+/// <code>
+/// await storage.SaveDocumentAsync("shard-0", "orders:doc-1", document, cancellationToken);
+/// await storage.SaveShardVersionVectorMapAsync(replicaId, shardVersionVectors, cancellationToken);
+/// var count = await storage.GetJournalCountAsync("shard-0", cancellationToken);
+/// </code>
+/// </example>
 public interface IDistributedCrdtStorage : IDistributedCrdtReadOnlyStorage, ICrdtOperationJournal
 {
     /// <summary>
     /// Gets an optional read-only seed storage provider used to hydrate this node during startup
-    /// when the primary local storage is empty (for example, when bootstrapping a brand-new node from a local or remote backup/seed DB).
+    /// when the primary local storage is empty.
     /// </summary>
     /// <example>
     /// <code>
@@ -28,49 +34,49 @@ public interface IDistributedCrdtStorage : IDistributedCrdtReadOnlyStorage, ICrd
     IDistributedCrdtReadOnlyStorage? SeedStorage => null;
 
     /// <summary>
-    /// Persists the global replica version vector partitioned map strictly after operations map appropriately across the bounds.
+    /// Saves the replica's per-shard version vector map.
     /// </summary>
-    /// <param name="replicaId">The active node replica ID.</param>
-    /// <param name="shardVersionVectorMap">The newly updated complete ShardVersionVectorMap.</param>
+    /// <param name="replicaId">The local replica identifier.</param>
+    /// <param name="shardVersionVectorMap">The shard version vector map to persist.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task representing the asynchronous save operation.</returns>
     Task SaveShardVersionVectorMapAsync(string replicaId, ShardVersionVectorMap shardVersionVectorMap, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Safely persists the complex tracker topology states actively bypassing multi-node synchronization deadlocks and zombie constraints securely gracefully.
+    /// Saves the tracked cluster peer state and tombstoned replica snapshot for the local replica.
     /// </summary>
-    /// <param name="replicaId">The local node active replica identifier.</param>
-    /// <param name="state">The structural data explicitly bypassing logic bounds capturing tracked node matrices safely.</param>
+    /// <param name="replicaId">The local replica identifier.</param>
+    /// <param name="state">The cluster state snapshot to persist.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>An asynchronous task tracking storage operations securely.</returns>
+    /// <returns>A task representing the asynchronous save operation.</returns>
     Task SaveClusterStateAsync(string replicaId, ClusterStateSnapshotDto state, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Persists the updated CRDT document state after patches or remote operations are applied.
+    /// Saves a CRDT document snapshot and its causal metadata.
     /// </summary>
-    /// <typeparam name="TState">The application state bounded by the document.</typeparam>
-    /// <param name="shardId">The shard identifier isolating document bounds.</param>
-    /// <param name="documentId">The globally unique identifier for this document type (Topic).</param>
-    /// <param name="document">The full document containing the latest state and metadata tracking.</param>
+    /// <typeparam name="TState">The CRDT document state type.</typeparam>
+    /// <param name="shardId">The shard identifier that owns the document.</param>
+    /// <param name="documentId">The document identifier or composite registry key.</param>
+    /// <param name="document">The CRDT document to persist.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task representing the asynchronous save operation.</returns>
     Task SaveDocumentAsync<TState>(string shardId, string documentId, CrdtDocument<TState> document, CancellationToken cancellationToken = default) where TState : class, new();
 
     /// <summary>
-    /// Persists a pre-serialized CRDT document snapshot so checkpointing can serialize once inside the document lock and write the bytes directly to storage.
+    /// Saves a pre-serialized CRDT document snapshot directly to storage.
     /// </summary>
-    /// <typeparam name="TState">The application state bounded by the document.</typeparam>
-    /// <param name="shardId">The shard identifier isolating document bounds.</param>
-    /// <param name="documentId">The globally unique identifier for this document type (Topic).</param>
+    /// <typeparam name="TState">The CRDT document state type.</typeparam>
+    /// <param name="shardId">The shard identifier that owns the document.</param>
+    /// <param name="documentId">The document identifier or composite registry key.</param>
     /// <param name="serializedDocument">The pre-serialized document payload bytes.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task representing the asynchronous save operation.</returns>
     Task SaveSerializedDocumentAsync<TState>(string shardId, string documentId, byte[] serializedDocument, CancellationToken cancellationToken = default) where TState : class, new();
 
     /// <summary>
-    /// Persists a batch of pre-serialized CRDT document snapshots in a single storage operation or transaction.
+    /// Saves a batch of pre-serialized CRDT document snapshots in a single operation or transaction when supported.
     /// </summary>
-    /// <param name="checkpoints">The list of serialized document checkpoints to persist.</param>
+    /// <param name="checkpoints">The serialized document checkpoints to persist.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task representing the asynchronous batch save operation.</returns>
     /// <example>
@@ -93,35 +99,35 @@ public interface IDistributedCrdtStorage : IDistributedCrdtReadOnlyStorage, ICrd
     }
 
     /// <summary>
-    /// Permanently deletes the document state and unloads its specific journal operations.
+    /// Permanently deletes a stored document snapshot and its associated journal entries.
     /// </summary>
-    /// <param name="shardId">The shard identifier isolating document bounds.</param>
-    /// <param name="documentId">The specific identifier to tombstone.</param>
+    /// <param name="shardId">The shard identifier that owns the document.</param>
+    /// <param name="documentId">The document identifier to delete.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>A task representing the asynchronous deletion.</returns>
+    /// <returns>A task representing the asynchronous delete operation.</returns>
     Task DeleteDocumentAsync(string shardId, string documentId, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Retrieves the total number of journaled operations currently stored for a specific shard, evaluating limits efficiently.
+    /// Gets the total number of journaled operations stored for a shard.
     /// </summary>
-    /// <param name="shardId">The identifier of the shard.</param>
+    /// <param name="shardId">The shard identifier.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>The total operation count natively.</returns>
+    /// <returns>The number of journaled operations stored for the shard.</returns>
     Task<long> GetJournalCountAsync(string shardId, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Asynchronously trims the underlying operation journal securely to remove obsolete operations strictly mapped across the background synchronized version vector bounds for a specific shard.
+    /// Trims obsolete journaled operations for a shard up to the provided minimum version vector.
     /// </summary>
-    /// <param name="shardId">The identifier of the shard.</param>
-    /// <param name="globalMinimumVersionVector">The mapped version vector boundaries resolving safe historic patch removal limits.</param>
+    /// <param name="shardId">The shard identifier.</param>
+    /// <param name="globalMinimumVersionVector">The per-replica clock bounds safe to remove from the journal.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task representing the asynchronous trim operation.</returns>
     Task TrimAsync(string shardId, IReadOnlyDictionary<string, long> globalMinimumVersionVector, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Persists a batch of journaled operations across one or more documents and shards in a single storage operation.
+    /// Appends a batch of journaled operations across one or more documents and shards.
     /// </summary>
-    /// <param name="operations">The list of journaled operations to persist.</param>
+    /// <param name="operations">The journaled operations to persist.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task representing the asynchronous batch append operation.</returns>
     Task AppendBatchAsync(IReadOnlyList<JournaledOperation> operations, CancellationToken cancellationToken = default);

@@ -157,7 +157,7 @@ public sealed class WireEncryptionIntegrationTests : IClassFixture<NetworkResour
             endpoint,
             handler,
             provider.GetServices<IHostedService>().OfType<P2pHostedService>().First(),
-            provider.GetRequiredService<IP2pAlgorithm>(),
+            provider.GetRequiredKeyedService<IP2pAlgorithm>(TestMeshId),
             provider.GetRequiredService<IPeerRegistry>()
         );
     }

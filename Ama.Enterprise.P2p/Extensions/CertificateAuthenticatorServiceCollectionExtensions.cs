@@ -1,7 +1,6 @@
 namespace Ama.Enterprise.P2p.Extensions;
 
 using System;
-using System.Linq;
 using Ama.CRDT.Services.Pooling;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Services.Core;
@@ -25,10 +24,11 @@ public static class CertificateAuthenticatorServiceCollectionExtensions
         Action<CertificateAuthenticatorOptions>? configureOptions = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(builder.Services);
 
         var meshId = CrdtStringPool.Shared.GetOrAdd(builder.MeshId);
         var tracker = P2pMeshRegistrationTracker.GetOrCreate(builder.Services);
-        if (!tracker.TryRegister(CrdtStringPool.Shared.GetOrAdd($"{meshId}_CertificateAuthenticator"), configureOptions))
+        if (!tracker.TryRegister(meshId, configureOptions))
         {
             return builder;
         }
@@ -42,18 +42,7 @@ public static class CertificateAuthenticatorServiceCollectionExtensions
             builder.Services.Configure(meshId, configureOptions);
         }
 
-        // Remove existing keyed registrations to prevent resolution collisions with defaults
-        var existingDescriptors = builder.Services
-            .Where(d => d.ServiceType == typeof(IPeerAuthenticator) && Equals(d.ServiceKey, meshId))
-            .ToList();
-            
-        foreach (var descriptor in existingDescriptors)
-        {
-            builder.Services.Remove(descriptor);
-        }
-
-        // Apply the newly configured CertificatePeerAuthenticator
-        builder.Services.AddKeyedSingleton<IPeerAuthenticator>(meshId, (sp, key) =>
+        builder.Services.ReplaceKeyedSingleton<IPeerAuthenticator>(meshId, (sp, key) =>
             new CertificatePeerAuthenticator(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<CertificateAuthenticatorOptions>>(),

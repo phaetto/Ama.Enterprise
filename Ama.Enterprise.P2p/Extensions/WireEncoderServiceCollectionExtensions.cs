@@ -7,6 +7,7 @@ using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -41,10 +42,11 @@ public static class WireEncoderServiceCollectionExtensions
         Action<WireEncoderOptions>? configureOptions = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(builder.Services);
 
         var meshId = CrdtStringPool.Shared.GetOrAdd(builder.MeshId);
         var tracker = P2pMeshRegistrationTracker.GetOrCreate(builder.Services);
-        if (!tracker.TryRegister(CrdtStringPool.Shared.GetOrAdd($"{meshId}_WireEncoder"), configureOptions))
+        if (!tracker.TryRegister(meshId, configureOptions))
         {
             return builder;
         }
@@ -58,16 +60,9 @@ public static class WireEncoderServiceCollectionExtensions
             builder.Services.Configure(meshId, configureOptions);
         }
 
-        var existingDescriptors = builder.Services
-            .Where(d => d.ServiceType == typeof(IMeshWireEncoder) && Equals(d.ServiceKey, meshId))
-            .ToList();
-            
-        foreach (var descriptor in existingDescriptors)
-        {
-            builder.Services.Remove(descriptor);
-        }
+        builder.Services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<WireEncoderOptions>, WireEncoderOptionsValidator>());
 
-        builder.Services.AddKeyedSingleton<IMeshWireEncoder>(meshId, (sp, key) =>
+        builder.Services.ReplaceKeyedSingleton<IMeshWireEncoder>(meshId, (sp, key) =>
             new MeshWireEncoder(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<WireEncoderOptions>>(),

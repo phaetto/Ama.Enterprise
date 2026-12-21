@@ -101,6 +101,17 @@ public sealed class CrdtShutdownCoordinator : ICrdtShutdownCoordinator, IDisposa
         hostApplicationLifetime?.StopApplication();
     }
 
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref isDisposed, 1) == 1)
+        {
+            return;
+        }
+
+        shutdownCts.Dispose();
+    }
+
     private async Task ExecuteFlushPipelineAsync(string reason)
     {
         var opts = options.Value;
@@ -226,16 +237,5 @@ public sealed class CrdtShutdownCoordinator : ICrdtShutdownCoordinator, IDisposa
             var exportedClusterState = scope.ClusterTracker.ExportState();
             await scope.Storage.SaveClusterStateAsync(scope.ReplicaId, exportedClusterState, cancellationToken).ConfigureAwait(false);
         }
-    }
-
-    /// <inheritdoc />
-    public void Dispose()
-    {
-        if (Interlocked.Exchange(ref isDisposed, 1) == 1)
-        {
-            return;
-        }
-
-        shutdownCts.Dispose();
     }
 }

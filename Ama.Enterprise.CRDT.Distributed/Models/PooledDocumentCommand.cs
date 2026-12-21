@@ -233,39 +233,10 @@ public sealed class PooledDocumentCommand : IValueTaskSource
     internal int SpawnDepth { get; set; }
 
     /// <summary>
-    /// Gets or sets the spawning worker stripe index, or <c>-1</c> when enqueued from an external caller.
+    /// Gets or sets the optional parent stripe spawn lineage metadata when this command is spawned from an active stripe worker or observer callback.
+    /// Remains <see langword="null"/> for root depth-0 commands.
     /// </summary>
-    internal int ParentStripeIndex { get; set; } = -1;
-
-    /// <summary>
-    /// Gets or sets the parent command type when spawned from an active stripe frame.
-    /// </summary>
-    internal DocumentCommandType ParentCommandType { get; set; }
-
-    /// <summary>
-    /// Gets or sets the parent target document identifier when spawned from an active stripe frame.
-    /// </summary>
-    internal string? ParentDocumentId { get; set; }
-
-    /// <summary>
-    /// Gets or sets the parent target shard identifier when spawned from an active stripe frame.
-    /// </summary>
-    internal string? ParentShardId { get; set; }
-
-    /// <summary>
-    /// Gets or sets the parent scope replica identifier when spawned from an active stripe frame.
-    /// </summary>
-    internal string? ParentScopeReplicaId { get; set; }
-
-    /// <summary>
-    /// Gets or sets a value indicating whether the parent frame was inside an observer callback when spawning this command.
-    /// </summary>
-    internal bool ParentWasInsideObserverCallback { get; set; }
-
-    /// <summary>
-    /// Gets or sets the multi-hop formatted ancestor lineage string (allocated lazily only for cascade depths of 2 or deeper).
-    /// </summary>
-    internal string? CommandLineage { get; set; }
+    internal SpawnLineageInfo? SpawnLineage { get; set; }
 
     /// <summary>
     /// Gets or sets a value indicating whether this command acquired a bounded backpressure permit from a stripe queue's capacity limiter.
@@ -333,13 +304,19 @@ public sealed class PooledDocumentCommand : IValueTaskSource
     internal void RecordSpawnParent(in StripeExecutionFrame parentFrame, int nextSpawnDepth)
     {
         SpawnDepth = nextSpawnDepth;
-        ParentStripeIndex = parentFrame.StripeIndex;
-        ParentCommandType = parentFrame.CommandType;
-        ParentDocumentId = parentFrame.TargetDocumentId;
-        ParentShardId = parentFrame.TargetShardId;
-        ParentScopeReplicaId = parentFrame.ScopeReplicaId;
-        ParentWasInsideObserverCallback = parentFrame.IsInsideObserverCallback;
-        CommandLineage = nextSpawnDepth >= 2 ? parentFrame.FormatLineageChain() : null;
+        SpawnLineage = SpawnLineageInfo.FromParentFrame(parentFrame, nextSpawnDepth);
+    }
+
+    /// <summary>
+    /// Clears any captured nested spawn lineage metadata without writing lineage fields when already empty.
+    /// </summary>
+    internal void ClearSpawnLineage()
+    {
+        SpawnDepth = 0;
+        if (SpawnLineage.HasValue)
+        {
+            SpawnLineage = null;
+        }
     }
 
     /// <summary>
@@ -348,26 +325,12 @@ public sealed class PooledDocumentCommand : IValueTaskSource
     /// <returns>The formatted parent lineage string, or <see langword="null"/> when <see cref="SpawnDepth"/> is zero.</returns>
     internal string? GetEffectiveParentLineage()
     {
-        if (SpawnDepth <= 0)
+        if (SpawnDepth <= 0 || SpawnLineage is not { } lineage)
         {
             return null;
         }
 
-        if (CommandLineage is not null)
-        {
-            return CommandLineage;
-        }
-
-        var singleParent = new StripeExecutionFrame(
-            StripeIndex: ParentStripeIndex,
-            SpawnDepth: 0,
-            CommandType: ParentCommandType,
-            TargetDocumentId: ParentDocumentId ?? string.Empty,
-            TargetShardId: ParentShardId ?? string.Empty,
-            IsInsideObserverCallback: ParentWasInsideObserverCallback,
-            ScopeReplicaId: ParentScopeReplicaId ?? string.Empty);
-
-        return singleParent.FormatSingleFrame();
+        return lineage.FormatParentLineage();
     }
 
     /// <summary>
@@ -444,14 +407,7 @@ public sealed class PooledDocumentCommand : IValueTaskSource
         OldReplicaId = null;
         IsFireAndForget = false;
         RegistryTriggerMode = RegistryObserverTriggerMode.Default;
-        SpawnDepth = 0;
-        ParentStripeIndex = -1;
-        ParentCommandType = default;
-        ParentDocumentId = null;
-        ParentShardId = null;
-        ParentScopeReplicaId = null;
-        ParentWasInsideObserverCallback = false;
-        CommandLineage = null;
+        ClearSpawnLineage();
         AcquiredCapacityPermit = false;
         DemotionCallback = null;
         CancellationToken = default;

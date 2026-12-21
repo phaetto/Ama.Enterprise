@@ -10,6 +10,7 @@ public sealed record UdpDiscoveryOptions
     private TimeSpan discoveryInterval = TimeSpan.FromSeconds(30);
     private TimeSpan discoveryTimeout = TimeSpan.FromSeconds(5);
     private string multicastAddress = "239.0.0.1";
+    private int maxConcurrentReverseHandshakes = 64;
 
     /// <summary>
     /// Gets or sets the UDP multicast address.
@@ -17,8 +18,8 @@ public sealed record UdpDiscoveryOptions
     public string MulticastAddress
     {
         get => multicastAddress;
-        set => multicastAddress = string.IsNullOrWhiteSpace(value) 
-            ? throw new ArgumentException("Multicast address cannot be null or whitespace.", nameof(value)) 
+        set => multicastAddress = string.IsNullOrWhiteSpace(value)
+            ? throw new ArgumentException("Multicast address cannot be null or whitespace.", nameof(value))
             : value;
     }
 
@@ -33,8 +34,8 @@ public sealed record UdpDiscoveryOptions
     public TimeSpan DiscoveryInterval
     {
         get => discoveryInterval;
-        set => discoveryInterval = value > TimeSpan.Zero 
-            ? value 
+        set => discoveryInterval = value > TimeSpan.Zero
+            ? value
             : throw new ArgumentOutOfRangeException(nameof(value), "Discovery interval must be strictly positive.");
     }
 
@@ -44,8 +45,20 @@ public sealed record UdpDiscoveryOptions
     public TimeSpan DiscoveryTimeout
     {
         get => discoveryTimeout;
-        set => discoveryTimeout = value > TimeSpan.Zero 
-            ? value 
+        set => discoveryTimeout = value > TimeSpan.Zero
+            ? value
             : throw new ArgumentOutOfRangeException(nameof(value), "Discovery timeout must be strictly positive.");
+    }
+
+    /// <summary>
+    /// Gets or sets the maximum number of concurrent passive reverse handshakes processed at once.
+    /// Defaults to 64.
+    /// </summary>
+    public int MaxConcurrentReverseHandshakes
+    {
+        get => maxConcurrentReverseHandshakes;
+        set => maxConcurrentReverseHandshakes = value > 0
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), "Max concurrent reverse handshakes must be strictly positive.");
     }
 }

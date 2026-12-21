@@ -5,22 +5,36 @@ using System.Threading.Tasks;
 using Ama.Enterprise.P2p.Models.Core;
 
 /// <summary>
-/// Defines the outbound generic network transport capabilities.
+/// Sends outbound mesh messages over a specific network transport protocol (such as TCP, UDP, QUIC, HTTP, MQTT, or WebRTC).
 /// </summary>
+/// <example>
+/// <code>
+/// public sealed class InMemoryLoopbackTransport : ITransport
+/// {
+///     public bool CanHandle(PeerEndpoint endpoint) =&gt; endpoint is TcpPeerEndpoint;
+///
+///     public Task SendAsync(PeerEndpoint endpoint, IMeshMessage message, CancellationToken cancellationToken)
+///     {
+///         // Deliver message to an in-memory test queue
+///         return Task.CompletedTask;
+///     }
+/// }
+/// </code>
+/// </example>
 public interface ITransport
 {
     /// <summary>
-    /// Determines whether this transport can handle the specified peer endpoint.
+    /// Checks whether this transport can send messages to the specified peer endpoint.
     /// </summary>
-    /// <param name="endpoint">The peer endpoint to evaluate.</param>
-    /// <returns><c>true</c> if the transport can handle the endpoint; otherwise, <c>false</c>.</returns>
+    /// <param name="endpoint">The destination peer endpoint to check.</param>
+    /// <returns><c>true</c> if this transport supports the endpoint type; otherwise, <c>false</c>.</returns>
     bool CanHandle(PeerEndpoint endpoint);
 
     /// <summary>
-    /// Sends a polymorphic protocol message to a specific peer endpoint.
+    /// Sends a mesh message to the specified destination peer endpoint.
     /// </summary>
-    /// <param name="endpoint">The destination peer's network endpoint.</param>
-    /// <param name="message">The explicitly mapped polymorphic network message envelope.</param>
+    /// <param name="endpoint">The destination peer endpoint.</param>
+    /// <param name="message">The mesh message envelope to transmit.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>A task that represents the asynchronous send operation.</returns>
     Task SendAsync(PeerEndpoint endpoint, IMeshMessage message, CancellationToken cancellationToken);

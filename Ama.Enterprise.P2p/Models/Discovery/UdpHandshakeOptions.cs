@@ -8,6 +8,7 @@ using System;
 public sealed record UdpHandshakeOptions
 {
     private TimeSpan handshakeTimeout = TimeSpan.FromSeconds(5);
+    private int maxConcurrentHandshakes = 64;
 
     /// <summary>
     /// Gets or sets the local UDP port to listen for incoming handshake requests.
@@ -29,5 +30,17 @@ public sealed record UdpHandshakeOptions
         set => handshakeTimeout = value > TimeSpan.Zero
             ? value
             : throw new ArgumentOutOfRangeException(nameof(value), "Handshake timeout must be strictly positive.");
+    }
+
+    /// <summary>
+    /// Gets or sets the maximum number of inbound UDP handshake requests processed concurrently.
+    /// Defaults to 64.
+    /// </summary>
+    public int MaxConcurrentHandshakes
+    {
+        get => maxConcurrentHandshakes;
+        set => maxConcurrentHandshakes = value > 0
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), "Max concurrent handshakes must be strictly positive.");
     }
 }

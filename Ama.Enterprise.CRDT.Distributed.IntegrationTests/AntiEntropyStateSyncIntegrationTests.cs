@@ -379,6 +379,7 @@ public sealed class AntiEntropyStateSyncIntegrationTests
         var orchestrator = scope.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
         await orchestrator.InitializeAsync(CancellationToken.None);
         await orchestrator.CreateDocumentAsync("sync-doc-1", "sync-doc-1", CancellationToken.None);
+        await orchestrator.ApplyIntentAsync<SyncTestState>("sync-doc-1", new MapSetIntent("testKey", "Val1"), nameof(SyncTestState.DataMap), CancellationToken.None);
 
         var handler = sp.GetRequiredKeyedService<IApplicationPayloadHandler>(TestMeshId);
         var serializer = sp.GetRequiredService<ICrdtSerializer>();
@@ -390,7 +391,7 @@ public sealed class AntiEntropyStateSyncIntegrationTests
 
         var remoteState = new ShardVersionVectorMap();
         remoteState[orchestrator.Registry.DocumentId] = remoteDvv;
-        remoteState["sync-doc-1"] = remoteDvv;
+        remoteState["default"] = remoteDvv;
 
         var syncMsg = new CrdtStateSyncMessage("RemoteReplica2", remoteState);
         var syncPayload = serializer.SerializeToBytes(syncMsg);
@@ -399,6 +400,8 @@ public sealed class AntiEntropyStateSyncIntegrationTests
 
         // Act
         await handler.HandlePayloadAsync(TestMeshId, new PeerId(Guid.NewGuid()), wrapperPayload, CancellationToken.None);
+        var pullCoordinator = scope.ServiceProvider.GetRequiredService<ICrdtSnapshotPullCoordinator>();
+        await pullCoordinator.WaitForPendingPullsAsync(CancellationToken.None);
 
         // Assert
         var tracker = scope.ServiceProvider.GetRequiredService<IClusterStateTracker>();
@@ -406,6 +409,7 @@ public sealed class AntiEntropyStateSyncIntegrationTests
         
         states.Count.ShouldBe(1);
         states[0][orchestrator.Registry.DocumentId].Versions["RemoteReplica2"].ShouldBe(15);
+        states[0]["default"].Versions["RemoteReplica2"].ShouldBe(15);
         
         // Should not send direct payload because remote vector covered our local operations
         mockSender.Verify(p => p.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()), Times.Never());

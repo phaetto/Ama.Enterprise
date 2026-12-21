@@ -1,12 +1,14 @@
 namespace Ama.Enterprise.P2p.Services.Transports;
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using Ama.CRDT.Services.Pooling;
 using Ama.Enterprise.P2p;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Models.Transports;
@@ -15,23 +17,31 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Implements decoupled native UDP inbound multiplexing tracking locally registered decentralized architectures smoothly.
+/// Implements an inbound UDP network listener with bounded concurrent datagram decoding and validation.
 /// </summary>
 public sealed class UdpTransportListener : ITransportListener, IDisposable
 {
     private readonly string meshId;
+    private readonly KeyValuePair<string, object?> meshTag;
     private readonly IOptionsMonitor<UdpTransportOptions> optionsMonitor;
     private readonly IMeshWireEncoder wireEncoder;
     private readonly ILogger<UdpTransportListener> logger;
+    private readonly ConcurrentDictionary<long, Task> activeDatagramTasks = new();
 
     private UdpClient? udpClient;
+    private SemaphoreSlim? datagramConcurrencyGate;
     private CancellationTokenSource? listenerCts;
     private Task? listeningTask;
+    private long nextDatagramTaskId;
+    private int disposedState;
 
     private readonly Meter meter;
     private readonly Counter<long> messagesReceivedCounter;
     private readonly Histogram<long> payloadBytesHistogram;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="UdpTransportListener"/> class.
+    /// </summary>
     public UdpTransportListener(
         string meshId,
         IOptionsMonitor<UdpTransportOptions> optionsMonitor,
@@ -44,29 +54,33 @@ public sealed class UdpTransportListener : ITransportListener, IDisposable
         ArgumentNullException.ThrowIfNull(wireEncoder);
         ArgumentNullException.ThrowIfNull(logger);
 
-        this.meshId = meshId;
+        this.meshId = CrdtStringPool.Shared.GetOrAdd(meshId);
+        this.meshTag = new KeyValuePair<string, object?>("mesh_id", this.meshId);
         this.optionsMonitor = optionsMonitor;
         this.wireEncoder = wireEncoder;
         this.logger = logger;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.UdpTransportListener") ?? new Meter("Ama.Enterprise.P2p.UdpTransportListener");
         this.messagesReceivedCounter = this.meter.CreateCounter<long>(
-            "p2p.transport.udp.messages_received", 
-            "messages", 
-            "Total mapped packets structurally tracked via UDP pipelines safely.");
+            "p2p.transport.udp.messages_received",
+            "messages",
+            "Total messages received via UDP transport");
         this.payloadBytesHistogram = this.meter.CreateHistogram<long>(
-            "p2p.transport.udp.inbound_payload_bytes", 
-            "bytes", 
-            "Size evaluating inbound natively decoupled bounded allocations reliably.");
+            "p2p.transport.udp.inbound_payload_bytes",
+            "bytes",
+            "Size of inbound UDP payload in bytes");
     }
 
     /// <inheritdoc />
-    public Task StartListeningAsync(Func<IMeshMessage, Task> onMessageReceived, CancellationToken cancellationToken)
+    public async Task StartListeningAsync(Func<IMeshMessage, Task> onMessageReceived, CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposedState) != 0, this);
         ArgumentNullException.ThrowIfNull(onMessageReceived);
 
         var options = optionsMonitor.Get(meshId);
+        var maxConcurrency = Math.Max(1, options.MaxConcurrentDatagrams);
 
+        datagramConcurrencyGate = new SemaphoreSlim(maxConcurrency, maxConcurrency);
         listenerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
         try
@@ -79,136 +93,213 @@ public sealed class UdpTransportListener : ITransportListener, IDisposable
             }
             else
             {
-                var address = IPAddress.Parse(options.ListenHost);
+                var address = await ListenHostResolver.ResolveListenAddressAsync(options.ListenHost, listenerCts.Token).ConfigureAwait(false);
                 udpClient = new UdpClient(new IPEndPoint(address, options.ListenPort));
             }
 
-            logger.LogInformation("[{MeshId}] Extracting multiplexed payload streams securely listening UDP explicit tracking on {Host}:{Port}", meshId, options.ListenHost, options.ListenPort);
+            logger.LogInformation("[{MeshId}] Listening for UDP P2P traffic on {Host}:{Port}", meshId, options.ListenHost, options.ListenPort);
         }
         catch (SocketException ex)
         {
-            logger.LogError(ex, "[{MeshId}] Denied native allocations spanning generic local bindings safely tracking specific topologies natively.", meshId);
+            listenerCts.Dispose();
+            listenerCts = null;
+            datagramConcurrencyGate = null;
+            logger.LogError(ex, "[{MeshId}] Failed to bind UDP listener on {Host}:{Port}.", meshId, options.ListenHost, options.ListenPort);
             throw;
         }
 
-        listeningTask = Task.Run(() => ListenLoopAsync(onMessageReceived, listenerCts.Token), listenerCts.Token);
-
-        return Task.CompletedTask;
+        var client = udpClient;
+        var gate = datagramConcurrencyGate;
+        var token = listenerCts.Token;
+        listeningTask = Task.Run(() => ListenLoopAsync(client, gate, onMessageReceived, token), CancellationToken.None);
     }
 
     /// <inheritdoc />
     public async Task StopListeningAsync(CancellationToken cancellationToken)
     {
-        if (listenerCts is not null)
+        var cts = Interlocked.Exchange(ref listenerCts, null);
+        if (cts is not null)
         {
-            await listenerCts.CancelAsync().ConfigureAwait(false);
+            await cts.CancelAsync().ConfigureAwait(false);
+            cts.Dispose();
         }
 
-        udpClient?.Close();
+        var client = Interlocked.Exchange(ref udpClient, null);
+        client?.Close();
 
-        if (listeningTask is not null)
+        var task = Interlocked.Exchange(ref listeningTask, null);
+        if (task is not null)
         {
             try
             {
-                await listeningTask.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) { }
-        }
-
-        logger.LogInformation("[{MeshId}] Dropped specific bounding explicitly gracefully terminating generic active decoupled network logic securely.", meshId);
-    }
-
-    private async Task ListenLoopAsync(Func<IMeshMessage, Task> onMessageReceived, CancellationToken cancellationToken)
-    {
-        if (udpClient is null) return;
-
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                var result = await udpClient.ReceiveAsync(cancellationToken).ConfigureAwait(false);
-                var payload = result.Buffer;
-                
-                _ = Task.Run(() => ProcessDatagramAsync(payload, onMessageReceived, cancellationToken), cancellationToken);
+                await task.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                break;
-            }
-            catch (SocketException ex)
-            {
-                if (cancellationToken.IsCancellationRequested) break;
-                logger.LogError(ex, "[{MeshId}] Corrupted UDP bounds explicitly breaking generic internal structures.", meshId);
-            }
-            catch (Exception ex)
-            {
-                if (cancellationToken.IsCancellationRequested) break;
-                logger.LogError(ex, "[{MeshId}] Faulty inbound logic implicitly skipping natively distinct architectural mappings.", meshId);
             }
         }
-    }
 
-    private async Task ProcessDatagramAsync(byte[] payload, Func<IMeshMessage, Task> onMessageReceived, CancellationToken cancellationToken)
-    {
-        try
+        if (!activeDatagramTasks.IsEmpty)
         {
-            var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
-            messagesReceivedCounter.Add(1, tags);
-            payloadBytesHistogram.Record(payload.Length, tags);
-
-            var message = wireEncoder.Decode(payload);
-            if (message is not null)
+            try
             {
-                if (!IsMajorVersionCompatible(message.ProtocolVersion, Constants.ProtocolVersion))
-                {
-                    logger.LogWarning("[{MeshId}] Bypassed mapped generic datagram bridging conflicting identical topologies structurally safely: {MsgVersion} vs local {LocalVersion}.", 
-                        meshId, message.ProtocolVersion, Constants.ProtocolVersion);
-                    return;
-                }
-
-                if (!string.Equals(message.MeshId, meshId, StringComparison.Ordinal))
-                {
-                    logger.LogWarning("[{MeshId}] Isolated structural allocations decoupling inbound distinct configurations natively bypassing external boundaries {ForeignMeshId}.", meshId, message.MeshId);
-                    return;
-                }
-
-                await onMessageReceived(message).ConfigureAwait(false);
+                await Task.WhenAll(activeDatagramTasks.Values).ConfigureAwait(false);
             }
-            else
+            catch (OperationCanceledException)
             {
-                logger.LogWarning("[{MeshId}] Denied native allocations parsing structurally corrupt generic unmapped streams securely.", meshId);
             }
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "[{MeshId}] Error bounding implicitly identical architectures internally handling purely standalone decoupled payloads gracefully.", meshId);
-        }
-    }
 
-    private static bool IsMajorVersionCompatible(string? version1, string? version2)
-    {
-        if (string.IsNullOrWhiteSpace(version1) || string.IsNullOrWhiteSpace(version2)) 
-        {
-            return true;
-        }
-
-        var v1Major = version1.Split('.')[0];
-        var v2Major = version2.Split('.')[0];
-
-        return string.Equals(v1Major, v2Major, StringComparison.Ordinal);
+        logger.LogInformation("[{MeshId}] UDP transport listener stopped safely.", meshId);
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
-        if (listenerCts is not null)
+        if (Interlocked.Exchange(ref disposedState, 1) != 0)
         {
-            listenerCts.Cancel();
-            listenerCts.Dispose();
+            return;
         }
 
-        udpClient?.Close();
+        var cts = Interlocked.Exchange(ref listenerCts, null);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            cts.Dispose();
+        }
+
+        Interlocked.Exchange(ref listeningTask, null);
+
+        var client = Interlocked.Exchange(ref udpClient, null);
+        client?.Close();
+
         meter.Dispose();
+    }
+
+    private async Task ListenLoopAsync(
+        UdpClient client,
+        SemaphoreSlim concurrencyGate,
+        Func<IMeshMessage, Task> onMessageReceived,
+        CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            var permitAcquired = false;
+            try
+            {
+                await concurrencyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                permitAcquired = true;
+
+                var result = await client.ReceiveAsync(cancellationToken).ConfigureAwait(false);
+                var payload = result.Buffer;
+
+                var taskId = Interlocked.Increment(ref nextDatagramTaskId);
+                permitAcquired = false;
+                var datagramTask = Task.Run(
+                    () => ProcessDatagramAsync(payload, concurrencyGate, taskId, onMessageReceived, cancellationToken),
+                    CancellationToken.None);
+
+                activeDatagramTasks[taskId] = datagramTask;
+                if (datagramTask.IsCompleted)
+                {
+                    activeDatagramTasks.TryRemove(taskId, out _);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                if (permitAcquired)
+                {
+                    concurrencyGate.Release();
+                }
+
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                if (permitAcquired)
+                {
+                    concurrencyGate.Release();
+                }
+
+                break;
+            }
+            catch (SocketException ex)
+            {
+                if (permitAcquired)
+                {
+                    concurrencyGate.Release();
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                logger.LogError(ex, "[{MeshId}] Socket error encountered while receiving UDP datagram.", meshId);
+            }
+            catch (Exception ex)
+            {
+                if (permitAcquired)
+                {
+                    concurrencyGate.Release();
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                logger.LogError(ex, "[{MeshId}] Unexpected error in UDP listener receive loop.", meshId);
+            }
+        }
+    }
+
+    private async Task ProcessDatagramAsync(
+        byte[] payload,
+        SemaphoreSlim concurrencyGate,
+        long taskId,
+        Func<IMeshMessage, Task> onMessageReceived,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            messagesReceivedCounter.Add(1, meshTag);
+            payloadBytesHistogram.Record(payload.Length, meshTag);
+
+            if (InboundPayloadValidator.TryDecodeAndValidate(
+                wireEncoder,
+                payload,
+                meshId,
+                out var message,
+                logger,
+                "UDP"))
+            {
+                await onMessageReceived(message).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "[{MeshId}] Error processing inbound UDP datagram.", meshId);
+        }
+        finally
+        {
+            activeDatagramTasks.TryRemove(taskId, out _);
+            concurrencyGate.Release();
+        }
     }
 }

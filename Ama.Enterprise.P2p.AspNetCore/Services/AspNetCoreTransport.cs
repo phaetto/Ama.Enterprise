@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Ama.Enterprise.P2p;
 using Ama.Enterprise.P2p.AspNetCore.Models;
+using Ama.Enterprise.P2p.Extensions;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.Logging;
@@ -124,13 +125,15 @@ public sealed class AspNetCoreTransport : ITransport, IDisposable
         using var client = httpClientFactory.CreateClient($"{meshId}_P2pAspNetCoreTransport");
         client.Timeout = options.SendTimeout > TimeSpan.Zero ? options.SendTimeout : TimeSpan.FromSeconds(5);
 
-        var payload = wireEncoder.Encode(message);
+        using var payloadWriter = new PooledByteBufferWriter();
+        wireEncoder.EncodeToBuffer(message, payloadWriter);
+        var payload = payloadWriter.WrittenMemory;
 
-        var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
-        messagesSentCounter.Add(1, tags);
-        payloadBytesHistogram.Record(payload.Length, tags);
+        var tag = new KeyValuePair<string, object?>("mesh_id", meshId);
+        messagesSentCounter.Add(1, tag);
+        payloadBytesHistogram.Record(payload.Length, tag);
 
-        using var content = new ByteArrayContent(payload);
+        using var content = new ReadOnlyMemoryContent(payload);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
 
         using var request = new HttpRequestMessage(HttpMethod.Post, uriBuilder.Uri)

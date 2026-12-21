@@ -85,6 +85,7 @@ public static class ServiceCollectionExtensions
             return new ThresholdCompactionPolicyFactory(() => new CrdtTimestamp(long.MinValue));
         });
 
+        services.TryAddSingleton<ICrdtStringPool>(CrdtStringPool.Shared);
         services.TryAddSingleton<IDistributedCrdtTelemetry, DistributedCrdtTelemetry>();
         services.TryAddSingleton<IDocumentFactoryRegistry, DocumentFactoryRegistry>();
         services.TryAddSingleton<IDocumentCommandStripePool, DocumentCommandStripePool>();
@@ -94,6 +95,7 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<ICrdtShutdownCoordinator, CrdtShutdownCoordinator>();
         services.TryAddSingleton<ICrdtMemoryEstimator, CrdtMemoryEstimator>();
         services.TryAddSingleton<ICrdtPackedBufferLruCache, CrdtPackedBufferLruCache>();
+        services.TryAddSingleton<ICrdtSnapshotPullResponder, CrdtSnapshotPullResponder>();
         services.TryAddSingleton<ICrdtRpcPayloadProcessor, CrdtRpcPayloadProcessor>();
         services.TryAddSingleton<ICrdtStateSyncPayloadProcessor, CrdtStateSyncPayloadProcessor>();
         services.TryAddSingleton<IP2pRpcCorrelator, P2pRpcCorrelator>();
@@ -115,17 +117,27 @@ public static class ServiceCollectionExtensions
         services.TryAddScoped<IShardCatalogIndex, ShardCatalogIndex>();
 
         services.TryAddScoped<ICrdtRemoteProxyClient, CrdtRemoteProxyClient>();
+        services.TryAddScoped<IShardOnDemandHydrator, ShardOnDemandHydrator>();
+        services.TryAddScoped<IMapReduceRoutingPlanner, MapReduceRoutingPlanner>();
+        services.TryAddScoped<IMapReduceRemoteBatchDispatcher, MapReduceRemoteBatchDispatcher>();
         services.TryAddScoped<ICrdtMapReduceCoordinator, CrdtMapReduceCoordinator>();
+        services.TryAddScoped<ISnapshotPullPeerSelector, SnapshotPullPeerSelector>();
         services.TryAddScoped<ICrdtSnapshotPullCoordinator, CrdtSnapshotPullCoordinator>();
+        services.TryAddScoped<IEphemeralDepartingHandoffCoordinator, EphemeralDepartingHandoffCoordinator>();
         services.TryAddScoped<ICrdtAntiEntropyCoordinator, CrdtAntiEntropyCoordinator>();
+        services.TryAddScoped<IDocumentDemotionCoordinator, DocumentDemotionCoordinator>();
+        services.TryAddScoped<IActiveDocumentCatalog, ActiveDocumentCatalog>();
+        services.TryAddScoped<IDocumentPromoter, DocumentPromoter>();
+        services.TryAddScoped<IStabilizedRingRebalanceScheduler, StabilizedRingRebalanceScheduler>();
         services.TryAddScoped<ICrdtTopologyReconciler, CrdtTopologyReconciler>();
 
         services.AddScoped<ICrdtDocumentOrchestrator, CrdtDocumentOrchestrator>();
         services.AddScoped<IClusterStateTracker, ClusterStateTracker>();
         services.AddScoped<ICrdtEvictionService, CrdtEvictionService>();
 
-        DecorateSystemRegistryProviders(services);
-        DecorateCrdtPatcherWithSystemRegistryProviders(services);
+        services.TryAddScoped<SystemRegistryServiceProvider>();
+        ConfigureSystemRegistryPatcherProviders(services);
+        services.TryAddScoped<IDocumentPostMutationHook<CrdtRegistryState>, RegistryPostMutationHook>();
         
         // Register topology and registry state observers
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IClusterStateObserver, OrchestratorClusterStateObserver>());
@@ -157,8 +169,6 @@ public static class ServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(services);
         if (string.IsNullOrWhiteSpace(replicaId)) throw new ArgumentException("Replica ID cannot be null or empty.", nameof(replicaId));
         ArgumentNullException.ThrowIfNull(meshIds);
-
-        DecorateSystemRegistryProviders(services);
 
         replicaId = CrdtStringPool.Shared.GetOrAdd(replicaId);
 
@@ -215,8 +225,6 @@ public static class ServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(services);
         if (string.IsNullOrWhiteSpace(typeAlias)) throw new ArgumentException("Type alias cannot be null or empty.", nameof(typeAlias));
 
-        DecorateSystemRegistryProviders(services);
-
         typeAlias = CrdtStringPool.Shared.GetOrAdd(typeAlias);
         var factory = new DocumentFactory<TState>(typeAlias, residencyMode);
         services.AddKeyedSingleton<IDocumentFactory>(typeAlias, factory);
@@ -232,8 +240,6 @@ public static class ServiceCollectionExtensions
         where TImplementation : class, TService
     {
         ArgumentNullException.ThrowIfNull(services);
-
-        DecorateSystemRegistryProviders(services);
 
         services.AddScoped<TService, TImplementation>();
 
@@ -346,8 +352,6 @@ public static class ServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
 
-        DecorateSystemRegistryProviders(services);
-
         services.RemoveAll(typeof(IDistributedCrdtStorage));
         services.TryAddScoped<TStorage>();
         services.AddScoped(sp => ResolveDecoratedStorage(sp, sp.GetRequiredService<TStorage>()));
@@ -370,8 +374,6 @@ public static class ServiceCollectionExtensions
         where TSeedStorage : class, IDistributedCrdtReadOnlyStorage
     {
         ArgumentNullException.ThrowIfNull(services);
-
-        DecorateSystemRegistryProviders(services);
 
         services.RemoveAll(typeof(IDistributedCrdtStorage));
         services.TryAddScoped<TPrimaryStorage>();
@@ -565,54 +567,43 @@ public static class ServiceCollectionExtensions
         }
     }
 
-    private static void DecorateSystemRegistryProviders(IServiceCollection services)
+    private static void ConfigureSystemRegistryPatcherProviders(IServiceCollection services)
     {
-        var shardProviderDescriptor = services.LastOrDefault(d => d.ServiceType == typeof(IShardIdProvider));
-        if (shardProviderDescriptor != null && shardProviderDescriptor.ImplementationInstance is not SystemRegistryShardIdProviderDecorator)
-        {
-            services.Remove(shardProviderDescriptor);
-            services.Add(ServiceDescriptor.Singleton<IShardIdProvider>(new SystemRegistryShardIdProviderDecorator(shardProviderDescriptor)));
-        }
-
-        var docIdProviderDescriptor = services.LastOrDefault(d => d.ServiceType == typeof(IDocumentIdProvider));
-        if (docIdProviderDescriptor != null && docIdProviderDescriptor.ImplementationInstance is not SystemRegistryDocumentIdProviderDecorator)
-        {
-            services.Remove(docIdProviderDescriptor);
-            services.Add(ServiceDescriptor.Singleton<IDocumentIdProvider>(new SystemRegistryDocumentIdProviderDecorator(docIdProviderDescriptor)));
-        }
+        WrapServiceWithSystemRegistryProvider<Ama.CRDT.Services.CrdtPatcher>(services);
+        WrapServiceWithSystemRegistryProvider<Ama.CRDT.Services.ICrdtPatcher>(services);
+        WrapServiceWithSystemRegistryProvider<Ama.CRDT.Services.IAsyncCrdtPatcher>(services);
+        WrapServiceWithSystemRegistryProvider<Ama.CRDT.Services.CrdtApplicator>(services);
+        WrapServiceWithSystemRegistryProvider<Ama.CRDT.Services.ICrdtApplicator>(services);
+        WrapServiceWithSystemRegistryProvider<Ama.CRDT.Services.IAsyncCrdtApplicator>(services);
     }
 
-    private static void DecorateCrdtPatcherWithSystemRegistryProviders(IServiceCollection services)
+    private static void WrapServiceWithSystemRegistryProvider<TService>(IServiceCollection services)
+        where TService : class
     {
-        var patcherDescriptor = services.LastOrDefault(d => d.ServiceType == typeof(Ama.CRDT.Services.CrdtPatcher));
-        if (patcherDescriptor != null && patcherDescriptor.ImplementationFactory == null)
+        var descriptor = services.LastOrDefault(d => d.ServiceType == typeof(TService));
+        if (descriptor is null)
         {
-            services.Remove(patcherDescriptor);
-            services.Add(new ServiceDescriptor(
-                typeof(Ama.CRDT.Services.CrdtPatcher),
-                sp =>
-                {
-                    var wrappedSp = sp is SystemRegistryServiceProvider ? sp : new SystemRegistryServiceProvider(sp);
-                    return ActivatorUtilities.CreateInstance<Ama.CRDT.Services.CrdtPatcher>(
-                        wrappedSp,
-                        wrappedSp.GetRequiredService<IShardIdProvider>());
-                },
-                patcherDescriptor.Lifetime));
+            return;
         }
 
-        var asyncPatcherDescriptor = services.LastOrDefault(d => d.ServiceType == typeof(Ama.CRDT.Services.IAsyncCrdtPatcher));
-        if (asyncPatcherDescriptor != null && asyncPatcherDescriptor.ImplementationFactory != null)
+        if (descriptor.ImplementationFactory is not null)
         {
-            var innerFactory = asyncPatcherDescriptor.ImplementationFactory;
-            services.Remove(asyncPatcherDescriptor);
+            var innerFactory = descriptor.ImplementationFactory;
+            services.Remove(descriptor);
             services.Add(new ServiceDescriptor(
-                typeof(Ama.CRDT.Services.IAsyncCrdtPatcher),
-                sp =>
-                {
-                    var wrappedSp = sp is SystemRegistryServiceProvider ? sp : new SystemRegistryServiceProvider(sp);
-                    return innerFactory(wrappedSp);
-                },
-                asyncPatcherDescriptor.Lifetime));
+                typeof(TService),
+                sp => innerFactory(SystemRegistryServiceProvider.ResolveOrWrap(sp)),
+                descriptor.Lifetime));
+            return;
+        }
+
+        if (descriptor.ImplementationType is not null)
+        {
+            services.Remove(descriptor);
+            services.Add(new ServiceDescriptor(
+                typeof(TService),
+                sp => ActivatorUtilities.CreateInstance(SystemRegistryServiceProvider.ResolveOrWrap(sp), descriptor.ImplementationType!),
+                descriptor.Lifetime));
         }
     }
 }

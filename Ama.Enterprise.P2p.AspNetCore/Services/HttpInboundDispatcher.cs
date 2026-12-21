@@ -92,7 +92,7 @@ public sealed class HttpInboundDispatcher : IHttpInboundDispatcher, IDisposable
 
         try
         {
-            if (!string.IsNullOrWhiteSpace(protocolVersionHeader) && !IsMajorVersionCompatible(protocolVersionHeader, Constants.ProtocolVersion))
+            if (!string.IsNullOrWhiteSpace(protocolVersionHeader) && !Constants.IsMajorVersionCompatible(protocolVersionHeader))
             {
                 logger.LogWarning("[{MeshId}] Header protocol version {IncomingVersion} is not compatible with local version {LocalVersion}.", targetMeshId, protocolVersionHeader, Constants.ProtocolVersion);
                 return HttpPayloadProcessResult.UnsupportedVersion;
@@ -116,27 +116,25 @@ public sealed class HttpInboundDispatcher : IHttpInboundDispatcher, IDisposable
                 return HttpPayloadProcessResult.InternalServerError;
             }
 
-            var message = wireEncoder.Decode(payloadSpan);
+            var validationStatus = InboundPayloadValidator.DecodeAndValidate(
+                wireEncoder,
+                payloadSpan,
+                targetMeshId,
+                out var message,
+                logger,
+                "HTTP");
 
-            if (message is null) 
+            switch (validationStatus)
             {
-                logger.LogWarning("[{MeshId}] Failed to deserialize incoming HTTP message. Invalid format or decrypt failures natively.", targetMeshId);
-                return HttpPayloadProcessResult.BadRequest;
+                case InboundPayloadValidationStatus.NullOrCorruptPayload:
+                    return HttpPayloadProcessResult.BadRequest;
+                case InboundPayloadValidationStatus.IncompatibleProtocolVersion:
+                    return HttpPayloadProcessResult.UnsupportedVersion;
+                case InboundPayloadValidationStatus.ForeignMesh:
+                    return HttpPayloadProcessResult.Forbidden;
             }
 
-            if (!IsMajorVersionCompatible(message.ProtocolVersion, Constants.ProtocolVersion))
-            {
-                logger.LogWarning("[{MeshId}] Internal message protocol version {MessageVersion} is not compatible with local version {LocalVersion}.", targetMeshId, message.ProtocolVersion, Constants.ProtocolVersion);
-                return HttpPayloadProcessResult.UnsupportedVersion;
-            }
-
-            if (!string.Equals(message.MeshId, targetMeshId, StringComparison.Ordinal))
-            {
-                logger.LogWarning("[{MeshId}] Rejected HTTP message targeting foreign mesh ID {ForeignMeshId}.", targetMeshId, message.MeshId);
-                return HttpPayloadProcessResult.Forbidden;
-            }
-
-            if (listeners.TryGetValue(targetMeshId, out var listener))
+            if (message is not null && listeners.TryGetValue(targetMeshId, out var listener))
             {
                 try
                 {
@@ -163,19 +161,6 @@ public sealed class HttpInboundDispatcher : IHttpInboundDispatcher, IDisposable
             logger.LogError(ex, "[{MeshId}] Error processing incoming HTTP request generically.", targetMeshId);
             return HttpPayloadProcessResult.InternalServerError;
         }
-    }
-
-    private static bool IsMajorVersionCompatible(string? version1, string? version2)
-    {
-        if (string.IsNullOrWhiteSpace(version1) || string.IsNullOrWhiteSpace(version2)) 
-        {
-            return true;
-        }
-
-        var v1Major = version1.Split('.')[0];
-        var v2Major = version2.Split('.')[0];
-
-        return string.Equals(v1Major, v2Major, StringComparison.Ordinal);
     }
 
     /// <inheritdoc />

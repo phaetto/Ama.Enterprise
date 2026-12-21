@@ -20,9 +20,8 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Forwards journaling operations from the core CRDT pipeline to the unified distributed storage.
-/// Ensures the active IJournalManager utilizes the shared registered storage backend implicitly.
-/// Intercepts operations to reactively enforce strict size-based trimming bounds seamlessly preventing IO blocks natively.
+/// Forwards CRDT journal operations to the configured <see cref="IDistributedCrdtStorage"/> backend
+/// and enforces soft and hard journal size thresholds via background and backpressure-driven trimming.
 /// </summary>
 internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposable
 {
@@ -45,25 +44,28 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
     private int activeHardTrims;
     private CancellationTokenSource? softTrimCts;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="StorageJournalForwarder"/> class.
+    /// </summary>
     public StorageJournalForwarder(
         IDistributedCrdtStorage storage,
         IOptions<DistributedCrdtOptions> options,
         IServiceProvider serviceProvider,
         ILogger<StorageJournalForwarder> logger,
-        IMeterFactory? meterFactory = null,
-        CrdtTrimCoordinator? trimCoordinator = null)
+        CrdtTrimCoordinator trimCoordinator,
+        IMeterFactory? meterFactory = null)
     {
         this.storage = storage ?? throw new ArgumentNullException(nameof(storage));
         this.options = options ?? throw new ArgumentNullException(nameof(options));
         this.serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        this.trimCoordinator = trimCoordinator ?? this.serviceProvider.GetService<CrdtTrimCoordinator>() ?? new CrdtTrimCoordinator();
+        this.trimCoordinator = trimCoordinator ?? throw new ArgumentNullException(nameof(trimCoordinator));
         
         this.meter = meterFactory?.Create("Ama.Enterprise.CRDT.Distributed.StorageJournalForwarder") ?? new Meter("Ama.Enterprise.CRDT.Distributed.StorageJournalForwarder");
-        this.appendedOperationsCounter = this.meter.CreateCounter<long>("crdt.journal.forwarded_operations", "operations", "Total operations effectively forwarded towards explicit backend configurations naturally");
-        this.aggressiveTrimsCounter = this.meter.CreateCounter<long>("crdt.journal.aggressive_trims", "trims", "Total reactive aggressive trims executed bypassing standard checkpoint bounds natively");
-        this.trimFailuresCounter = this.meter.CreateCounter<long>("crdt.journal.aggressive_trim_failures", "failures", "Total failures encountered during reactive aggressive journal trims natively");
-        this.backpressureBlocksCounter = this.meter.CreateCounter<long>("crdt.journal.backpressure_blocks", "blocks", "Total times the hard threshold applied natural backpressure yielding the active threads natively");
+        this.appendedOperationsCounter = this.meter.CreateCounter<long>("crdt.journal.forwarded_operations", "operations", "Total CRDT operations forwarded to storage");
+        this.aggressiveTrimsCounter = this.meter.CreateCounter<long>("crdt.journal.aggressive_trims", "trims", "Total threshold-triggered journal trims executed");
+        this.trimFailuresCounter = this.meter.CreateCounter<long>("crdt.journal.aggressive_trim_failures", "failures", "Total failures encountered during threshold-triggered journal trims");
+        this.backpressureBlocksCounter = this.meter.CreateCounter<long>("crdt.journal.backpressure_blocks", "blocks", "Total times the hard journal threshold applied backpressure to writers");
 
         _ = DetachedTaskRunner.Run(async () =>
         {
@@ -84,7 +86,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
             }
             catch (Exception ex)
             {
-                this.logger.LogDebug(ex, "Failed to fetch initial journal count for threshold tracking natively.");
+                this.logger.LogDebug(ex, "Failed to fetch initial journal count for threshold tracking.");
             }
         });
     }
@@ -237,14 +239,13 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         var currentCts = Interlocked.Exchange(ref this.softTrimCts, null);
         if (currentCts != null)
         {
-            try 
+            try
             {
                 currentCts.Cancel();
                 currentCts.Dispose();
-            } 
-            catch 
-            { 
-                // Ignore disposal issues during active cancellation bounds natively
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
     }
@@ -279,7 +280,6 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
                 }
                 catch (OperationCanceledException)
                 {
-                    // Caller cancelled, propagate safely natively
                     throw;
                 }
                 catch (Exception ex)
@@ -372,11 +372,11 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         }
         catch (OperationCanceledException)
         {
-            // Soft trim was cancelled and preempted by an inline hard trim. Expected behavior.
+            // Soft trim was cancelled and preempted by an inline hard trim.
         }
         catch (ObjectDisposedException)
         {
-            // Ignored natively during shutdown
+            // Ignored during shutdown.
         }
         catch (Exception ex)
         {
@@ -659,10 +659,10 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         {
             replicaId = this.serviceProvider.GetService<ReplicaContext>()?.ReplicaId;
         }
-        catch
+        catch (ObjectDisposedException)
         {
-            // Ignore resolution errors during fallback exception logging natively
         }
+
         this.trimFailuresCounter.Add(1, new KeyValuePair<string, object?>("replica_id", replicaId ?? "unknown"));
     }
 }

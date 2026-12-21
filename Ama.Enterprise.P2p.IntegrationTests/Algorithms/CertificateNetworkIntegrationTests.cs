@@ -306,7 +306,7 @@ public sealed class CertificateNetworkIntegrationTests : IClassFixture<NetworkRe
             endpoint,
             handler,
             provider.GetServices<IHostedService>().OfType<P2pHostedService>().First(),
-            provider.GetRequiredService<IP2pAlgorithm>(),
+            provider.GetRequiredKeyedService<IP2pAlgorithm>(TestMeshId),
             provider.GetRequiredService<IPeerRegistry>()
         );
     }

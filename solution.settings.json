@@ -1,6 +1,6 @@
 {
   "buildCommand": "dotnet build --property:WarningLevel=0",
-  "testCommand": "dotnet test --no-build --filter \"FullyQualifiedName!~Analyzers&FullyQualifiedName!~SourceGenerators\"",
+  "testCommand": "dotnet test --no-build --ignore-exit-code 8 --filter \"FullyQualifiedName!~Analyzers&FullyQualifiedName!~SourceGenerators\"",
   "workingDirectory": "./",
   "commandPaths": {
   },

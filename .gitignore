@@ -300,3 +300,5 @@ CustomSolutions/# Secrets / Local settings
 Scripts/
 !.github/scripts/
 .azurite
+
+.codeassistant/

@@ -14,7 +14,6 @@ using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 using Ama.Enterprise.CRDT.Distributed.Services.Observers;
 using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
-using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.DependencyInjection;
@@ -26,30 +25,14 @@ using Microsoft.Extensions.Options;
 /// </summary>
 public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
 {
-    private readonly record struct OutboundPatchItem(string DocumentId, string? DocumentTypeAlias, CrdtPatch Patch, TaskCompletionSource? FlushBarrier = null);
-
-    private readonly record struct AuthorizedPeerTarget(string MeshId, PeerNode Peer);
-
-    private readonly record struct CoalescePatchKey(string DocumentId, string? DocumentTypeAlias) : IEquatable<CoalescePatchKey>
-    {
-        public bool Equals(CoalescePatchKey other)
-        {
-            return string.Equals(DocumentId, other.DocumentId, StringComparison.Ordinal) &&
-                   string.Equals(DocumentTypeAlias, other.DocumentTypeAlias, StringComparison.Ordinal);
-        }
-
-        public override int GetHashCode()
-        {
-            return HashCode.Combine(
-                StringComparer.Ordinal.GetHashCode(DocumentId ?? string.Empty),
-                DocumentTypeAlias is null ? 0 : StringComparer.Ordinal.GetHashCode(DocumentTypeAlias));
-        }
-    }
-
     private readonly IServiceProvider serviceProvider;
     private readonly IP2pAlgorithm? p2pAlgorithm;
     private readonly ReplicaContext replicaContext;
     private readonly ICrdtSerializer serializer;
+    private readonly IScopeMeshResolver scopeMeshResolver;
+    private readonly IIsolatedPeerDispatcher? peerDispatcher;
+    private readonly IPeerRegistry? peerRegistry;
+    private readonly IDirectMessageSender? directSender;
     private readonly ILogger<CrdtPatchBroadcaster> logger;
     private readonly int perPeerSendTimeoutMs;
 
@@ -63,6 +46,10 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
     private readonly Counter<long> broadcastBytesCounter;
     private readonly Counter<long> patchesBroadcastedCounter;
     private readonly Counter<long> broadcastFailuresCounter;
+
+    private ICrdtDocumentOrchestrator? cachedOrchestrator;
+    private int orchestratorResolved;
+    private IP2pAlgorithm[]? cachedMeshAlgorithms;
     private int disposed;
 
     public CrdtPatchBroadcaster(
@@ -72,13 +59,23 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
         ILogger<CrdtPatchBroadcaster> logger,
         IP2pAlgorithm? p2pAlgorithm = null,
         IMeterFactory? meterFactory = null,
-        IOptions<DistributedCrdtOptions>? options = null)
+        IOptions<DistributedCrdtOptions>? options = null,
+        IScopeMeshResolver? scopeMeshResolver = null,
+        IIsolatedPeerDispatcher? peerDispatcher = null,
+        IPeerRegistry? peerRegistry = null,
+        IDirectMessageSender? directSender = null)
     {
         this.serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
         this.replicaContext = replicaContext ?? throw new ArgumentNullException(nameof(replicaContext));
         this.serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
         this.p2pAlgorithm = p2pAlgorithm;
+        this.scopeMeshResolver = scopeMeshResolver
+            ?? this.serviceProvider.GetService<IScopeMeshResolver>()
+            ?? new ScopeMeshResolver(this.serviceProvider, this.replicaContext);
+        this.peerDispatcher = peerDispatcher ?? this.serviceProvider.GetService<IIsolatedPeerDispatcher>();
+        this.peerRegistry = peerRegistry ?? this.serviceProvider.GetService<IPeerRegistry>();
+        this.directSender = directSender ?? this.serviceProvider.GetService<IDirectMessageSender>();
         this.perPeerSendTimeoutMs = options?.Value.RpcTimeoutMilliseconds is > 0 ? options.Value.RpcTimeoutMilliseconds : 5_000;
 
         this.broadcastChannel = Channel.CreateUnbounded<OutboundPatchItem>(new UnboundedChannelOptions
@@ -228,7 +225,7 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
         {
             if (string.IsNullOrWhiteSpace(documentTypeAlias))
             {
-                var orchestrator = serviceProvider.GetService<ICrdtDocumentOrchestrator>();
+                var orchestrator = ResolveOrchestrator();
                 if (orchestrator?.Registry != null && !string.Equals(documentId, orchestrator.Registry.DocumentId, StringComparison.Ordinal))
                 {
                     var registryData = orchestrator.Registry.ReadData();
@@ -245,8 +242,8 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
 
             var patchMsg = new CrdtPatchMessage(replicaContext.ReplicaId, patch);
             var payload = serializer.SerializeToBytes(patchMsg);
-            var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
-            var wireScopeId = ScopeMeshResolver.GetWireScopeId(serviceProvider);
+            var logicalScopeId = scopeMeshResolver.GetLogicalScopeId(replicaContext.ReplicaId);
+            var wireScopeId = scopeMeshResolver.GetWireScopeId();
 
             var wrapper = new CrdtMessageWrapper(
                 documentId,
@@ -260,9 +257,9 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
             broadcastBytesCounter.Add(finalBytes.Length, new KeyValuePair<string, object?>("document_id", documentId));
 
             var sentViaDirect = await TryDispatchToScopeAuthorizedPeersAsync(logicalScopeId, finalBytes, disposeCts.Token).ConfigureAwait(false);
-            if (!sentViaDirect && p2pAlgorithm is not null)
+            if (!sentViaDirect)
             {
-                await p2pAlgorithm.BroadcastAsync(finalBytes, disposeCts.Token).ConfigureAwait(false);
+                await BroadcastViaMeshAlgorithmsAsync(finalBytes, disposeCts.Token).ConfigureAwait(false);
             }
 
             patchesBroadcastedCounter.Add(1, new KeyValuePair<string, object?>("document_id", documentId));
@@ -283,14 +280,12 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
         byte[] finalBytes,
         CancellationToken cancellationToken)
     {
-        var peerRegistry = serviceProvider.GetService<IPeerRegistry>();
-        var directSender = serviceProvider.GetService<IDirectMessageSender>();
         if (peerRegistry == null || directSender == null)
         {
             return false;
         }
 
-        var boundMeshes = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext.ReplicaId);
+        var boundMeshes = scopeMeshResolver.GetBoundMeshIds(replicaContext.ReplicaId);
         if (boundMeshes.Count == 0)
         {
             return false;
@@ -311,8 +306,7 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
                     continue;
                 }
 
-                var isAllowed = await ScopeMeshResolver.CanReplicateScopeToPeerAsync(
-                    serviceProvider,
+                var isAllowed = await scopeMeshResolver.CanReplicateScopeToPeerAsync(
                     logicalScopeId,
                     peer.Id.Value.ToString(),
                     meshId,
@@ -330,12 +324,10 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
         if (targets is { Count: > 0 })
         {
             var useExplicitMeshOverload = boundMeshes.Count > 1;
-            var peerDispatcher = serviceProvider.GetService<IIsolatedPeerDispatcher>();
 
             if (targets.Count == 1)
             {
                 await DispatchToSinglePeerIsolatedAsync(
-                    peerDispatcher,
                     directSender,
                     peerRegistry,
                     targets[0],
@@ -349,7 +341,6 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
                 for (int i = 0; i < targets.Count; i++)
                 {
                     sendTasks[i] = DispatchToSinglePeerIsolatedAsync(
-                        peerDispatcher,
                         directSender,
                         peerRegistry,
                         targets[i],
@@ -366,9 +357,8 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
     }
 
     private async Task DispatchToSinglePeerIsolatedAsync(
-        IIsolatedPeerDispatcher? peerDispatcher,
-        IDirectMessageSender directSender,
-        IPeerRegistry peerRegistry,
+        IDirectMessageSender sender,
+        IPeerRegistry registry,
         AuthorizedPeerTarget target,
         bool useExplicitMeshOverload,
         byte[] finalBytes,
@@ -376,8 +366,8 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
     {
         var sent = peerDispatcher is not null
             ? await peerDispatcher.SendToPeerIsolatedAsync(
-                directSender,
-                peerRegistry,
+                sender,
+                registry,
                 target.MeshId,
                 target.Peer,
                 finalBytes,
@@ -388,8 +378,8 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
             : await IsolatedPeerDispatcher.SendToPeerIsolatedCoreAsync(
                 serviceProvider,
                 logger,
-                directSender,
-                peerRegistry,
+                sender,
+                registry,
                 target.MeshId,
                 target.Peer,
                 finalBytes,
@@ -401,6 +391,82 @@ public sealed class CrdtPatchBroadcaster : IDocumentPatchObserver, IDisposable
         if (!sent)
         {
             broadcastFailuresCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", target.MeshId));
+        }
+    }
+
+    private async Task BroadcastViaMeshAlgorithmsAsync(byte[] finalBytes, CancellationToken cancellationToken)
+    {
+        var meshAlgorithms = GetBoundMeshAlgorithms();
+        if (meshAlgorithms.Length > 0)
+        {
+            for (int i = 0; i < meshAlgorithms.Length; i++)
+            {
+                await meshAlgorithms[i].BroadcastAsync(finalBytes, cancellationToken).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        if (p2pAlgorithm is not null)
+        {
+            await p2pAlgorithm.BroadcastAsync(finalBytes, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private ICrdtDocumentOrchestrator? ResolveOrchestrator()
+    {
+        if (Volatile.Read(ref orchestratorResolved) != 0)
+        {
+            return Volatile.Read(ref cachedOrchestrator);
+        }
+
+        var resolved = serviceProvider.GetService<ICrdtDocumentOrchestrator>();
+        Volatile.Write(ref cachedOrchestrator, resolved);
+        Volatile.Write(ref orchestratorResolved, 1);
+        return resolved;
+    }
+
+    private IP2pAlgorithm[] GetBoundMeshAlgorithms()
+    {
+        var cached = Volatile.Read(ref cachedMeshAlgorithms);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var boundMeshes = scopeMeshResolver.GetBoundMeshIds(replicaContext.ReplicaId);
+        List<IP2pAlgorithm>? resolved = null;
+        foreach (var meshId in boundMeshes)
+        {
+            var meshAlgorithm = serviceProvider.GetKeyedService<IP2pAlgorithm>(meshId);
+            if (meshAlgorithm is not null)
+            {
+                resolved ??= new List<IP2pAlgorithm>(boundMeshes.Count);
+                resolved.Add(meshAlgorithm);
+            }
+        }
+
+        var result = resolved is not null ? resolved.ToArray() : Array.Empty<IP2pAlgorithm>();
+        return Interlocked.CompareExchange(ref cachedMeshAlgorithms, result, null) ?? result;
+    }
+
+    private readonly record struct OutboundPatchItem(string DocumentId, string? DocumentTypeAlias, CrdtPatch Patch, TaskCompletionSource? FlushBarrier = null);
+
+    private readonly record struct AuthorizedPeerTarget(string MeshId, PeerNode Peer);
+
+    private readonly record struct CoalescePatchKey(string DocumentId, string? DocumentTypeAlias) : IEquatable<CoalescePatchKey>
+    {
+        public bool Equals(CoalescePatchKey other)
+        {
+            return string.Equals(DocumentId, other.DocumentId, StringComparison.Ordinal) &&
+                   string.Equals(DocumentTypeAlias, other.DocumentTypeAlias, StringComparison.Ordinal);
+        }
+
+        public override int GetHashCode()
+        {
+            return HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(DocumentId ?? string.Empty),
+                DocumentTypeAlias is null ? 0 : StringComparer.Ordinal.GetHashCode(DocumentTypeAlias));
         }
     }
 }

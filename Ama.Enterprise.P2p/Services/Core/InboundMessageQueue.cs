@@ -1,5 +1,6 @@
 namespace Ama.Enterprise.P2p.Services.Core;
 
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Channels;
@@ -28,6 +29,8 @@ public sealed class InboundMessageQueue<TMessage> : IInboundMessageQueue<TMessag
     /// <inheritdoc />
     public ValueTask WriteAsync(TMessage message, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(message);
+
         if (channel.Writer.TryWrite(message))
         {
             return ValueTask.CompletedTask;

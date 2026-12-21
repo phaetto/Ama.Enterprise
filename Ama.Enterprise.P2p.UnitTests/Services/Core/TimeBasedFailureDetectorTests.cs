@@ -11,22 +11,38 @@ using Moq;
 using Shouldly;
 using Xunit;
 
-public sealed class TimeBasedFailureDetectorTests
+public sealed class TimeBasedFailureDetectorTests : IDisposable
 {
     private const string TestMeshId = "TestMesh";
+    private readonly FakeMonotonicTimeProvider timeProvider;
+    private readonly Mock<IOptionsMonitor<FailureDetectorOptions>> optionsMock;
+    private readonly Mock<ILogger<TimeBasedFailureDetector>> loggerMock;
     private readonly TimeBasedFailureDetector detector;
     private readonly FailureDetectorOptions detectorOptions;
 
     public TimeBasedFailureDetectorTests()
     {
-        detectorOptions = new FailureDetectorOptions { HeartbeatInterval = TimeSpan.FromMilliseconds(50) }; // Short interval for testing
-        
-        var optionsMock = new Mock<IOptionsMonitor<FailureDetectorOptions>>();
+        timeProvider = new FakeMonotonicTimeProvider();
+        detectorOptions = new FailureDetectorOptions
+        {
+            HeartbeatInterval = TimeSpan.FromMilliseconds(50)
+        };
+
+        optionsMock = new Mock<IOptionsMonitor<FailureDetectorOptions>>();
         optionsMock.Setup(o => o.Get(TestMeshId)).Returns(detectorOptions);
-        
-        var loggerMock = new Mock<ILogger<TimeBasedFailureDetector>>();
-        
-        detector = new TimeBasedFailureDetector(TestMeshId, optionsMock.Object, loggerMock.Object);
+
+        loggerMock = new Mock<ILogger<TimeBasedFailureDetector>>();
+
+        detector = new TimeBasedFailureDetector(
+            TestMeshId,
+            optionsMock.Object,
+            loggerMock.Object,
+            timeProvider: timeProvider);
+    }
+
+    public void Dispose()
+    {
+        detector.Dispose();
     }
 
     [Fact]
@@ -48,6 +64,7 @@ public sealed class TimeBasedFailureDetectorTests
         // Arrange
         var peerId = new PeerId(Guid.NewGuid());
         await detector.RecordHeartbeatAsync(peerId, CancellationToken.None);
+        timeProvider.AdvanceMonotonic(TimeSpan.FromMilliseconds(20));
 
         // Act
         var status = await detector.EvaluatePeerHealthAsync(peerId, CancellationToken.None);
@@ -63,22 +80,14 @@ public sealed class TimeBasedFailureDetectorTests
         var peerId = new PeerId(Guid.NewGuid());
         await detector.RecordHeartbeatAsync(peerId, CancellationToken.None);
 
-        // Wait to miss > 3 intervals (50ms * 3 = 150ms)
-        await Task.Delay(180);
+        // Advance monotonically to reach 3 intervals (50ms * 3 = 150ms)
+        timeProvider.AdvanceMonotonic(TimeSpan.FromMilliseconds(150));
 
         // Act
         var status = await detector.EvaluatePeerHealthAsync(peerId, CancellationToken.None);
 
         // Assert
-        // Since Task.Delay is not 100% precise, we assert Suspect or Dead just in case the delay spiked over 6 intervals.
-        status.ShouldBeOneOf(PeerStatus.Suspect, PeerStatus.Dead);
-        
-        // Generally, it should hit Suspect if the runner executes exactly after 180ms
-        if (status == PeerStatus.Dead)
-        {
-            // Edge case warning if machine is extremely slow
-            Console.WriteLine("Warning: Task.Delay took too long, peer reached Dead state.");
-        }
+        status.ShouldBe(PeerStatus.Suspect);
     }
 
     [Fact]
@@ -88,14 +97,78 @@ public sealed class TimeBasedFailureDetectorTests
         var peerId = new PeerId(Guid.NewGuid());
         await detector.RecordHeartbeatAsync(peerId, CancellationToken.None);
 
-        // Wait to miss > 6 intervals (50ms * 6 = 300ms)
-        await Task.Delay(350);
+        // Advance monotonically to reach 6 intervals (50ms * 6 = 300ms)
+        timeProvider.AdvanceMonotonic(TimeSpan.FromMilliseconds(300));
 
         // Act
         var status = await detector.EvaluatePeerHealthAsync(peerId, CancellationToken.None);
 
         // Assert
         status.ShouldBe(PeerStatus.Dead);
+    }
+
+    [Fact]
+    public async Task EvaluatePeerHealthAsync_WhenWallClockSkewsForwardOrBackward_ShouldDependOnlyOnMonotonicTime()
+    {
+        // Arrange
+        var peerId = new PeerId(Guid.NewGuid());
+        await detector.RecordHeartbeatAsync(peerId, CancellationToken.None);
+
+        // Simulate a large forward NTP/VM wall-clock jump while monotonic elapsed time is only 10ms
+        timeProvider.ShiftWallClock(TimeSpan.FromHours(12));
+        timeProvider.AdvanceMonotonic(TimeSpan.FromMilliseconds(10));
+
+        // Act & Assert - Must not falsely mark peer Dead due to forward wall-clock jump
+        (await detector.EvaluatePeerHealthAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Active);
+
+        // Simulate a large backward NTP/VM wall-clock jump while monotonic elapsed time crosses Suspect (150ms total)
+        timeProvider.ShiftWallClock(TimeSpan.FromHours(-24));
+        timeProvider.AdvanceMonotonic(TimeSpan.FromMilliseconds(140));
+
+        (await detector.EvaluatePeerHealthAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Suspect);
+
+        // Advance monotonic time to Dead threshold (300ms total) while wall clock remains in the past
+        timeProvider.AdvanceMonotonic(TimeSpan.FromMilliseconds(150));
+
+        (await detector.EvaluatePeerHealthAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Dead);
+    }
+
+    [Fact]
+    public async Task RecordSendFailureAsync_WhenWallClockSkews_ShouldUseMonotonicElapsedTimeForThresholds()
+    {
+        // Arrange
+        var peerId = new PeerId(Guid.NewGuid());
+        detectorOptions.ConsecutiveSendFailuresForSuspect = 5;
+        detectorOptions.ConsecutiveSendFailuresForDead = 10;
+        await detector.RecordHeartbeatAsync(peerId, CancellationToken.None);
+
+        // Forward wall-clock jump alone must not cause a single transient failure to escalate to Dead
+        timeProvider.ShiftWallClock(TimeSpan.FromHours(6));
+        timeProvider.AdvanceMonotonic(TimeSpan.FromMilliseconds(10));
+        (await detector.RecordSendFailureAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Active);
+
+        // Backward wall-clock jump must not hide monotonic Suspect/Dead elapsed thresholds
+        timeProvider.ShiftWallClock(TimeSpan.FromHours(-12));
+        timeProvider.AdvanceMonotonic(TimeSpan.FromMilliseconds(140));
+        (await detector.RecordSendFailureAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Suspect);
+
+        timeProvider.AdvanceMonotonic(TimeSpan.FromMilliseconds(150));
+        (await detector.RecordSendFailureAsync(peerId, CancellationToken.None)).ShouldBe(PeerStatus.Dead);
+    }
+
+    [Fact]
+    public async Task DefaultSystemTimeProvider_WhenHeartbeatRecorded_ShouldEvaluateActive()
+    {
+        // Arrange
+        using var systemDetector = new TimeBasedFailureDetector(TestMeshId, optionsMock.Object, loggerMock.Object);
+        var peerId = new PeerId(Guid.NewGuid());
+
+        // Act
+        await systemDetector.RecordHeartbeatAsync(peerId, CancellationToken.None);
+        var status = await systemDetector.EvaluatePeerHealthAsync(peerId, CancellationToken.None);
+
+        // Assert
+        status.ShouldBe(PeerStatus.Active);
     }
 
     [Fact]
@@ -176,5 +249,27 @@ public sealed class TimeBasedFailureDetectorTests
     {
         await Should.ThrowAsync<ArgumentException>(async () =>
             await detector.RecordSendSuccessAsync(new PeerId(Guid.Empty), CancellationToken.None));
+    }
+
+    private sealed class FakeMonotonicTimeProvider : TimeProvider
+    {
+        private long monotonicTimestamp = TimeSpan.FromHours(1).Ticks;
+        private DateTimeOffset utcNow = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Interlocked.Read(ref monotonicTimestamp);
+
+        public override DateTimeOffset GetUtcNow() => utcNow;
+
+        public void AdvanceMonotonic(TimeSpan elapsed)
+        {
+            Interlocked.Add(ref monotonicTimestamp, elapsed.Ticks);
+        }
+
+        public void ShiftWallClock(TimeSpan delta)
+        {
+            utcNow = utcNow.Add(delta);
+        }
     }
 }
