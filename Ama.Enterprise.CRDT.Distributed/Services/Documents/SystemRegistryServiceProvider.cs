@@ -1,35 +1,41 @@
 namespace Ama.Enterprise.CRDT.Distributed.Services.Documents;
 
 using System;
-using System.Collections.Generic;
+using System.Threading;
 using Ama.CRDT.Services.Providers;
 using Microsoft.Extensions.DependencyInjection;
 
 /// <summary>
-/// Service provider wrapper that decorates <see cref="IShardIdProvider"/> and <see cref="IDocumentIdProvider"/>
-/// with <see cref="SystemRegistryShardIdProviderDecorator"/> and <see cref="SystemRegistryDocumentIdProviderDecorator"/>
-/// even if custom providers were registered in the <see cref="IServiceCollection"/>
-/// after <c>AddDistributedCrdtCore()</c>.
+/// Scoped service provider wrapper that decorates the active <see cref="IShardIdProvider"/> and
+/// <see cref="IDocumentIdProvider"/> instances once per scope regardless of registration order.
 /// </summary>
 public sealed class SystemRegistryServiceProvider : IServiceProvider, IKeyedServiceProvider, IServiceProviderIsService, IServiceProviderIsKeyedService
 {
     private readonly IServiceProvider inner;
+    private readonly Lock syncRoot = new();
     private IShardIdProvider? decoratedShardIdProvider;
     private IDocumentIdProvider? decoratedDocumentIdProvider;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SystemRegistryServiceProvider"/> class.
     /// </summary>
-    /// <param name="inner">The underlying service provider.</param>
+    /// <param name="inner">The underlying scoped service provider.</param>
     public SystemRegistryServiceProvider(IServiceProvider inner)
     {
-        this.inner = inner ?? throw new ArgumentNullException(nameof(inner));
+        ArgumentNullException.ThrowIfNull(inner);
+
+        this.inner = inner is SystemRegistryServiceProvider existingWrapper
+            ? existingWrapper.inner
+            : inner;
     }
 
     /// <inheritdoc />
     public object? GetService(Type serviceType)
     {
-        if (serviceType == typeof(IServiceProvider) ||
+        ArgumentNullException.ThrowIfNull(serviceType);
+
+        if (serviceType == typeof(SystemRegistryServiceProvider) ||
+            serviceType == typeof(IServiceProvider) ||
             serviceType == typeof(IKeyedServiceProvider) ||
             serviceType == typeof(IServiceProviderIsService) ||
             serviceType == typeof(IServiceProviderIsKeyedService))
@@ -39,70 +45,12 @@ public sealed class SystemRegistryServiceProvider : IServiceProvider, IKeyedServ
 
         if (serviceType == typeof(IShardIdProvider))
         {
-            if (decoratedShardIdProvider != null)
-            {
-                return decoratedShardIdProvider;
-            }
-
-            var resolved = inner.GetService(typeof(IShardIdProvider)) as IShardIdProvider;
-            if (resolved == null && inner.GetService(typeof(IEnumerable<IShardIdProvider>)) is IEnumerable<IShardIdProvider> allProviders)
-            {
-                foreach (var candidate in allProviders)
-                {
-                    resolved = candidate;
-                }
-            }
-
-            if (resolved == null)
-            {
-                return null;
-            }
-
-            if (resolved is SystemRegistryShardIdProviderDecorator existingShardDecorator)
-            {
-                existingShardDecorator.EnsureInnerResolved(inner);
-                decoratedShardIdProvider = existingShardDecorator;
-            }
-            else
-            {
-                decoratedShardIdProvider = new SystemRegistryShardIdProviderDecorator(resolved);
-            }
-
-            return decoratedShardIdProvider;
+            return ResolveShardIdProvider();
         }
 
         if (serviceType == typeof(IDocumentIdProvider))
         {
-            if (decoratedDocumentIdProvider != null)
-            {
-                return decoratedDocumentIdProvider;
-            }
-
-            var resolved = inner.GetService(typeof(IDocumentIdProvider)) as IDocumentIdProvider;
-            if (resolved == null && inner.GetService(typeof(IEnumerable<IDocumentIdProvider>)) is IEnumerable<IDocumentIdProvider> allProviders)
-            {
-                foreach (var candidate in allProviders)
-                {
-                    resolved = candidate;
-                }
-            }
-
-            if (resolved == null)
-            {
-                return null;
-            }
-
-            if (resolved is SystemRegistryDocumentIdProviderDecorator existingDocDecorator)
-            {
-                existingDocDecorator.EnsureInnerResolved(inner);
-                decoratedDocumentIdProvider = existingDocDecorator;
-            }
-            else
-            {
-                decoratedDocumentIdProvider = new SystemRegistryDocumentIdProviderDecorator(resolved);
-            }
-
-            return decoratedDocumentIdProvider;
+            return ResolveDocumentIdProvider();
         }
 
         return inner.GetService(serviceType);
@@ -111,6 +59,8 @@ public sealed class SystemRegistryServiceProvider : IServiceProvider, IKeyedServ
     /// <inheritdoc />
     public object? GetKeyedService(Type serviceType, object? serviceKey)
     {
+        ArgumentNullException.ThrowIfNull(serviceType);
+
         if (serviceKey is null || ReferenceEquals(serviceKey, KeyedService.AnyKey))
         {
             if (serviceType == typeof(IShardIdProvider) || serviceType == typeof(IDocumentIdProvider))
@@ -124,12 +74,14 @@ public sealed class SystemRegistryServiceProvider : IServiceProvider, IKeyedServ
             return keyedServiceProvider.GetKeyedService(serviceType, serviceKey);
         }
 
-        throw new InvalidOperationException("This service provider doesn't support keyed services.");
+        throw new InvalidOperationException("This service provider does not support keyed services.");
     }
 
     /// <inheritdoc />
     public object GetRequiredKeyedService(Type serviceType, object? serviceKey)
     {
+        ArgumentNullException.ThrowIfNull(serviceType);
+
         if (serviceKey is null || ReferenceEquals(serviceKey, KeyedService.AnyKey))
         {
             if (serviceType == typeof(IShardIdProvider) || serviceType == typeof(IDocumentIdProvider))
@@ -144,12 +96,19 @@ public sealed class SystemRegistryServiceProvider : IServiceProvider, IKeyedServ
             return keyedServiceProvider.GetRequiredKeyedService(serviceType, serviceKey);
         }
 
-        throw new InvalidOperationException("This service provider doesn't support keyed services.");
+        throw new InvalidOperationException("This service provider does not support keyed services.");
     }
 
     /// <inheritdoc />
     public bool IsService(Type serviceType)
     {
+        ArgumentNullException.ThrowIfNull(serviceType);
+
+        if (serviceType == typeof(SystemRegistryServiceProvider))
+        {
+            return true;
+        }
+
         if (inner is IServiceProviderIsService isService)
         {
             return isService.IsService(serviceType);
@@ -161,11 +120,76 @@ public sealed class SystemRegistryServiceProvider : IServiceProvider, IKeyedServ
     /// <inheritdoc />
     public bool IsKeyedService(Type serviceType, object? serviceKey)
     {
+        ArgumentNullException.ThrowIfNull(serviceType);
+
         if (inner is IServiceProviderIsKeyedService isKeyedService)
         {
             return isKeyedService.IsKeyedService(serviceType, serviceKey);
         }
 
         return false;
+    }
+
+    internal static SystemRegistryServiceProvider ResolveOrWrap(IServiceProvider serviceProvider)
+    {
+        ArgumentNullException.ThrowIfNull(serviceProvider);
+
+        return serviceProvider as SystemRegistryServiceProvider
+            ?? serviceProvider.GetService<SystemRegistryServiceProvider>()
+            ?? new SystemRegistryServiceProvider(serviceProvider);
+    }
+
+    private IDocumentIdProvider? ResolveDocumentIdProvider()
+    {
+        var cached = Volatile.Read(ref decoratedDocumentIdProvider);
+        if (cached != null)
+        {
+            return cached;
+        }
+
+        lock (syncRoot)
+        {
+            if (decoratedDocumentIdProvider != null)
+            {
+                return decoratedDocumentIdProvider;
+            }
+
+            if (inner.GetService(typeof(IDocumentIdProvider)) is not IDocumentIdProvider resolved)
+            {
+                return null;
+            }
+
+            decoratedDocumentIdProvider = resolved as SystemRegistryDocumentIdProviderDecorator
+                ?? new SystemRegistryDocumentIdProviderDecorator(resolved);
+            return decoratedDocumentIdProvider;
+        }
+    }
+
+    private IShardIdProvider? ResolveShardIdProvider()
+    {
+        var cached = Volatile.Read(ref decoratedShardIdProvider);
+        if (cached != null)
+        {
+            return cached;
+        }
+
+        var docIdProvider = ResolveDocumentIdProvider();
+
+        lock (syncRoot)
+        {
+            if (decoratedShardIdProvider != null)
+            {
+                return decoratedShardIdProvider;
+            }
+
+            if (inner.GetService(typeof(IShardIdProvider)) is not IShardIdProvider resolved)
+            {
+                return null;
+            }
+
+            decoratedShardIdProvider = resolved as SystemRegistryShardIdProviderDecorator
+                ?? new SystemRegistryShardIdProviderDecorator(resolved, docIdProvider);
+            return decoratedShardIdProvider;
+        }
     }
 }

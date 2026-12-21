@@ -2,7 +2,6 @@ namespace Ama.Enterprise.P2p.Services.Core;
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Ama.Enterprise.P2p.Models.Core;
@@ -10,7 +9,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Decorator wrapping transport dispatchers natively evaluating outbound structural policies prior to network broadcasts preventing data leaks implicitly.
+/// Decorator over <see cref="ITransportRouter"/> that evaluates outbound <see cref="IMeshRoutingPolicy"/> rules before transmitting messages.
 /// </summary>
 public sealed class PolicyEnforcingTransportRouter : ITransportRouter
 {
@@ -54,21 +53,25 @@ public sealed class PolicyEnforcingTransportRouter : ITransportRouter
     /// <inheritdoc />
     public bool CanHandle(PeerEndpoint endpoint)
     {
+        ArgumentNullException.ThrowIfNull(endpoint);
+
         return innerRouter.CanHandle(endpoint);
     }
 
     /// <inheritdoc />
     public async Task SendAsync(PeerEndpoint endpoint, IMeshMessage message, CancellationToken cancellationToken)
     {
-        var options = optionsMonitor.Get(meshId);
-        var activePeers = await peerRegistry.GetAllPeersAsync(meshId, cancellationToken).ConfigureAwait(false);
-        var targetPeer = activePeers.FirstOrDefault(p => p.Endpoint.Equals(endpoint));
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(message);
 
-        if (targetPeer.Id.Value == Guid.Empty)
+        var options = optionsMonitor.Get(meshId);
+        var peerEntry = await peerRegistry.TryGetPeerByEndpointAsync(meshId, endpoint, cancellationToken).ConfigureAwait(false);
+
+        if (peerEntry is not { Node: var targetPeer } || targetPeer.Id.Value == Guid.Empty)
         {
             if (options.RequireSession)
             {
-                logger.LogWarning("[{MeshId}] Blocked transmission mapping explicit unregistered endpoint limits routing policy.", meshId);
+                logger.LogWarning("[{MeshId}] Blocked outbound message because the target endpoint is not registered to a known peer.", meshId);
                 return;
             }
         }
@@ -82,14 +85,14 @@ public sealed class PolicyEnforcingTransportRouter : ITransportRouter
                     var isAllowed = await policy.EvaluateOutboundAsync(meshId, session.Value, message, cancellationToken).ConfigureAwait(false);
                     if (!isAllowed)
                     {
-                        logger.LogDebug("[{MeshId}] Policy bounding limits explicitly dropped outbound payload {MessageId} mapped {PeerId}.", meshId, message.MessageId, targetPeer.Id.Value);
+                        logger.LogDebug("[{MeshId}] Dropped outbound message {MessageId} to peer {PeerId} due to routing policy rejection.", meshId, message.MessageId, targetPeer.Id.Value);
                         return;
                     }
                 }
             }
             else if (options.RequireSession)
             {
-                logger.LogWarning("[{MeshId}] Enforced dropped constraints routing untracked missing sessions implicitly node {PeerId}.", meshId, targetPeer.Id.Value);
+                logger.LogWarning("[{MeshId}] Dropped outbound message to peer {PeerId} because no active session was found.", meshId, targetPeer.Id.Value);
                 return;
             }
         }

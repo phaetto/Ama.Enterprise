@@ -6,52 +6,56 @@ using System.Threading;
 using System.Threading.Tasks;
 using Ama.CRDT.Models;
 using Ama.CRDT.Services;
-using Ama.CRDT.Services.Pooling;
-using Ama.CRDT.Services.Providers;
 using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.CRDT.Distributed.Models;
-using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using Ama.Enterprise.CRDT.Distributed.Services.Documents;
 using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
-using Ama.Enterprise.CRDT.Distributed.Services.Orchestration;
-using Ama.Enterprise.CRDT.Distributed.Services.Scopes;
-using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
-using Ama.Enterprise.P2p.Models.Core;
-using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Default implementation of <see cref="ICrdtMapReduceCoordinator"/> executing local and batched remote Map/Reduce phases with automatic peer failover.
+/// Default implementation of <see cref="ICrdtMapReduceCoordinator"/> orchestrating routing planning,
+/// on-demand local shard hydration and mapping, remote batch fan-out with failover, and final reduction.
 /// </summary>
 public sealed class CrdtMapReduceCoordinator : ICrdtMapReduceCoordinator
 {
     private readonly IServiceProvider serviceProvider;
-    private readonly IShardDistributionManager distributionManager;
-    private readonly IClusterStateTracker clusterStateTracker;
-    private readonly ICrdtRemoteProxyClient remoteProxyClient;
+    private readonly ReplicaContext replicaContext;
+    private readonly IMapReduceRoutingPlanner routingPlanner;
+    private readonly IMapReduceRemoteBatchDispatcher remoteBatchDispatcher;
+    private readonly IShardOnDemandHydrator shardOnDemandHydrator;
+    private readonly ICrdtSerializer serializer;
+    private readonly IEnumerable<ICrdtMapReduceExecutor> executors;
     private readonly IDistributedCrdtTelemetry telemetry;
-    private readonly ICrdtStringPool stringPool;
-    private readonly DistributedCrdtOptions options;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="CrdtMapReduceCoordinator"/> class.
+    /// </summary>
+    /// <param name="serviceProvider">The scoped service provider used to resolve typed Map/Reduce handlers.</param>
+    /// <param name="replicaContext">The local replica context.</param>
+    /// <param name="routingPlanner">The routing planner building local and remote execution batches.</param>
+    /// <param name="remoteBatchDispatcher">The remote batch dispatcher executing parallel RPC fan-out and failover.</param>
+    /// <param name="shardOnDemandHydrator">The shared on-demand shard hydrator.</param>
+    /// <param name="serializer">The CRDT serializer.</param>
+    /// <param name="executors">The registered Map/Reduce execution adapters.</param>
+    /// <param name="telemetry">The distributed CRDT telemetry service.</param>
     public CrdtMapReduceCoordinator(
         IServiceProvider serviceProvider,
-        IShardDistributionManager distributionManager,
-        IClusterStateTracker clusterStateTracker,
-        ICrdtRemoteProxyClient remoteProxyClient,
-        IDistributedCrdtTelemetry telemetry,
-        IOptions<DistributedCrdtOptions> options,
-        ICrdtStringPool? stringPool = null)
+        ReplicaContext replicaContext,
+        IMapReduceRoutingPlanner routingPlanner,
+        IMapReduceRemoteBatchDispatcher remoteBatchDispatcher,
+        IShardOnDemandHydrator shardOnDemandHydrator,
+        ICrdtSerializer serializer,
+        IEnumerable<ICrdtMapReduceExecutor> executors,
+        IDistributedCrdtTelemetry telemetry)
     {
-        ArgumentNullException.ThrowIfNull(options);
-
         this.serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
-        this.distributionManager = distributionManager ?? throw new ArgumentNullException(nameof(distributionManager));
-        this.clusterStateTracker = clusterStateTracker ?? throw new ArgumentNullException(nameof(clusterStateTracker));
-        this.remoteProxyClient = remoteProxyClient ?? throw new ArgumentNullException(nameof(remoteProxyClient));
+        this.replicaContext = replicaContext ?? throw new ArgumentNullException(nameof(replicaContext));
+        this.routingPlanner = routingPlanner ?? throw new ArgumentNullException(nameof(routingPlanner));
+        this.remoteBatchDispatcher = remoteBatchDispatcher ?? throw new ArgumentNullException(nameof(remoteBatchDispatcher));
+        this.shardOnDemandHydrator = shardOnDemandHydrator ?? throw new ArgumentNullException(nameof(shardOnDemandHydrator));
+        this.serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
+        this.executors = executors ?? throw new ArgumentNullException(nameof(executors));
         this.telemetry = telemetry ?? throw new ArgumentNullException(nameof(telemetry));
-        this.stringPool = stringPool ?? CrdtStringPool.Shared;
-        this.options = options.Value;
     }
 
     /// <inheritdoc />
@@ -73,18 +77,12 @@ public sealed class CrdtMapReduceCoordinator : ICrdtMapReduceCoordinator
 
         var jobAlias = ResolveMapReduceJobAlias<TState, TInput, TAccumulate, TResult>();
         var resolvedTypeAlias = string.IsNullOrWhiteSpace(documentTypeAlias) ? typeof(TState).Name : documentTypeAlias;
-        var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-        var wireScopeId = ScopeMeshResolver.GetWireScopeId(serviceProvider);
-        var shardIdProvider = serviceProvider.GetRequiredService<IShardIdProvider>();
 
-        var candidateDocuments = await ResolveCandidateMapReduceDocumentsAsync<TState>(
-            orchestrator,
-            resolvedTypeAlias,
-            shardIdProvider,
-            scope,
-            cancellationToken).ConfigureAwait(false);
+        var plan = await routingPlanner
+            .BuildRoutingPlanAsync<TState>(orchestrator, resolvedTypeAlias, scope, cancellationToken)
+            .ConfigureAwait(false);
 
-        if (candidateDocuments.Count == 0)
+        if (plan.TotalDocumentsTargeted == 0)
         {
             var emptyCombined = handler.Combine(input, Array.Empty<TAccumulate>());
             var emptyResult = handler.Reduce(input, emptyCombined);
@@ -99,279 +97,10 @@ public sealed class CrdtMapReduceCoordinator : ICrdtMapReduceCoordinator
                 UnreachableDocumentIds: Array.Empty<string>());
         }
 
-        var concreteOrchestrator = orchestrator as CrdtDocumentOrchestrator;
-        var localDocumentBatch = new List<CandidateLocalDocument<TState>>(candidateDocuments.Count);
-        var remoteBatchesByReplicaId = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        Dictionary<string, IReadOnlyList<string>>? docCandidateReplicas = null;
-        Dictionary<string, IReadOnlyList<string>>? shardTargetNodesCache = null;
-        Dictionary<string, List<string>>? shardFallbackRemotesCache = null;
-        Dictionary<string, string?>? replicaPeerIdCache = null;
-        var unreachableDocumentIds = new List<string>();
-
-        string? GetCachedPeerId(string replicaId)
-        {
-            replicaPeerIdCache ??= new Dictionary<string, string?>(StringComparer.Ordinal);
-            if (!replicaPeerIdCache.TryGetValue(replicaId, out var cachedPeerId))
-            {
-                cachedPeerId = clusterStateTracker.GetPeerIdByReplicaId(replicaId);
-                replicaPeerIdCache[replicaId] = cachedPeerId;
-            }
-
-            return cachedPeerId;
-        }
-
-        async ValueTask<List<string>> GetCachedFallbackRemotesAsync(string shardId)
-        {
-            shardFallbackRemotesCache ??= new Dictionary<string, List<string>>(StringComparer.Ordinal);
-            if (!shardFallbackRemotesCache.TryGetValue(shardId, out var cachedFallbacks))
-            {
-                cachedFallbacks = await remoteProxyClient.GetCandidateRemoteReplicasForShardAsync(shardId, cancellationToken).ConfigureAwait(false);
-                shardFallbackRemotesCache[shardId] = cachedFallbacks;
-            }
-
-            return cachedFallbacks;
-        }
-
-        async ValueTask<IReadOnlyList<string>> GetCachedShardReplicasAsync(string shardId)
-        {
-            shardTargetNodesCache ??= new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-            if (!shardTargetNodesCache.TryGetValue(shardId, out var cachedShardReplicas))
-            {
-                var targetNodes = await distributionManager.GetTargetNodesForShardAsync(shardId, cancellationToken).ConfigureAwait(false);
-                cachedShardReplicas = targetNodes ?? Array.Empty<string>();
-                shardTargetNodesCache[shardId] = cachedShardReplicas;
-            }
-
-            return cachedShardReplicas;
-        }
-
-        foreach (var item in candidateDocuments)
-        {
-            var docId = item.DocumentId;
-            var shardId = item.ShardId;
-            var liveLocalDoc = item.LiveDocument ?? (concreteOrchestrator is not null
-                ? concreteOrchestrator.TryGetLocalDocumentFast<TState>(docId, resolvedTypeAlias)
-                : orchestrator.TryGetLocalDocument<TState>(docId));
-
-            // Fast path for MinimalShardCover: if the document is already promoted in local memory,
-            // skip consistent hash ring SHA256 calculation and shard target node dictionary allocations entirely.
-            if (scope.RoutingMode == CrdtMapReduceRoutingMode.MinimalShardCover && liveLocalDoc is not null)
-            {
-                localDocumentBatch.Add(new CandidateLocalDocument<TState>(docId, shardId, liveLocalDoc));
-                continue;
-            }
-
-            var orderedReplicas = await GetCachedShardReplicasAsync(shardId).ConfigureAwait(false);
-
-            switch (scope.RoutingMode)
-            {
-                case CrdtMapReduceRoutingMode.MinimalShardCover:
-                {
-                    if (ContainsReplica(orderedReplicas, replicaContext.ReplicaId))
-                    {
-                        docCandidateReplicas ??= new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-                        docCandidateReplicas[docId] = orderedReplicas;
-                        localDocumentBatch.Add(new CandidateLocalDocument<TState>(docId, shardId, liveLocalDoc));
-                        break;
-                    }
-
-                    docCandidateReplicas ??= new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-
-                    string? chosenRemote = null;
-                    for (var i = 0; i < orderedReplicas.Count; i++)
-                    {
-                        var candidate = orderedReplicas[i];
-                        if (!string.Equals(candidate, replicaContext.ReplicaId, StringComparison.Ordinal) &&
-                            remoteBatchesByReplicaId.ContainsKey(candidate) &&
-                            !string.IsNullOrWhiteSpace(GetCachedPeerId(candidate)))
-                        {
-                            chosenRemote = candidate;
-                            break;
-                        }
-                    }
-
-                    if (chosenRemote is null)
-                    {
-                        for (var i = 0; i < orderedReplicas.Count; i++)
-                        {
-                            var candidate = orderedReplicas[i];
-                            if (!string.Equals(candidate, replicaContext.ReplicaId, StringComparison.Ordinal) &&
-                                !string.IsNullOrWhiteSpace(GetCachedPeerId(candidate)))
-                            {
-                                chosenRemote = candidate;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (chosenRemote is null)
-                    {
-                        var fallbackRemotes = await GetCachedFallbackRemotesAsync(shardId).ConfigureAwait(false);
-                        if (fallbackRemotes.Count > 0)
-                        {
-                            var expandedReplicas = new List<string>(orderedReplicas.Count + fallbackRemotes.Count);
-                            for (var i = 0; i < orderedReplicas.Count; i++)
-                            {
-                                expandedReplicas.Add(orderedReplicas[i]);
-                            }
-
-                            for (var i = 0; i < fallbackRemotes.Count; i++)
-                            {
-                                var candidate = fallbackRemotes[i];
-                                if (!expandedReplicas.Contains(candidate))
-                                {
-                                    expandedReplicas.Add(candidate);
-                                }
-
-                                if (chosenRemote is null && !string.IsNullOrWhiteSpace(GetCachedPeerId(candidate)))
-                                {
-                                    chosenRemote = candidate;
-                                }
-                            }
-
-                            orderedReplicas = expandedReplicas;
-                            shardTargetNodesCache![shardId] = orderedReplicas;
-                        }
-                    }
-
-                    docCandidateReplicas[docId] = orderedReplicas;
-
-                    if (chosenRemote is not null)
-                    {
-                        if (!remoteBatchesByReplicaId.TryGetValue(chosenRemote, out var list))
-                        {
-                            list = new List<string>();
-                            remoteBatchesByReplicaId[chosenRemote] = list;
-                        }
-
-                        list.Add(docId);
-                    }
-                    else
-                    {
-                        unreachableDocumentIds.Add(docId);
-                    }
-
-                    break;
-                }
-
-                case CrdtMapReduceRoutingMode.PrimaryReplicaOnly:
-                {
-                    string? chosenPrimary = null;
-                    for (var i = 0; i < orderedReplicas.Count; i++)
-                    {
-                        var candidate = orderedReplicas[i];
-                        if (string.Equals(candidate, replicaContext.ReplicaId, StringComparison.Ordinal))
-                        {
-                            chosenPrimary = candidate;
-                            break;
-                        }
-
-                        if (!string.IsNullOrWhiteSpace(GetCachedPeerId(candidate)))
-                        {
-                            chosenPrimary = candidate;
-                            break;
-                        }
-                    }
-
-                    if (chosenPrimary is null)
-                    {
-                        var fallbackRemotes = await GetCachedFallbackRemotesAsync(shardId).ConfigureAwait(false);
-                        if (fallbackRemotes.Count > 0)
-                        {
-                            var expandedReplicas = new List<string>(orderedReplicas.Count + fallbackRemotes.Count);
-                            for (var i = 0; i < orderedReplicas.Count; i++)
-                            {
-                                expandedReplicas.Add(orderedReplicas[i]);
-                            }
-
-                            for (var i = 0; i < fallbackRemotes.Count; i++)
-                            {
-                                var candidate = fallbackRemotes[i];
-                                if (!expandedReplicas.Contains(candidate))
-                                {
-                                    expandedReplicas.Add(candidate);
-                                }
-
-                                if (chosenPrimary is null && !string.IsNullOrWhiteSpace(GetCachedPeerId(candidate)))
-                                {
-                                    chosenPrimary = candidate;
-                                }
-                            }
-
-                            orderedReplicas = expandedReplicas;
-                            shardTargetNodesCache![shardId] = orderedReplicas;
-                        }
-                    }
-
-                    if (chosenPrimary is null)
-                    {
-                        unreachableDocumentIds.Add(docId);
-                    }
-                    else if (string.Equals(chosenPrimary, replicaContext.ReplicaId, StringComparison.Ordinal))
-                    {
-                        if (liveLocalDoc is null)
-                        {
-                            docCandidateReplicas ??= new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-                            docCandidateReplicas[docId] = orderedReplicas;
-                        }
-
-                        localDocumentBatch.Add(new CandidateLocalDocument<TState>(docId, shardId, liveLocalDoc));
-                    }
-                    else
-                    {
-                        docCandidateReplicas ??= new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-                        docCandidateReplicas[docId] = orderedReplicas;
-
-                        if (!remoteBatchesByReplicaId.TryGetValue(chosenPrimary, out var list))
-                        {
-                            list = new List<string>();
-                            remoteBatchesByReplicaId[chosenPrimary] = list;
-                        }
-
-                        list.Add(docId);
-                    }
-
-                    break;
-                }
-
-                case CrdtMapReduceRoutingMode.AllReplicas:
-                {
-                    var assignedAny = false;
-                    for (var i = 0; i < orderedReplicas.Count; i++)
-                    {
-                        var replica = orderedReplicas[i];
-                        if (string.Equals(replica, replicaContext.ReplicaId, StringComparison.Ordinal))
-                        {
-                            localDocumentBatch.Add(new CandidateLocalDocument<TState>(docId, shardId, liveLocalDoc));
-                            assignedAny = true;
-                        }
-                        else if (!string.IsNullOrWhiteSpace(GetCachedPeerId(replica)))
-                        {
-                            if (!remoteBatchesByReplicaId.TryGetValue(replica, out var list))
-                            {
-                                list = new List<string>();
-                                remoteBatchesByReplicaId[replica] = list;
-                            }
-
-                            list.Add(docId);
-                            assignedAny = true;
-                        }
-                    }
-
-                    if (!assignedAny)
-                    {
-                        unreachableDocumentIds.Add(docId);
-                    }
-
-                    break;
-                }
-            }
-        }
-
-        if (unreachableDocumentIds.Count > 0 && !scope.AllowPartialResultsOnPeerFailure)
+        if (plan.UnreachableDocumentIds.Count > 0 && !scope.AllowPartialResultsOnPeerFailure)
         {
             throw new InvalidOperationException(
-                $"Cannot execute Map/Reduce job '{jobAlias}': no active replicas found for document(s) [{string.Join(", ", unreachableDocumentIds)}].");
+                $"Cannot execute Map/Reduce job '{jobAlias}': no active replicas found for document(s) [{string.Join(", ", plan.UnreachableDocumentIds)}].");
         }
 
         var allNodeAccumulators = new List<TAccumulate>();
@@ -380,377 +109,46 @@ public sealed class CrdtMapReduceCoordinator : ICrdtMapReduceCoordinator
         var remotePeersContacted = 0;
         var wasShortCircuited = false;
 
-        if (localDocumentBatch.Count > 0)
+        if (plan.LocalDocumentBatch.Count > 0)
         {
-            var localAccumulators = new List<TAccumulate>(localDocumentBatch.Count);
-            ICrdtSerializer? serializer = null;
-            HashSet<string>? localExcludedReplicaSet = null;
-            var shardHydrator = new ShardOnDemandHydrator(
+            var localOutcome = await EvaluateLocalBatchAsync(
                 orchestrator,
-                replicaContext.ReplicaId,
-                serviceProvider.GetService<IShardVersionVectorManager>(),
-                clusterStateTracker,
-                serviceProvider.GetService<ICrdtSnapshotPullCoordinator>());
+                resolvedTypeAlias,
+                input,
+                handler,
+                scope,
+                plan,
+                cancellationToken).ConfigureAwait(false);
 
-            for (var i = 0; i < localDocumentBatch.Count; i++)
+            localDocsEvaluated = localOutcome.EvaluatedDocumentCount;
+            wasShortCircuited = localOutcome.WasShortCircuited;
+
+            if (localOutcome.HasCombinedAccumulator)
             {
-                var localItem = localDocumentBatch[i];
-                var docId = localItem.DocumentId;
-                var shardId = localItem.ShardId;
-                var isShardHydrated = await shardHydrator.EnsureLocalShardHydratedAsync(shardId, cancellationToken).ConfigureAwait(false);
-
-                if (!isShardHydrated && scope.RoutingMode != CrdtMapReduceRoutingMode.AllReplicas)
-                {
-                    if (docCandidateReplicas is null || !docCandidateReplicas.ContainsKey(docId))
-                    {
-                        var shardReplicas = await GetCachedShardReplicasAsync(shardId).ConfigureAwait(false);
-                        var fallbackRemotes = await GetCachedFallbackRemotesAsync(shardId).ConfigureAwait(false);
-                        var combinedCandidates = new List<string>(shardReplicas.Count + fallbackRemotes.Count);
-                        for (var r = 0; r < shardReplicas.Count; r++)
-                        {
-                            combinedCandidates.Add(shardReplicas[r]);
-                        }
-
-                        for (var f = 0; f < fallbackRemotes.Count; f++)
-                        {
-                            if (!combinedCandidates.Contains(fallbackRemotes[f]))
-                            {
-                                combinedCandidates.Add(fallbackRemotes[f]);
-                            }
-                        }
-
-                        docCandidateReplicas ??= new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-                        docCandidateReplicas[docId] = combinedCandidates;
-                    }
-
-                    localExcludedReplicaSet ??= new HashSet<string>(StringComparer.Ordinal) { replicaContext.ReplicaId };
-                    if (TryAssignFallbackReplica(docId, replicaContext.ReplicaId, docCandidateReplicas, localExcludedReplicaSet, clusterStateTracker, out var unhydratedFallbackReplica))
-                    {
-                        if (!remoteBatchesByReplicaId.TryGetValue(unhydratedFallbackReplica!, out var list))
-                        {
-                            list = new List<string>();
-                            remoteBatchesByReplicaId[unhydratedFallbackReplica!] = list;
-                        }
-
-                        list.Add(docId);
-                        continue;
-                    }
-                }
-
-                var liveDoc = localItem.LiveDocument;
-                if (liveDoc is null)
-                {
-                    var promoted = await orchestrator.ResolveOrPromoteLocalDocumentAsync(docId, resolvedTypeAlias, cancellationToken).ConfigureAwait(false);
-                    liveDoc = promoted as IDistributedCrdtDocument<TState>;
-                }
-
-                if (liveDoc is not null)
-                {
-                    var docData = liveDoc.ReadData();
-                    var context = new CrdtMapContext<TState>(
-                        docId,
-                        liveDoc.ShardId,
-                        replicaContext.ReplicaId,
-                        docData,
-                        liveDoc);
-
-                    var mapValueTask = handler.MapDocumentAsync(context, input, cancellationToken);
-                    var acc = mapValueTask.IsCompletedSuccessfully
-                        ? mapValueTask.Result
-                        : await mapValueTask.ConfigureAwait(false);
-                    localAccumulators.Add(acc);
-                    localDocsEvaluated++;
-
-                    if (handler.CanShortCircuit(input, acc))
-                    {
-                        wasShortCircuited = true;
-                        break;
-                    }
-
-                    continue;
-                }
-
-                var storedBytes = await orchestrator.TryLoadStoredDocumentSnapshotBytesAsync(docId, resolvedTypeAlias, cancellationToken).ConfigureAwait(false);
-                if (storedBytes is { Length: > 0 })
-                {
-                    serializer ??= serviceProvider.GetRequiredService<ICrdtSerializer>();
-                    var storedDoc = serializer.DeserializeFromBytes<CrdtDocument<TState>>(storedBytes);
-                    if (storedDoc.Data is not null)
-                    {
-                        var localItemShardId = localItem.ShardId;
-                        var demotedContext = new CrdtMapContext<TState>(
-                            docId,
-                            localItemShardId,
-                            replicaContext.ReplicaId,
-                            storedDoc,
-                            liveDocumentHandle: null);
-
-                        var mapValueTask = handler.MapDocumentAsync(demotedContext, input, cancellationToken);
-                        var acc = mapValueTask.IsCompletedSuccessfully
-                            ? mapValueTask.Result
-                            : await mapValueTask.ConfigureAwait(false);
-                        localAccumulators.Add(acc);
-                        localDocsEvaluated++;
-
-                        if (handler.CanShortCircuit(input, acc))
-                        {
-                            wasShortCircuited = true;
-                            break;
-                        }
-
-                        continue;
-                    }
-                }
-
-                if (scope.RoutingMode != CrdtMapReduceRoutingMode.AllReplicas)
-                {
-                    localExcludedReplicaSet ??= new HashSet<string>(StringComparer.Ordinal) { replicaContext.ReplicaId };
-                    if (TryAssignFallbackReplica(docId, replicaContext.ReplicaId, docCandidateReplicas, localExcludedReplicaSet, clusterStateTracker, out var fallbackReplica))
-                    {
-                        if (!remoteBatchesByReplicaId.TryGetValue(fallbackReplica!, out var list))
-                        {
-                            list = new List<string>();
-                            remoteBatchesByReplicaId[fallbackReplica!] = list;
-                        }
-
-                        list.Add(docId);
-                        continue;
-                    }
-                }
-
-                unreachableDocumentIds.Add(docId);
-            }
-
-            if (localAccumulators.Count > 0)
-            {
-                var localCombined = localAccumulators.Count == 1
-                    ? localAccumulators[0]
-                    : handler.Combine(input, localAccumulators);
-                allNodeAccumulators.Add(localCombined);
+                allNodeAccumulators.Add(localOutcome.CombinedAccumulator!);
             }
         }
 
-        if (!wasShortCircuited && remoteBatchesByReplicaId.Count > 0)
+        if (!wasShortCircuited && plan.RemoteBatchesByReplicaId.Count > 0)
         {
-            var serializer = serviceProvider.GetRequiredService<ICrdtSerializer>();
-            var directSender = serviceProvider.GetRequiredService<IDirectMessageSender>();
-            var rpcCorrelator = serviceProvider.GetRequiredService<IP2pRpcCorrelator>();
+            var remoteOutcome = await remoteBatchDispatcher.DispatchRemoteBatchesAsync(
+                jobAlias,
+                resolvedTypeAlias,
+                input,
+                handler,
+                scope,
+                plan.RemoteBatchesByReplicaId,
+                plan.DocumentCandidateReplicas,
+                plan.UnreachableDocumentIds,
+                cancellationToken).ConfigureAwait(false);
 
-            var serializedInput = serializer.SerializeToBytes(input);
-            var maxRetries = Math.Max(1, options.RpcMaxRetries);
-            var rpcTimeout = TimeSpan.FromMilliseconds(Math.Max(1, options.RpcTimeoutMilliseconds));
-            var retryDelayMs = Math.Max(0, options.RpcRetryDelayMilliseconds);
+            remoteDocsEvaluated = remoteOutcome.RemoteDocumentsEvaluated;
+            remotePeersContacted = remoteOutcome.RemotePeersContacted;
+            wasShortCircuited = remoteOutcome.WasShortCircuited;
 
-            var triedReplicasPerDoc = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-            var currentBatches = new Dictionary<string, List<string>>(remoteBatchesByReplicaId, StringComparer.Ordinal);
-            var contactedPeersSet = new HashSet<string>(StringComparer.Ordinal);
-            Exception? lastRemoteException = null;
-
-            for (var attempt = 0; attempt < maxRetries && currentBatches.Count > 0 && !wasShortCircuited; attempt++)
+            for (var i = 0; i < remoteOutcome.Accumulators.Count; i++)
             {
-                if (attempt > 0 && retryDelayMs > 0)
-                {
-                    await Task.Delay(TimeSpan.FromMilliseconds(retryDelayMs * attempt), cancellationToken).ConfigureAwait(false);
-                }
-
-                using var remoteCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                var batchEntries = new List<KeyValuePair<string, List<string>>>(currentBatches);
-                var batchTasks = new Task<RemoteBatchAttemptOutcome>[batchEntries.Count];
-
-                for (var i = 0; i < batchEntries.Count; i++)
-                {
-                    var targetReplicaId = batchEntries[i].Key;
-                    var docBatch = batchEntries[i].Value;
-                    contactedPeersSet.Add(targetReplicaId);
-
-                    for (var d = 0; d < docBatch.Count; d++)
-                    {
-                        var docId = docBatch[d];
-                        if (!triedReplicasPerDoc.TryGetValue(docId, out var triedSet))
-                        {
-                            triedSet = new HashSet<string>(StringComparer.Ordinal);
-                            triedReplicasPerDoc[docId] = triedSet;
-                        }
-
-                        triedSet.Add(targetReplicaId);
-                    }
-
-                    batchTasks[i] = DispatchRemoteMapReduceBatchAsync(
-                        targetReplicaId,
-                        replicaContext.ReplicaId,
-                        wireScopeId,
-                        jobAlias,
-                        resolvedTypeAlias,
-                        docBatch,
-                        serializedInput,
-                        rpcTimeout,
-                        clusterStateTracker,
-                        directSender,
-                        rpcCorrelator,
-                        serializer,
-                        remoteCts.Token);
-                }
-
-                var pendingTasks = new List<Task<RemoteBatchAttemptOutcome>>(batchTasks);
-                var failedOrMissingDocs = new List<string>();
-                var successDocsThisRound = new HashSet<string>(StringComparer.Ordinal);
-
-                while (pendingTasks.Count > 0)
-                {
-                    var completedTask = await Task.WhenAny(pendingTasks).ConfigureAwait(false);
-                    pendingTasks.Remove(completedTask);
-
-                    var outcome = await completedTask.ConfigureAwait(false);
-                    if (outcome.IsSuccess)
-                    {
-                        remoteDocsEvaluated += outcome.EvaluatedDocumentCount;
-
-                        HashSet<string>? missingSet = null;
-                        if (outcome.MissingDocumentIds is { Count: > 0 })
-                        {
-                            missingSet = new HashSet<string>(outcome.MissingDocumentIds, StringComparer.Ordinal);
-                            failedOrMissingDocs.AddRange(outcome.MissingDocumentIds);
-                        }
-
-                        for (var r = 0; r < outcome.RequestedDocumentIds.Count; r++)
-                        {
-                            var reqDocId = outcome.RequestedDocumentIds[r];
-                            if (missingSet is null || !missingSet.Contains(reqDocId))
-                            {
-                                successDocsThisRound.Add(reqDocId);
-                            }
-                        }
-
-                        if (outcome.HasAccumulator)
-                        {
-                            var peerAcc = serializer.DeserializeFromBytes<TAccumulate>(outcome.SerializedAccumulator);
-                            if (peerAcc is not null)
-                            {
-                                allNodeAccumulators.Add(peerAcc);
-                                if (handler.CanShortCircuit(input, peerAcc))
-                                {
-                                    wasShortCircuited = true;
-                                    await remoteCts.CancelAsync().ConfigureAwait(false);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        if (outcome.Exception is not null)
-                        {
-                            lastRemoteException = outcome.Exception;
-                        }
-                        else if (!string.IsNullOrWhiteSpace(outcome.ErrorMessage))
-                        {
-                            lastRemoteException = new InvalidOperationException(outcome.ErrorMessage);
-                        }
-
-                        if (!wasShortCircuited)
-                        {
-                            failedOrMissingDocs.AddRange(outcome.RequestedDocumentIds);
-                        }
-                    }
-                }
-
-                foreach (var succeededDocId in successDocsThisRound)
-                {
-                    unreachableDocumentIds.Remove(succeededDocId);
-                }
-
-                currentBatches.Clear();
-
-                if (wasShortCircuited || failedOrMissingDocs.Count == 0)
-                {
-                    break;
-                }
-
-                if (scope.RoutingMode == CrdtMapReduceRoutingMode.AllReplicas)
-                {
-                    for (var i = 0; i < failedOrMissingDocs.Count; i++)
-                    {
-                        if (!unreachableDocumentIds.Contains(failedOrMissingDocs[i]))
-                        {
-                            unreachableDocumentIds.Add(failedOrMissingDocs[i]);
-                        }
-                    }
-
-                    break;
-                }
-
-                for (var i = 0; i < failedOrMissingDocs.Count; i++)
-                {
-                    var failedDocId = failedOrMissingDocs[i];
-                    if (successDocsThisRound.Contains(failedDocId))
-                    {
-                        continue;
-                    }
-
-                    if (!triedReplicasPerDoc.TryGetValue(failedDocId, out var triedSet))
-                    {
-                        triedSet = new HashSet<string>(StringComparer.Ordinal);
-                        triedReplicasPerDoc[failedDocId] = triedSet;
-                    }
-
-                    if (attempt < maxRetries - 1 &&
-                        TryAssignFallbackReplica(failedDocId, replicaContext.ReplicaId, docCandidateReplicas, triedSet, clusterStateTracker, out var nextReplica))
-                    {
-                        if (!currentBatches.TryGetValue(nextReplica!, out var list))
-                        {
-                            list = new List<string>();
-                            currentBatches[nextReplica!] = list;
-                        }
-
-                        if (!list.Contains(failedDocId))
-                        {
-                            list.Add(failedDocId);
-                        }
-                    }
-                    else if (attempt < maxRetries - 1)
-                    {
-                        triedSet.Clear();
-                        if (TryAssignFallbackReplica(failedDocId, replicaContext.ReplicaId, docCandidateReplicas, triedSet, clusterStateTracker, out var retryReplica))
-                        {
-                            if (!currentBatches.TryGetValue(retryReplica!, out var list))
-                            {
-                                list = new List<string>();
-                                currentBatches[retryReplica!] = list;
-                            }
-
-                            if (!list.Contains(failedDocId))
-                            {
-                                list.Add(failedDocId);
-                            }
-                        }
-                        else if (!unreachableDocumentIds.Contains(failedDocId))
-                        {
-                            unreachableDocumentIds.Add(failedDocId);
-                        }
-                    }
-                    else
-                    {
-                        if (!unreachableDocumentIds.Contains(failedDocId))
-                        {
-                            unreachableDocumentIds.Add(failedDocId);
-                        }
-                    }
-                }
-            }
-
-            remotePeersContacted = contactedPeersSet.Count;
-
-            if (!wasShortCircuited && unreachableDocumentIds.Count > 0 && !scope.AllowPartialResultsOnPeerFailure)
-            {
-                if (lastRemoteException is not null)
-                {
-                    throw new InvalidOperationException(
-                        $"Map/Reduce job '{jobAlias}' failed for document(s) [{string.Join(", ", unreachableDocumentIds)}]: {lastRemoteException.Message}",
-                        lastRemoteException);
-                }
-
-                throw new TimeoutException(
-                    $"Map/Reduce job '{jobAlias}' could not reach any replica for document(s) [{string.Join(", ", unreachableDocumentIds)}].");
+                allNodeAccumulators.Add(remoteOutcome.Accumulators[i]);
             }
         }
 
@@ -763,52 +161,31 @@ public sealed class CrdtMapReduceCoordinator : ICrdtMapReduceCoordinator
 
         return new CrdtMapReduceResultDto<TResult>(
             finalResult,
-            TotalDocumentsTargeted: candidateDocuments.Count,
+            TotalDocumentsTargeted: plan.TotalDocumentsTargeted,
             LocalDocumentsEvaluated: localDocsEvaluated,
             RemoteDocumentsEvaluated: remoteDocsEvaluated,
             RemotePeersContacted: remotePeersContacted,
             WasShortCircuited: wasShortCircuited,
-            UnreachableDocumentIds: unreachableDocumentIds);
+            UnreachableDocumentIds: plan.UnreachableDocumentIds);
     }
 
-    private readonly record struct CandidateMapReduceDocument<TState>(
-        string DocumentId,
-        string ShardId,
-        IDistributedCrdtDocument<TState>? LiveDocument)
-        where TState : class, new();
-
-    private readonly record struct CandidateLocalDocument<TState>(
-        string DocumentId,
-        string ShardId,
-        IDistributedCrdtDocument<TState>? LiveDocument)
-        where TState : class, new();
-
-    private readonly record struct RemoteBatchAttemptOutcome(
-        bool IsSuccess,
-        bool HasAccumulator,
-        int EvaluatedDocumentCount,
-        byte[] SerializedAccumulator,
-        IReadOnlyList<string> RequestedDocumentIds,
-        IList<string>? MissingDocumentIds,
-        string? ErrorMessage,
-        Exception? Exception);
-
-    private static bool ContainsReplica(IReadOnlyList<string> replicas, string replicaId)
+    private static void AddFallbackRemoteDocument(
+        IDictionary<string, IList<string>> remoteBatchesByReplicaId,
+        string fallbackReplicaId,
+        string documentId)
     {
-        for (var i = 0; i < replicas.Count; i++)
+        if (!remoteBatchesByReplicaId.TryGetValue(fallbackReplicaId, out var batchList))
         {
-            if (string.Equals(replicas[i], replicaId, StringComparison.Ordinal))
-            {
-                return true;
-            }
+            batchList = new List<string>();
+            remoteBatchesByReplicaId[fallbackReplicaId] = batchList;
         }
 
-        return false;
+        batchList.Add(documentId);
     }
 
     private string ResolveMapReduceJobAlias<TState, TInput, TAccumulate, TResult>()
     {
-        foreach (var executor in serviceProvider.GetServices<ICrdtMapReduceExecutor>())
+        foreach (var executor in executors)
         {
             if (executor.StateType == typeof(TState) &&
                 executor.InputType == typeof(TInput) &&
@@ -823,315 +200,170 @@ public sealed class CrdtMapReduceCoordinator : ICrdtMapReduceCoordinator
             $"No ICrdtMapReduceExecutor is registered for ({typeof(TState).Name}, {typeof(TInput).Name}, {typeof(TAccumulate).Name}, {typeof(TResult).Name}).");
     }
 
-    private async Task<List<CandidateMapReduceDocument<TState>>> ResolveCandidateMapReduceDocumentsAsync<TState>(
+    private async Task<LocalBatchEvaluationOutcome<TAccumulate>> EvaluateLocalBatchAsync<TState, TInput, TAccumulate, TResult>(
         ICrdtDocumentOrchestrator orchestrator,
-        string documentTypeAlias,
-        IShardIdProvider shardIdProvider,
+        string resolvedTypeAlias,
+        TInput input,
+        ICrdtMapReduce<TState, TInput, TAccumulate, TResult> handler,
         CrdtMapReduceScopeDto scope,
+        MapReduceRoutingPlanDto<TState> plan,
         CancellationToken cancellationToken)
         where TState : class, new()
     {
-        var registry = orchestrator.Registry ?? throw new InvalidOperationException("Orchestrator registry is not initialized. Ensure InitializeAsync is called.");
-        var registryData = registry.ReadData();
-        var registryMap = registryData.Documents;
-        var concreteOrchestrator = orchestrator as CrdtDocumentOrchestrator;
+        var localAccumulators = new List<TAccumulate>(plan.LocalDocumentBatch.Count);
+        var shardHydrationCache = new Dictionary<string, bool>(StringComparer.Ordinal);
+        IReadOnlyList<TrackedClusterPeerStateDto>? trackedPeersSnapshot = null;
+        HashSet<string>? localExcludedReplicaSet = null;
+        var localReplicaId = replicaContext.ReplicaId;
+        var localDocsEvaluated = 0;
+        var wasShortCircuited = false;
 
-        var initialCapacity = scope.TargetDocumentIds is { Count: > 0 }
-            ? scope.TargetDocumentIds.Count
-            : registryMap.Count;
-        var candidates = new List<CandidateMapReduceDocument<TState>>(initialCapacity);
-        var seenDocIds = new HashSet<string>(initialCapacity, StringComparer.Ordinal);
-        HashSet<string>? targetShardSet = null;
-
-        if (scope.TargetShardIds is { Count: > 0 })
+        for (var i = 0; i < plan.LocalDocumentBatch.Count; i++)
         {
-            targetShardSet = new HashSet<string>(scope.TargetShardIds, StringComparer.Ordinal);
-        }
+            var localItem = plan.LocalDocumentBatch[i];
+            var docId = localItem.DocumentId;
+            var shardId = localItem.ShardId;
 
-        if (scope.TargetDocumentIds is { Count: > 0 })
-        {
-            for (var i = 0; i < scope.TargetDocumentIds.Count; i++)
+            var hydration = await shardOnDemandHydrator
+                .EnsureLocalShardHydratedAsync(orchestrator, shardId, shardHydrationCache, trackedPeersSnapshot, cancellationToken)
+                .ConfigureAwait(false);
+            trackedPeersSnapshot = hydration.TrackedPeersSnapshot;
+
+            if (!hydration.IsHydrated && scope.RoutingMode != CrdtMapReduceRoutingMode.AllReplicas)
             {
-                var docId = scope.TargetDocumentIds[i];
-                if (string.IsNullOrWhiteSpace(docId))
+                localExcludedReplicaSet ??= new HashSet<string>(StringComparer.Ordinal) { localReplicaId };
+                var unhydratedFallbackReplica = await routingPlanner
+                    .TryResolveFallbackReplicaAsync(docId, shardId, plan.DocumentCandidateReplicas, localExcludedReplicaSet, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (unhydratedFallbackReplica is not null)
                 {
+                    AddFallbackRemoteDocument(plan.RemoteBatchesByReplicaId, unhydratedFallbackReplica, docId);
                     continue;
                 }
-
-                docId = stringPool.GetOrAdd(docId);
-                if (!seenDocIds.Add(docId))
-                {
-                    continue;
-                }
-
-                var compositeKey = CrdtRegistryEntry.GetRegistryKey(documentTypeAlias, docId);
-                if ((registryMap.TryGetValue(compositeKey, out var entry) || registryMap.TryGetValue(docId, out entry)) &&
-                    entry != null &&
-                    entry.IsDeleted)
-                {
-                    continue;
-                }
-
-                var liveDoc = concreteOrchestrator is not null
-                    ? concreteOrchestrator.TryGetLocalDocumentFast<TState>(docId, documentTypeAlias)
-                    : orchestrator.TryGetLocalDocument<TState>(docId);
-
-                string shardId;
-                if (liveDoc is not null)
-                {
-                    shardId = liveDoc.ShardId;
-                }
-                else
-                {
-                    shardId = await orchestrator.TryGetShardIdAsync(docId, documentTypeAlias, cancellationToken).ConfigureAwait(false)
-                        ?? stringPool.GetOrAdd(shardIdProvider.GetShardId<TState>(docId) ?? docId);
-                }
-
-                if (targetShardSet is null || targetShardSet.Contains(shardId))
-                {
-                    candidates.Add(new CandidateMapReduceDocument<TState>(docId, shardId, liveDoc));
-                }
             }
 
-            return candidates;
-        }
-
-        var shardCatalogIndex = concreteOrchestrator?.ShardCatalogIndex
-            ?? serviceProvider.GetService<IShardCatalogIndex>();
-
-        if (targetShardSet is not null && shardCatalogIndex is not null)
-        {
-            await shardCatalogIndex.EnsureSynchronizedAsync(orchestrator, cancellationToken).ConfigureAwait(false);
-            foreach (var targetShardId in targetShardSet)
+            var liveDoc = localItem.LiveDocument;
+            if (liveDoc is null)
             {
-                foreach (var indexedKey in shardCatalogIndex.GetDocumentKeysForShard(targetShardId))
-                {
-                    CompositeDocumentKey.Split(indexedKey, out var parsedAlias, out var parsedDocId);
-                    CrdtRegistryEntry? regEntry = null;
-                    if (registryMap.TryGetValue(indexedKey, out regEntry) || registryMap.TryGetValue(parsedDocId, out regEntry))
-                    {
-                        if (regEntry is { IsDeleted: true })
-                        {
-                            continue;
-                        }
-                    }
-
-                    var resolvedAlias = regEntry?.TypeAlias ?? parsedAlias;
-                    if (!string.Equals(resolvedAlias, documentTypeAlias, StringComparison.Ordinal))
-                    {
-                        continue;
-                    }
-
-                    var docId = regEntry?.DocumentId ?? parsedDocId;
-                    if (string.IsNullOrWhiteSpace(docId) || !seenDocIds.Add(docId))
-                    {
-                        continue;
-                    }
-
-                    var liveDoc = concreteOrchestrator is not null
-                        ? concreteOrchestrator.TryGetLocalDocumentFast<TState>(docId, documentTypeAlias)
-                        : orchestrator.TryGetLocalDocument<TState>(docId);
-
-                    candidates.Add(new CandidateMapReduceDocument<TState>(docId, targetShardId, liveDoc));
-                }
+                var promoted = await orchestrator.ResolveOrPromoteLocalDocumentAsync(docId, resolvedTypeAlias, cancellationToken).ConfigureAwait(false);
+                liveDoc = promoted as IDistributedCrdtDocument<TState>;
             }
 
-            return candidates;
-        }
-
-        foreach (var kvp in registryMap)
-        {
-            var entry = kvp.Value;
-            if (entry.IsDeleted || !string.Equals(entry.TypeAlias, documentTypeAlias, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (!seenDocIds.Add(entry.DocumentId))
-            {
-                continue;
-            }
-
-            var liveDoc = concreteOrchestrator is not null
-                ? concreteOrchestrator.TryGetLocalDocumentFast<TState>(entry.DocumentId, documentTypeAlias)
-                : orchestrator.TryGetLocalDocument<TState>(entry.DocumentId);
-
-            string shardId;
             if (liveDoc is not null)
             {
-                shardId = liveDoc.ShardId;
-            }
-            else
-            {
-                shardId = await orchestrator.TryGetShardIdAsync(entry.DocumentId, documentTypeAlias, cancellationToken).ConfigureAwait(false)
-                    ?? stringPool.GetOrAdd(shardIdProvider.GetShardId<TState>(entry.DocumentId) ?? entry.DocumentId);
-            }
+                var docData = liveDoc.ReadData();
+                var context = new CrdtMapContext<TState>(
+                    docId,
+                    liveDoc.ShardId,
+                    localReplicaId,
+                    docData,
+                    liveDoc);
 
-            if (targetShardSet is null || targetShardSet.Contains(shardId))
-            {
-                candidates.Add(new CandidateMapReduceDocument<TState>(entry.DocumentId, shardId, liveDoc));
-            }
-        }
+                var mapValueTask = handler.MapDocumentAsync(context, input, cancellationToken);
+                var acc = mapValueTask.IsCompletedSuccessfully
+                    ? mapValueTask.Result
+                    : await mapValueTask.ConfigureAwait(false);
+                localAccumulators.Add(acc);
+                localDocsEvaluated++;
 
-        foreach (var activeDoc in orchestrator.EnumerateActiveDocuments(includeRegistry: false))
-        {
-            if (!string.Equals(activeDoc.TypeAlias, documentTypeAlias, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (!seenDocIds.Add(activeDoc.DocumentId))
-            {
-                continue;
-            }
-
-            if (targetShardSet is null || targetShardSet.Contains(activeDoc.ShardId))
-            {
-                candidates.Add(new CandidateMapReduceDocument<TState>(
-                    activeDoc.DocumentId,
-                    activeDoc.ShardId,
-                    activeDoc as IDistributedCrdtDocument<TState>));
-            }
-        }
-
-        return candidates;
-    }
-
-    private static bool TryAssignFallbackReplica(
-        string docId,
-        string localReplicaId,
-        Dictionary<string, IReadOnlyList<string>>? docCandidateReplicas,
-        HashSet<string> triedReplicas,
-        IClusterStateTracker clusterStateTracker,
-        out string? fallbackReplica)
-    {
-        fallbackReplica = null;
-
-        if (docCandidateReplicas is not null && docCandidateReplicas.TryGetValue(docId, out var candidates))
-        {
-            for (var i = 0; i < candidates.Count; i++)
-            {
-                var candidate = candidates[i];
-                if (string.Equals(candidate, localReplicaId, StringComparison.Ordinal) || triedReplicas.Contains(candidate))
+                if (handler.CanShortCircuit(input, acc))
                 {
+                    wasShortCircuited = true;
+                    break;
+                }
+
+                continue;
+            }
+
+            var storedBytes = await orchestrator.TryLoadStoredDocumentSnapshotBytesAsync(docId, resolvedTypeAlias, cancellationToken).ConfigureAwait(false);
+            if (storedBytes is { Length: > 0 })
+            {
+                var storedDoc = serializer.DeserializeFromBytes<CrdtDocument<TState>>(storedBytes);
+                if (storedDoc.Data is not null)
+                {
+                    var demotedContext = new CrdtMapContext<TState>(
+                        docId,
+                        shardId,
+                        localReplicaId,
+                        storedDoc,
+                        liveDocumentHandle: null);
+
+                    var mapValueTask = handler.MapDocumentAsync(demotedContext, input, cancellationToken);
+                    var acc = mapValueTask.IsCompletedSuccessfully
+                        ? mapValueTask.Result
+                        : await mapValueTask.ConfigureAwait(false);
+                    localAccumulators.Add(acc);
+                    localDocsEvaluated++;
+
+                    if (handler.CanShortCircuit(input, acc))
+                    {
+                        wasShortCircuited = true;
+                        break;
+                    }
+
                     continue;
                 }
+            }
 
-                if (!string.IsNullOrWhiteSpace(clusterStateTracker.GetPeerIdByReplicaId(candidate)))
+            if (scope.RoutingMode != CrdtMapReduceRoutingMode.AllReplicas)
+            {
+                localExcludedReplicaSet ??= new HashSet<string>(StringComparer.Ordinal) { localReplicaId };
+                var fallbackReplica = await routingPlanner
+                    .TryResolveFallbackReplicaAsync(docId, shardId, plan.DocumentCandidateReplicas, localExcludedReplicaSet, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (fallbackReplica is not null)
                 {
-                    fallbackReplica = candidate;
-                    return true;
+                    AddFallbackRemoteDocument(plan.RemoteBatchesByReplicaId, fallbackReplica, docId);
+                    continue;
                 }
             }
+
+            plan.UnreachableDocumentIds.Add(docId);
         }
 
-        var activeReplicas = clusterStateTracker.GetActiveReplicaIds();
-        for (var i = 0; i < activeReplicas.Count; i++)
+        if (localAccumulators.Count == 0)
         {
-            var candidate = activeReplicas[i];
-            if (string.Equals(candidate, localReplicaId, StringComparison.Ordinal) || triedReplicas.Contains(candidate))
-            {
-                continue;
-            }
-
-            if (!string.IsNullOrWhiteSpace(clusterStateTracker.GetPeerIdByReplicaId(candidate)))
-            {
-                fallbackReplica = candidate;
-                return true;
-            }
+            return new LocalBatchEvaluationOutcome<TAccumulate>(
+                HasCombinedAccumulator: false,
+                CombinedAccumulator: default,
+                EvaluatedDocumentCount: localDocsEvaluated,
+                WasShortCircuited: wasShortCircuited);
         }
 
-        return false;
+        var localCombined = localAccumulators.Count == 1
+            ? localAccumulators[0]
+            : handler.Combine(input, localAccumulators);
+
+        return new LocalBatchEvaluationOutcome<TAccumulate>(
+            HasCombinedAccumulator: true,
+            CombinedAccumulator: localCombined,
+            EvaluatedDocumentCount: localDocsEvaluated,
+            WasShortCircuited: wasShortCircuited);
     }
 
-    private static async Task<RemoteBatchAttemptOutcome> DispatchRemoteMapReduceBatchAsync(
-        string targetReplicaId,
-        string senderReplicaId,
-        string? wireScopeId,
-        string jobAlias,
-        string documentTypeAlias,
-        IReadOnlyList<string> documentBatch,
-        byte[] serializedInput,
-        TimeSpan rpcTimeout,
-        IClusterStateTracker clusterStateTracker,
-        IDirectMessageSender directSender,
-        IP2pRpcCorrelator rpcCorrelator,
-        ICrdtSerializer serializer,
-        CancellationToken cancellationToken)
+    private readonly record struct LocalBatchEvaluationOutcome<TAccumulate>(
+        bool HasCombinedAccumulator,
+        TAccumulate? CombinedAccumulator,
+        int EvaluatedDocumentCount,
+        bool WasShortCircuited) : IEquatable<LocalBatchEvaluationOutcome<TAccumulate>>
     {
-        var peerIdStr = clusterStateTracker.GetPeerIdByReplicaId(targetReplicaId);
-        if (string.IsNullOrWhiteSpace(peerIdStr) || !Guid.TryParse(peerIdStr, out var peerGuid))
+        public bool Equals(LocalBatchEvaluationOutcome<TAccumulate> other)
         {
-            return new RemoteBatchAttemptOutcome(
-                IsSuccess: false,
-                HasAccumulator: false,
-                EvaluatedDocumentCount: 0,
-                SerializedAccumulator: Array.Empty<byte>(),
-                RequestedDocumentIds: documentBatch,
-                MissingDocumentIds: null,
-                ErrorMessage: $"No active network peer ID found for replica '{targetReplicaId}'.",
-                Exception: null);
+            return HasCombinedAccumulator == other.HasCombinedAccumulator &&
+                   EvaluatedDocumentCount == other.EvaluatedDocumentCount &&
+                   WasShortCircuited == other.WasShortCircuited &&
+                   EqualityComparer<TAccumulate?>.Default.Equals(CombinedAccumulator, other.CombinedAccumulator);
         }
 
-        var correlationId = Guid.NewGuid();
-        var req = new CrdtMapReduceRequestDto
+        public override int GetHashCode()
         {
-            CorrelationId = correlationId,
-            JobAlias = jobAlias,
-            DocumentTypeAlias = documentTypeAlias,
-            DocumentIds = documentBatch as IList<string> ?? new List<string>(documentBatch),
-            SerializedInput = serializedInput
-        };
-
-        var reqBytes = serializer.SerializeToBytes(req);
-        var wrapper = new CrdtMessageWrapper(
-            "Cluster",
-            "CrdtMapReduceReq",
-            reqBytes,
-            senderReplicaId,
-            documentTypeAlias,
-            wireScopeId);
-        var wrapperBytes = serializer.SerializeToBytes(wrapper);
-
-        try
-        {
-            var waitTask = rpcCorrelator.RegisterRequestAsync<CrdtMapReduceResponseDto>(correlationId, rpcTimeout, cancellationToken);
-            await directSender.SendDirectAsync(new PeerId(peerGuid), wrapperBytes, cancellationToken).ConfigureAwait(false);
-            var response = await waitTask.ConfigureAwait(false);
-
-            return new RemoteBatchAttemptOutcome(
-                IsSuccess: response.IsSuccess,
-                HasAccumulator: response.HasAccumulator,
-                EvaluatedDocumentCount: response.EvaluatedDocumentCount,
-                SerializedAccumulator: response.SerializedAccumulator ?? Array.Empty<byte>(),
-                RequestedDocumentIds: documentBatch,
-                MissingDocumentIds: response.MissingDocumentIds,
-                ErrorMessage: response.ErrorMessage,
-                Exception: null);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            return new RemoteBatchAttemptOutcome(
-                IsSuccess: false,
-                HasAccumulator: false,
-                EvaluatedDocumentCount: 0,
-                SerializedAccumulator: Array.Empty<byte>(),
-                RequestedDocumentIds: documentBatch,
-                MissingDocumentIds: null,
-                ErrorMessage: "Map/Reduce RPC cancelled.",
-                Exception: null);
-        }
-        catch (Exception ex)
-        {
-            return new RemoteBatchAttemptOutcome(
-                IsSuccess: false,
-                HasAccumulator: false,
-                EvaluatedDocumentCount: 0,
-                SerializedAccumulator: Array.Empty<byte>(),
-                RequestedDocumentIds: documentBatch,
-                MissingDocumentIds: null,
-                ErrorMessage: ex.Message,
-                Exception: ex);
+            return HashCode.Combine(
+                HasCombinedAccumulator,
+                EvaluatedDocumentCount,
+                WasShortCircuited,
+                CombinedAccumulator is null ? 0 : EqualityComparer<TAccumulate>.Default.GetHashCode(CombinedAccumulator));
         }
     }
 }

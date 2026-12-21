@@ -44,7 +44,7 @@ public sealed class DemotedShardHandoffRegistry : IDemotedShardHandoffRegistry
         ArgumentNullException.ThrowIfNull(documentKeys);
 
         shardId = stringPool.GetOrAdd(shardId);
-        var clonedDvv = finalDvv.Clone(stringPool, lockSource: true);
+        var clonedDvv = finalDvv.Clone(stringPool);
         var nowTicks = Environment.TickCount64;
 
         entries.AddOrUpdate(

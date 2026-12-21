@@ -41,6 +41,21 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
     private readonly ICrdtStringPool stringPool;
     private readonly ILogger<CrdtAntiEntropyCoordinator> logger;
     private readonly DistributedCrdtOptions options;
+    private readonly ReplicaContext? replicaContext;
+    private readonly IShardVersionVectorManager? versionVectorManager;
+    private readonly IDocumentCommandPipeline? commandPipeline;
+    private readonly IClusterStateTracker? clusterStateTracker;
+    private readonly ICrdtSerializer? serializer;
+    private readonly IScopeMeshResolver scopeMeshResolver;
+    private readonly IDemotedShardHandoffRegistry? handoffRegistry;
+    private readonly IShardCatalogIndex? shardCatalogIndex;
+    private readonly IDistributedCrdtStorage? storage;
+    private readonly IVersionVectorSyncService? syncService;
+    private readonly IDirectMessageSender? directSender;
+    private readonly IPeerRegistry? peerRegistry;
+    private ICrdtSnapshotPullCoordinator? snapshotPullCoordinator;
+    private int snapshotPullCoordinatorResolved;
+    private IInboundMessageQueue<IMeshMessage>[]? cachedInboundQueues;
     private readonly ConcurrentDictionary<string, byte> activeAntiEntropyShards = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<PeerId, long> lastOutboundIdentityTicks = new();
     private int activeAntiEntropyCount;
@@ -51,7 +66,20 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         IDistributedCrdtTelemetry telemetry,
         IOptions<DistributedCrdtOptions> options,
         ILogger<CrdtAntiEntropyCoordinator> logger,
-        ICrdtStringPool? stringPool = null)
+        ICrdtStringPool? stringPool = null,
+        ReplicaContext? replicaContext = null,
+        IShardVersionVectorManager? versionVectorManager = null,
+        IDocumentCommandPipeline? commandPipeline = null,
+        IClusterStateTracker? clusterStateTracker = null,
+        ICrdtSerializer? serializer = null,
+        IScopeMeshResolver? scopeMeshResolver = null,
+        IDemotedShardHandoffRegistry? handoffRegistry = null,
+        IShardCatalogIndex? shardCatalogIndex = null,
+        IDistributedCrdtStorage? storage = null,
+        IVersionVectorSyncService? syncService = null,
+        ICrdtSnapshotPullCoordinator? snapshotPullCoordinator = null,
+        IDirectMessageSender? directSender = null,
+        IPeerRegistry? peerRegistry = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -61,13 +89,33 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
         this.stringPool = stringPool ?? CrdtStringPool.Shared;
         this.options = options.Value;
+        this.replicaContext = replicaContext ?? this.serviceProvider.GetService<ReplicaContext>();
+        this.versionVectorManager = versionVectorManager ?? this.serviceProvider.GetService<IShardVersionVectorManager>();
+        this.commandPipeline = commandPipeline ?? this.serviceProvider.GetService<IDocumentCommandPipeline>();
+        this.clusterStateTracker = clusterStateTracker ?? this.serviceProvider.GetService<IClusterStateTracker>();
+        this.serializer = serializer ?? this.serviceProvider.GetService<ICrdtSerializer>();
+        this.scopeMeshResolver = scopeMeshResolver
+            ?? this.serviceProvider.GetService<IScopeMeshResolver>()
+            ?? new ScopeMeshResolver(this.serviceProvider, this.replicaContext);
+        this.handoffRegistry = handoffRegistry ?? this.serviceProvider.GetService<IDemotedShardHandoffRegistry>();
+        this.shardCatalogIndex = shardCatalogIndex ?? this.serviceProvider.GetService<IShardCatalogIndex>();
+        this.storage = storage ?? this.serviceProvider.GetService<IDistributedCrdtStorage>();
+        this.syncService = syncService ?? this.serviceProvider.GetService<IVersionVectorSyncService>();
+        this.directSender = directSender ?? this.serviceProvider.GetService<IDirectMessageSender>();
+        this.peerRegistry = peerRegistry ?? this.serviceProvider.GetService<IPeerRegistry>();
+
+        if (snapshotPullCoordinator is not null)
+        {
+            this.snapshotPullCoordinator = snapshotPullCoordinator;
+            this.snapshotPullCoordinatorResolved = 1;
+        }
     }
 
     /// <inheritdoc />
     public bool IsAntiEntropyBusy =>
         Volatile.Read(ref activeAntiEntropyCount) > 0 ||
         !activeAntiEntropyShards.IsEmpty ||
-        (serviceProvider.GetService<ICrdtSnapshotPullCoordinator>()?.ActivePullLeaseCount > 0);
+        (ResolveSnapshotPullCoordinator()?.ActivePullLeaseCount > 0);
 
     /// <inheritdoc />
     public async Task<CrdtAntiEntropyWorkLoadDto> EvaluateAndDispatchAntiEntropyStateAsync(
@@ -76,9 +124,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
     {
         ArgumentNullException.ThrowIfNull(orchestrator);
 
-        var commandPipeline = serviceProvider.GetService<IDocumentCommandPipeline>();
-        var versionVectorManager = serviceProvider.GetService<IShardVersionVectorManager>();
-        var pullCoordinator = serviceProvider.GetService<ICrdtSnapshotPullCoordinator>();
+        var pullCoordinator = ResolveSnapshotPullCoordinator();
 
         var inboundNetworkDepth = GetPendingInboundNetworkQueueDepth();
         var queueDepth = GetScopePendingCommandCount(orchestrator, commandPipeline) + inboundNetworkDepth;
@@ -235,54 +281,53 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 
         try
         {
-            var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-            var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
-            if (!await ScopeMeshResolver.CanCommunicateScopeWithPeerAsync(serviceProvider, logicalScopeId, targetPeerId.Value.ToString(), null, "CrdtSync", cancellationToken).ConfigureAwait(false))
+            var localReplicaContext = GetRequiredReplicaContext();
+            var logicalScopeId = scopeMeshResolver.GetLogicalScopeId(localReplicaContext.ReplicaId);
+            if (!await scopeMeshResolver.CanCommunicateScopeWithPeerAsync(logicalScopeId, targetPeerId.Value.ToString(), null, "CrdtSync", cancellationToken).ConfigureAwait(false))
             {
                 return;
             }
 
-            var versionVectorManager = serviceProvider.GetRequiredService<IShardVersionVectorManager>();
-            var directSender = serviceProvider.GetRequiredService<IDirectMessageSender>();
-            var serializer = serviceProvider.GetRequiredService<ICrdtSerializer>();
+            var vvm = GetRequiredVersionVectorManager();
+            var sender = GetRequiredDirectSender();
+            var crdtSerializer = GetRequiredSerializer();
 
-            var announcementShards = await GetLocalAntiEntropyShardsAsync(orchestrator, versionVectorManager, cancellationToken).ConfigureAwait(false);
+            var announcementShards = await GetLocalAntiEntropyShardsAsync(orchestrator, vvm, cancellationToken).ConfigureAwait(false);
             if (orchestrator.Registry != null)
             {
-                versionVectorManager.EnsureShardRegistered(orchestrator.Registry.ShardId);
+                vvm.EnsureShardRegistered(orchestrator.Registry.ShardId);
                 announcementShards.Add(orchestrator.Registry.ShardId);
             }
 
             var announcedState = announcementShards.Count > 0
-                ? await versionVectorManager.GetShardsSnapshotAsync(announcementShards, cancellationToken).ConfigureAwait(false)
+                ? await vvm.GetShardsSnapshotAsync(announcementShards, cancellationToken).ConfigureAwait(false)
                 : new ShardVersionVectorMap();
 
             var handoffState = GetNonOverlappingHandoffState(announcedState);
 
-            var clusterTracker = serviceProvider.GetService<IClusterStateTracker>();
-            var isTargetUnmapped = clusterTracker != null &&
-                string.IsNullOrWhiteSpace(clusterTracker.GetReplicaIdByPeerId(targetPeerId.Value.ToString()));
+            var isTargetUnmapped = clusterStateTracker != null &&
+                string.IsNullOrWhiteSpace(clusterStateTracker.GetReplicaIdByPeerId(targetPeerId.Value.ToString()));
 
             var syncMsg = new CrdtStateSyncMessage(
-                replicaContext.ReplicaId,
+                localReplicaContext.ReplicaId,
                 announcedState,
                 IsTopologyAnnouncementOnly: true,
                 RequestIdentityReply: isTargetUnmapped,
                 AvailableHandoffState: handoffState);
-            var payload = serializer.SerializeToBytes(syncMsg);
+            var payload = crdtSerializer.SerializeToBytes(syncMsg);
 
             var wrapper = new CrdtMessageWrapper(
                 "Cluster",
                 "CrdtSync",
                 payload,
-                replicaContext.ReplicaId,
-                ScopeId: ScopeMeshResolver.GetWireScopeId(serviceProvider));
-            var finalBytes = serializer.SerializeToBytes(wrapper);
+                localReplicaContext.ReplicaId,
+                ScopeId: scopeMeshResolver.GetWireScopeId());
+            var finalBytes = crdtSerializer.SerializeToBytes(wrapper);
 
             RecordOutboundIdentityAnnouncement(targetPeerId);
-            await directSender.SendDirectAsync(targetPeerId, finalBytes, cancellationToken).ConfigureAwait(false);
+            await sender.SendDirectAsync(targetPeerId, finalBytes, cancellationToken).ConfigureAwait(false);
 
-            telemetry.RecordOrchestratorAntiEntropySync(replicaContext.ReplicaId);
+            telemetry.RecordOrchestratorAntiEntropySync(localReplicaContext.ReplicaId);
             logger.LogTrace("Sent topology announcement and registry state sync to peer {PeerId}.", targetPeerId.Value);
         }
         catch (Exception ex)
@@ -311,18 +356,18 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             typeAlias = stringPool.GetOrAdd(typeAlias);
         }
 
-        var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-        var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
-        var isExpected = await ScopeMeshResolver.CanReplicateScopeToPeerAsync(serviceProvider, logicalScopeId, targetPeerId.Value.ToString(), null, "CrdtSnapshot", cancellationToken).ConfigureAwait(false);
+        var localReplicaContext = GetRequiredReplicaContext();
+        var logicalScopeId = scopeMeshResolver.GetLogicalScopeId(localReplicaContext.ReplicaId);
+        var isExpected = await scopeMeshResolver.CanReplicateScopeToPeerAsync(logicalScopeId, targetPeerId.Value.ToString(), null, "CrdtSnapshot", cancellationToken).ConfigureAwait(false);
         if (!isExpected)
         {
             logger.LogWarning("Rejected snapshot request for document {DocumentId} from excluded peer {PeerId}.", documentId, targetPeerId.Value);
             return;
         }
 
-        if (!await IsPeerConnectedInBoundMeshesAsync(replicaContext.ReplicaId, targetPeerId, cancellationToken).ConfigureAwait(false))
+        if (!await IsPeerConnectedInBoundMeshesAsync(localReplicaContext.ReplicaId, targetPeerId, cancellationToken).ConfigureAwait(false))
         {
-            logger.LogWarning("Rejected snapshot request for document {DocumentId} from peer {PeerId} not connected in replica {ReplicaId} bound meshes.", documentId, targetPeerId.Value, replicaContext.ReplicaId);
+            logger.LogWarning("Rejected snapshot request for document {DocumentId} from peer {PeerId} not connected in replica {ReplicaId} bound meshes.", documentId, targetPeerId.Value, localReplicaContext.ReplicaId);
             return;
         }
 
@@ -387,9 +432,9 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 }
                 else
                 {
-                    var versionVectorManager = serviceProvider.GetRequiredService<IShardVersionVectorManager>();
+                    var vvm = GetRequiredVersionVectorManager();
                     globalState = consistentGlobalState ?? (!string.IsNullOrWhiteSpace(shardId)
-                        ? versionVectorManager.GetShardSnapshot(shardId)
+                        ? vvm.GetShardSnapshot(shardId)
                         : new ShardVersionVectorMap());
                 }
 
@@ -400,15 +445,15 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 }
             }
 
-            var directSender = serviceProvider.GetRequiredService<IDirectMessageSender>();
-            var serializer = serviceProvider.GetRequiredService<ICrdtSerializer>();
+            var sender = GetRequiredDirectSender();
+            var crdtSerializer = GetRequiredSerializer();
 
             IList<string>? batchDocIds = shardDocumentIds != null
                 ? (shardDocumentIds as IList<string> ?? new List<string>(shardDocumentIds))
                 : null;
 
-            var resMsg = new CrdtSnapshotMessage(replicaContext.ReplicaId, snapshotData, globalState, batchDocIds);
-            var payload = serializer.SerializeToBytes(resMsg);
+            var resMsg = new CrdtSnapshotMessage(localReplicaContext.ReplicaId, snapshotData, globalState, batchDocIds);
+            var payload = crdtSerializer.SerializeToBytes(resMsg);
 
             if (string.IsNullOrWhiteSpace(documentTypeAlias) &&
                 orchestrator.Registry != null &&
@@ -436,13 +481,13 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 documentId,
                 "CrdtSnapshot",
                 payload,
-                replicaContext.ReplicaId,
+                localReplicaContext.ReplicaId,
                 documentTypeAlias,
-                ScopeMeshResolver.GetWireScopeId(serviceProvider));
-            var finalBytes = serializer.SerializeToBytes(wrapper);
+                scopeMeshResolver.GetWireScopeId());
+            var finalBytes = crdtSerializer.SerializeToBytes(wrapper);
 
             RecordOutboundIdentityAnnouncement(targetPeerId);
-            await directSender.SendDirectAsync(targetPeerId, finalBytes, cancellationToken).ConfigureAwait(false);
+            await sender.SendDirectAsync(targetPeerId, finalBytes, cancellationToken).ConfigureAwait(false);
 
             telemetry.RecordOrchestratorSnapshotDispatched(documentId, finalBytes.Length);
             logger.LogInformation("Sent full snapshot of document {DocumentId} ({TypeAlias}) to peer {PeerId}.", documentId, documentTypeAlias, targetPeerId.Value);
@@ -456,7 +501,6 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
     /// <inheritdoc />
     public IDisposable? TryAcquireAntiEntropyWorkScope(int orchestratorPendingCommandCount)
     {
-        var commandPipeline = serviceProvider.GetService<IDocumentCommandPipeline>();
         var queueDepth = Math.Max(orchestratorPendingCommandCount, commandPipeline?.PendingCommandCount ?? 0) + GetPendingInboundNetworkQueueDepth();
         var busyThreshold = options.AntiEntropyBusyQueueThreshold;
         if (busyThreshold > 0 && queueDepth >= busyThreshold)
@@ -480,7 +524,6 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             return TryAcquireAntiEntropyWorkScope(orchestratorPendingCommandCount);
         }
 
-        var commandPipeline = serviceProvider.GetService<IDocumentCommandPipeline>();
         var queueDepth = Math.Max(orchestratorPendingCommandCount, commandPipeline?.PendingCommandCount ?? 0) + GetPendingInboundNetworkQueueDepth();
         var busyThreshold = options.AntiEntropyBusyQueueThreshold;
         if (busyThreshold > 0 && queueDepth >= busyThreshold)
@@ -566,18 +609,16 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 
         try
         {
-            var peerRegistry = serviceProvider.GetService<IPeerRegistry>();
-            var directSender = serviceProvider.GetService<IDirectMessageSender>();
             if (peerRegistry == null || directSender == null)
             {
                 return;
             }
 
-            var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-            var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
-            var versionVectorManager = serviceProvider.GetRequiredService<IShardVersionVectorManager>();
-            var serializer = serviceProvider.GetRequiredService<ICrdtSerializer>();
-            var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext.ReplicaId);
+            var localReplicaContext = GetRequiredReplicaContext();
+            var logicalScopeId = scopeMeshResolver.GetLogicalScopeId(localReplicaContext.ReplicaId);
+            var vvm = GetRequiredVersionVectorManager();
+            var crdtSerializer = GetRequiredSerializer();
+            var boundMeshIds = scopeMeshResolver.GetBoundMeshIds(localReplicaContext.ReplicaId);
 
             var activeAuthorizedPeers = new List<PeerId>();
             var seenPeerGuids = new HashSet<Guid>();
@@ -592,7 +633,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                         continue;
                     }
 
-                    if (await ScopeMeshResolver.CanCommunicateScopeWithPeerAsync(serviceProvider, logicalScopeId, peer.Id.Value.ToString(), null, "CrdtSync", cancellationToken).ConfigureAwait(false))
+                    if (await scopeMeshResolver.CanCommunicateScopeWithPeerAsync(logicalScopeId, peer.Id.Value.ToString(), null, "CrdtSync", cancellationToken).ConfigureAwait(false))
                     {
                         activeAuthorizedPeers.Add(peer.Id);
                     }
@@ -606,10 +647,10 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 
             if (orchestrator.Registry != null)
             {
-                versionVectorManager.EnsureShardRegistered(orchestrator.Registry.ShardId);
+                vvm.EnsureShardRegistered(orchestrator.Registry.ShardId);
             }
 
-            var departingActiveState = await versionVectorManager.GetFullSnapshotAsync(cancellationToken).ConfigureAwait(false);
+            var departingActiveState = await vvm.GetFullSnapshotAsync(cancellationToken).ConfigureAwait(false);
             if (orchestrator.Registry != null)
             {
                 CrdtCheckpointService.MergeRegistryVersionVector(orchestrator.Registry, departingActiveState);
@@ -618,7 +659,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             var handoffState = GetNonOverlappingHandoffState(departingActiveState);
 
             var departingAdvisoryMsg = new CrdtStateSyncMessage(
-                ReplicaId: replicaContext.ReplicaId,
+                ReplicaId: localReplicaContext.ReplicaId,
                 State: departingActiveState,
                 IsTopologyAnnouncementOnly: false,
                 IsPartialShardSelection: false,
@@ -626,34 +667,30 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 IsAdvisoryReply: true,
                 AvailableHandoffState: handoffState,
                 IsDepartingNode: true);
-            var payload = serializer.SerializeToBytes(departingAdvisoryMsg);
+            var payload = crdtSerializer.SerializeToBytes(departingAdvisoryMsg);
 
             var wrapper = new CrdtMessageWrapper(
                 "Cluster",
                 "CrdtSync",
                 payload,
-                replicaContext.ReplicaId,
-                ScopeId: ScopeMeshResolver.GetWireScopeId(serviceProvider));
-            var finalBytes = serializer.SerializeToBytes(wrapper);
+                localReplicaContext.ReplicaId,
+                ScopeId: scopeMeshResolver.GetWireScopeId());
+            var finalBytes = crdtSerializer.SerializeToBytes(wrapper);
 
             for (int i = 0; i < activeAuthorizedPeers.Count; i++)
             {
                 var targetPeerId = activeAuthorizedPeers[i];
                 RecordOutboundIdentityAnnouncement(targetPeerId);
                 await directSender.SendDirectAsync(targetPeerId, finalBytes, cancellationToken).ConfigureAwait(false);
-                telemetry.RecordOrchestratorAntiEntropySync(replicaContext.ReplicaId);
+                telemetry.RecordOrchestratorAntiEntropySync(localReplicaContext.ReplicaId);
             }
 
-            var storage = serviceProvider.GetService<IDistributedCrdtStorage>();
-            var clusterTracker = serviceProvider.GetService<IClusterStateTracker>();
-            var syncService = serviceProvider.GetService<IVersionVectorSyncService>();
-
-            if (storage == null || !storage.IsPureMemoryStorage() || clusterTracker == null || syncService == null)
+            if (storage == null || !storage.IsPureMemoryStorage() || clusterStateTracker == null || syncService == null)
             {
                 return;
             }
 
-            var mappedSurvivingPeers = GetMappedActivePeers(clusterTracker, replicaContext.ReplicaId, seenPeerGuids);
+            var mappedSurvivingPeers = GetMappedActivePeers(clusterStateTracker, localReplicaContext.ReplicaId, seenPeerGuids);
             if (mappedSurvivingPeers.Count == 0)
             {
                 return;
@@ -667,8 +704,8 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 
             var unpulledSingleCopyShards = FindUnpulledSingleCopyShards(
                 combinedShardsToVerify,
-                replicaContext.ReplicaId,
-                clusterTracker,
+                localReplicaContext.ReplicaId,
+                clusterStateTracker,
                 seenPeerGuids,
                 syncService);
 
@@ -688,8 +725,8 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 
                     unpulledSingleCopyShards = FindUnpulledSingleCopyShards(
                         combinedShardsToVerify,
-                        replicaContext.ReplicaId,
-                        clusterTracker,
+                        localReplicaContext.ReplicaId,
+                        clusterStateTracker,
                         seenPeerGuids,
                         syncService);
 
@@ -705,7 +742,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 return;
             }
 
-            mappedSurvivingPeers = GetMappedActivePeers(clusterTracker, replicaContext.ReplicaId, seenPeerGuids);
+            mappedSurvivingPeers = GetMappedActivePeers(clusterStateTracker, localReplicaContext.ReplicaId, seenPeerGuids);
             if (mappedSurvivingPeers.Count == 0)
             {
                 return;
@@ -716,7 +753,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 unpulledSingleCopyShards,
                 combinedShardsToVerify,
                 mappedSurvivingPeers,
-                replicaContext.ReplicaId,
+                localReplicaContext.ReplicaId,
                 logicalScopeId,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -737,16 +774,14 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
     {
         try
         {
-            var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-            var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
-            var peerRegistry = serviceProvider.GetService<IPeerRegistry>();
             if (peerRegistry == null)
             {
                 return;
             }
 
-            var clusterTracker = serviceProvider.GetService<IClusterStateTracker>();
-            var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext.ReplicaId);
+            var localReplicaContext = GetRequiredReplicaContext();
+            var logicalScopeId = scopeMeshResolver.GetLogicalScopeId(localReplicaContext.ReplicaId);
+            var boundMeshIds = scopeMeshResolver.GetBoundMeshIds(localReplicaContext.ReplicaId);
 
             var validPeers = new List<PeerId>();
             List<PeerId>? unmappedPeers = null;
@@ -763,10 +798,10 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                     }
 
                     var networkIdStr = peer.Id.Value.ToString();
-                    var isExpected = await ScopeMeshResolver.CanCommunicateScopeWithPeerAsync(serviceProvider, logicalScopeId, networkIdStr, null, "CrdtSync", cancellationToken).ConfigureAwait(false);
+                    var isExpected = await scopeMeshResolver.CanCommunicateScopeWithPeerAsync(logicalScopeId, networkIdStr, null, "CrdtSync", cancellationToken).ConfigureAwait(false);
                     if (isExpected)
                     {
-                        if (clusterTracker != null && string.IsNullOrWhiteSpace(clusterTracker.GetReplicaIdByPeerId(networkIdStr)))
+                        if (clusterStateTracker != null && string.IsNullOrWhiteSpace(clusterStateTracker.GetReplicaIdByPeerId(networkIdStr)))
                         {
                             unmappedPeers ??= new List<PeerId>();
                             unmappedPeers.Add(peer.Id);
@@ -818,59 +853,58 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 
         try
         {
-            var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-            var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
-            var isExpected = await ScopeMeshResolver.CanCommunicateScopeWithPeerAsync(serviceProvider, logicalScopeId, targetPeerId.Value.ToString(), null, "CrdtSync", cancellationToken).ConfigureAwait(false);
+            var localReplicaContext = GetRequiredReplicaContext();
+            var logicalScopeId = scopeMeshResolver.GetLogicalScopeId(localReplicaContext.ReplicaId);
+            var isExpected = await scopeMeshResolver.CanCommunicateScopeWithPeerAsync(logicalScopeId, targetPeerId.Value.ToString(), null, "CrdtSync", cancellationToken).ConfigureAwait(false);
             if (!isExpected)
             {
                 return;
             }
 
-            var versionVectorManager = serviceProvider.GetRequiredService<IShardVersionVectorManager>();
-            var directSender = serviceProvider.GetRequiredService<IDirectMessageSender>();
-            var serializer = serviceProvider.GetRequiredService<ICrdtSerializer>();
+            var vvm = GetRequiredVersionVectorManager();
+            var sender = GetRequiredDirectSender();
+            var crdtSerializer = GetRequiredSerializer();
 
             HashSet<string> localShards;
             var isPartialSelection = false;
             if (allowedShards != null)
             {
                 localShards = new HashSet<string>(allowedShards, StringComparer.Ordinal);
-                var allLocalShards = await GetLocalAntiEntropyShardsAsync(orchestrator, versionVectorManager, cancellationToken).ConfigureAwait(false);
+                var allLocalShards = await GetLocalAntiEntropyShardsAsync(orchestrator, vvm, cancellationToken).ConfigureAwait(false);
                 isPartialSelection = localShards.Count < allLocalShards.Count;
             }
             else
             {
-                localShards = await GetLocalAntiEntropyShardsAsync(orchestrator, versionVectorManager, cancellationToken).ConfigureAwait(false);
+                localShards = await GetLocalAntiEntropyShardsAsync(orchestrator, vvm, cancellationToken).ConfigureAwait(false);
             }
 
-            var globalState = await versionVectorManager.GetShardsSnapshotAsync(localShards, cancellationToken).ConfigureAwait(false);
+            var globalState = await vvm.GetShardsSnapshotAsync(localShards, cancellationToken).ConfigureAwait(false);
             var handoffState = GetNonOverlappingHandoffState(globalState);
 
-            var clusterTracker = serviceProvider.GetService<IClusterStateTracker>();
-            var isTargetUnmapped = clusterTracker != null &&
-                string.IsNullOrWhiteSpace(clusterTracker.GetReplicaIdByPeerId(targetPeerId.Value.ToString()));
+            var isTargetUnmapped = clusterStateTracker != null &&
+                string.IsNullOrWhiteSpace(clusterStateTracker.GetReplicaIdByPeerId(targetPeerId.Value.ToString()));
 
             var syncMsg = new CrdtStateSyncMessage(
-                replicaContext.ReplicaId,
+                localReplicaContext.ReplicaId,
                 globalState,
                 IsTopologyAnnouncementOnly: false,
                 IsPartialShardSelection: isPartialSelection,
                 RequestIdentityReply: isTargetUnmapped,
                 AvailableHandoffState: handoffState);
-            var payload = serializer.SerializeToBytes(syncMsg);
+            var payload = crdtSerializer.SerializeToBytes(syncMsg);
 
             var wrapper = new CrdtMessageWrapper(
                 "Cluster",
                 "CrdtSync",
                 payload,
-                replicaContext.ReplicaId,
-                ScopeId: ScopeMeshResolver.GetWireScopeId(serviceProvider));
-            var finalBytes = serializer.SerializeToBytes(wrapper);
+                localReplicaContext.ReplicaId,
+                ScopeId: scopeMeshResolver.GetWireScopeId());
+            var finalBytes = crdtSerializer.SerializeToBytes(wrapper);
 
             RecordOutboundIdentityAnnouncement(targetPeerId);
-            await directSender.SendDirectAsync(targetPeerId, finalBytes, cancellationToken).ConfigureAwait(false);
+            await sender.SendDirectAsync(targetPeerId, finalBytes, cancellationToken).ConfigureAwait(false);
 
-            telemetry.RecordOrchestratorAntiEntropySync(replicaContext.ReplicaId);
+            telemetry.RecordOrchestratorAntiEntropySync(localReplicaContext.ReplicaId);
             logger.LogTrace("Sent full state sync to peer {PeerId}.", targetPeerId.Value);
         }
         catch (Exception ex)
@@ -883,22 +917,16 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
     {
         try
         {
-            var replicaContext = serviceProvider.GetService<ReplicaContext>();
-            var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext?.ReplicaId);
+            var queues = GetBoundInboundQueues();
             var total = 0;
-
-            foreach (var meshId in boundMeshIds)
+            for (int i = 0; i < queues.Length; i++)
             {
-                var inboundQueue = serviceProvider.GetKeyedService<IInboundMessageQueue<IMeshMessage>>(meshId);
-                if (inboundQueue != null)
-                {
-                    total += inboundQueue.PendingCount;
-                }
+                total += queues[i].PendingCount;
             }
 
             return total;
         }
-        catch
+        catch (ObjectDisposedException)
         {
             return 0;
         }
@@ -906,13 +934,12 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 
     private async ValueTask<bool> IsPeerConnectedInBoundMeshesAsync(string localReplicaId, PeerId targetPeerId, CancellationToken cancellationToken)
     {
-        var peerRegistry = serviceProvider.GetService<IPeerRegistry>();
         if (peerRegistry == null)
         {
             return true;
         }
 
-        var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, localReplicaId);
+        var boundMeshIds = scopeMeshResolver.GetBoundMeshIds(localReplicaId);
         if (boundMeshIds.Count == 0)
         {
             return true;
@@ -937,22 +964,21 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 
     private async ValueTask<bool> HasAnyActiveExpectedPeersAsync(CancellationToken cancellationToken)
     {
-        var peerRegistry = serviceProvider.GetService<IPeerRegistry>();
         if (peerRegistry == null)
         {
             return false;
         }
 
-        var replicaContext = serviceProvider.GetRequiredService<ReplicaContext>();
-        var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext.ReplicaId);
-        var boundMeshIds = ScopeMeshResolver.GetBoundMeshIds(serviceProvider, replicaContext.ReplicaId);
+        var localReplicaContext = GetRequiredReplicaContext();
+        var logicalScopeId = scopeMeshResolver.GetLogicalScopeId(localReplicaContext.ReplicaId);
+        var boundMeshIds = scopeMeshResolver.GetBoundMeshIds(localReplicaContext.ReplicaId);
 
         foreach (var meshId in boundMeshIds)
         {
             var activePeers = await peerRegistry.GetPeersByStatusAsync(meshId, PeerStatus.Active, cancellationToken).ConfigureAwait(false);
             foreach (var peer in activePeers)
             {
-                if (await ScopeMeshResolver.CanCommunicateScopeWithPeerAsync(serviceProvider, logicalScopeId, peer.Id.Value.ToString(), null, "CrdtSync", cancellationToken).ConfigureAwait(false))
+                if (await scopeMeshResolver.CanCommunicateScopeWithPeerAsync(logicalScopeId, peer.Id.Value.ToString(), null, "CrdtSync", cancellationToken).ConfigureAwait(false))
                 {
                     return true;
                 }
@@ -1006,11 +1032,8 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
     {
         try
         {
-            var versionVectorManager = serviceProvider.GetService<IShardVersionVectorManager>();
-            var clusterTracker = serviceProvider.GetService<IClusterStateTracker>();
-            var replicaContext = serviceProvider.GetService<ReplicaContext>();
-            var logicalScopeId = ScopeMeshResolver.GetLogicalScopeId(serviceProvider, replicaContext?.ReplicaId);
-            if (versionVectorManager == null || clusterTracker == null)
+            var logicalScopeId = scopeMeshResolver.GetLogicalScopeId(replicaContext?.ReplicaId);
+            if (versionVectorManager == null || clusterStateTracker == null)
             {
                 return 0;
             }
@@ -1022,19 +1045,19 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             }
 
             var filteredStates = new List<ShardVersionVectorMap>();
-            foreach (var replicaId in clusterTracker.GetActiveReplicaIds())
+            foreach (var replicaId in clusterStateTracker.GetActiveReplicaIds())
             {
-                var peerNetworkId = clusterTracker.GetPeerIdByReplicaId(replicaId);
+                var peerNetworkId = clusterStateTracker.GetPeerIdByReplicaId(replicaId);
                 if (!string.IsNullOrWhiteSpace(peerNetworkId))
                 {
-                    var isExpected = await ScopeMeshResolver.CanReplicateScopeToPeerAsync(serviceProvider, logicalScopeId, peerNetworkId, null, "CrdtSync", cancellationToken).ConfigureAwait(false);
+                    var isExpected = await scopeMeshResolver.CanReplicateScopeToPeerAsync(logicalScopeId, peerNetworkId, null, "CrdtSync", cancellationToken).ConfigureAwait(false);
                     if (!isExpected)
                     {
                         continue;
                     }
                 }
 
-                var state = clusterTracker.TryGetPeerState(replicaId);
+                var state = clusterStateTracker.TryGetPeerState(replicaId);
                 if (state != null)
                 {
                     filteredStates.Add(state);
@@ -1098,7 +1121,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 
             return maxEstimatedGap;
         }
-        catch
+        catch (ObjectDisposedException)
         {
             return 0;
         }
@@ -1106,7 +1129,6 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
 
     private ShardVersionVectorMap? GetNonOverlappingHandoffState(ShardVersionVectorMap activeState)
     {
-        var handoffRegistry = serviceProvider.GetService<IDemotedShardHandoffRegistry>();
         if (handoffRegistry == null)
         {
             return null;
@@ -1244,17 +1266,15 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         string logicalScopeId,
         CancellationToken cancellationToken)
     {
-        var handoffRegistry = serviceProvider.GetService<IDemotedShardHandoffRegistry>();
         var concreteOrchestrator = orchestrator as CrdtDocumentOrchestrator;
-        var shardCatalogIndex = concreteOrchestrator?.ShardCatalogIndex
-            ?? serviceProvider.GetService<IShardCatalogIndex>();
+        var effectiveShardCatalogIndex = concreteOrchestrator?.ShardCatalogIndex ?? shardCatalogIndex;
         var registryDoc = orchestrator.Registry;
         var registryEntries = registryDoc?.ReadData()?.Documents;
 
         Dictionary<string, List<EphemeralDocKeyDto>>? fallbackDocsByShard = null;
-        if (shardCatalogIndex != null)
+        if (effectiveShardCatalogIndex != null)
         {
-            await shardCatalogIndex.EnsureSynchronizedAsync(orchestrator, cancellationToken).ConfigureAwait(false);
+            await effectiveShardCatalogIndex.EnsureSynchronizedAsync(orchestrator, cancellationToken).ConfigureAwait(false);
         }
         else
         {
@@ -1342,9 +1362,9 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             var docEntries = new List<EphemeralDocKeyDto>();
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
 
-            if (shardCatalogIndex != null)
+            if (effectiveShardCatalogIndex != null)
             {
-                foreach (var cKey in shardCatalogIndex.GetDocumentKeysForShard(shardId))
+                foreach (var cKey in effectiveShardCatalogIndex.GetDocumentKeysForShard(shardId))
                 {
                     if (string.IsNullOrWhiteSpace(cKey) || !seenKeys.Add(cKey))
                     {
@@ -1452,7 +1472,7 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
                 for (int p = 0; p < mappedSurvivingPeers.Count; p++)
                 {
                     if (string.Equals(mappedSurvivingPeers[p].ReplicaId, candidateReplica, StringComparison.Ordinal) &&
-                        await ScopeMeshResolver.CanReplicateScopeToPeerAsync(serviceProvider, logicalScopeId, mappedSurvivingPeers[p].PeerId.Value.ToString(), null, "CrdtSnapshot", cancellationToken).ConfigureAwait(false))
+                        await scopeMeshResolver.CanReplicateScopeToPeerAsync(logicalScopeId, mappedSurvivingPeers[p].PeerId.Value.ToString(), null, "CrdtSnapshot", cancellationToken).ConfigureAwait(false))
                     {
                         return mappedSurvivingPeers[p];
                     }
@@ -1464,13 +1484,69 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         for (int offset = 0; offset < mappedSurvivingPeers.Count; offset++)
         {
             var candidate = mappedSurvivingPeers[(startIndex + offset) % mappedSurvivingPeers.Count];
-            if (await ScopeMeshResolver.CanReplicateScopeToPeerAsync(serviceProvider, logicalScopeId, candidate.PeerId.Value.ToString(), null, "CrdtSnapshot", cancellationToken).ConfigureAwait(false))
+            if (await scopeMeshResolver.CanReplicateScopeToPeerAsync(logicalScopeId, candidate.PeerId.Value.ToString(), null, "CrdtSnapshot", cancellationToken).ConfigureAwait(false))
             {
                 return candidate;
             }
         }
 
         return null;
+    }
+
+    private ReplicaContext GetRequiredReplicaContext() =>
+        replicaContext ?? throw new InvalidOperationException($"No service for type '{typeof(ReplicaContext)}' has been registered.");
+
+    private IShardVersionVectorManager GetRequiredVersionVectorManager() =>
+        versionVectorManager ?? throw new InvalidOperationException($"No service for type '{typeof(IShardVersionVectorManager)}' has been registered.");
+
+    private IDirectMessageSender GetRequiredDirectSender() =>
+        directSender ?? throw new InvalidOperationException($"No service for type '{typeof(IDirectMessageSender)}' has been registered.");
+
+    private ICrdtSerializer GetRequiredSerializer() =>
+        serializer ?? throw new InvalidOperationException($"No service for type '{typeof(ICrdtSerializer)}' has been registered.");
+
+    private ICrdtSnapshotPullCoordinator? ResolveSnapshotPullCoordinator()
+    {
+        if (Volatile.Read(ref snapshotPullCoordinatorResolved) != 0)
+        {
+            return Volatile.Read(ref snapshotPullCoordinator);
+        }
+
+        var resolved = serviceProvider.GetService<ICrdtSnapshotPullCoordinator>();
+        Volatile.Write(ref snapshotPullCoordinator, resolved);
+        Volatile.Write(ref snapshotPullCoordinatorResolved, 1);
+        return resolved;
+    }
+
+    private IInboundMessageQueue<IMeshMessage>[] GetBoundInboundQueues()
+    {
+        var cached = Volatile.Read(ref cachedInboundQueues);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var boundMeshIds = scopeMeshResolver.GetBoundMeshIds(replicaContext?.ReplicaId);
+        if (boundMeshIds.Count == 0)
+        {
+            var empty = Array.Empty<IInboundMessageQueue<IMeshMessage>>();
+            Volatile.Write(ref cachedInboundQueues, empty);
+            return empty;
+        }
+
+        List<IInboundMessageQueue<IMeshMessage>>? resolved = null;
+        foreach (var meshId in boundMeshIds)
+        {
+            var inboundQueue = serviceProvider.GetKeyedService<IInboundMessageQueue<IMeshMessage>>(meshId);
+            if (inboundQueue is not null)
+            {
+                resolved ??= new List<IInboundMessageQueue<IMeshMessage>>(boundMeshIds.Count);
+                resolved.Add(inboundQueue);
+            }
+        }
+
+        var result = resolved is not null ? resolved.ToArray() : Array.Empty<IInboundMessageQueue<IMeshMessage>>();
+        return Interlocked.CompareExchange(ref cachedInboundQueues, result, null) ?? result;
     }
 
     private static int GetScopePendingCommandCount(

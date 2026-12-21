@@ -32,6 +32,9 @@ public sealed class DnsPeerDiscoveryTests
     [InlineData("[::1]", "::1", DnsDiscoveryTarget.DefaultPort)]
     [InlineData("https://[::1]:9443/mesh", "::1", 9443)]
     [InlineData("::1", "::1", DnsDiscoveryTarget.DefaultPort)]
+    [InlineData("ws://peer1.internal/signaling", "peer1.internal", 80)]
+    [InlineData("wss://[2001:DB8::1]/signaling", "2001:db8::1", 443)]
+    [InlineData("2001:DB8::5", "2001:db8::5", DnsDiscoveryTarget.DefaultPort)]
     public void DnsDiscoveryTarget_Parse_ShouldExtractExpectedHostAndPort(string input, string expectedHost, int expectedPort)
     {
         var target = DnsDiscoveryTarget.Parse(input);
@@ -39,6 +42,20 @@ public sealed class DnsPeerDiscoveryTests
         target.Hostname.ShouldBe(expectedHost);
         target.Port.ShouldBe(expectedPort);
         target.UseSrvRecords.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void DnsDiscoveryTarget_Parse_WithSrvRecords_ShouldAllowZeroPortAndFormatToString()
+    {
+        var srvTarget = DnsDiscoveryTarget.Parse("_p2p._tcp.cluster.internal", useSrvRecords: true);
+
+        srvTarget.Hostname.ShouldBe("_p2p._tcp.cluster.internal");
+        srvTarget.Port.ShouldBe(0);
+        srvTarget.UseSrvRecords.ShouldBeTrue();
+        srvTarget.ToString().ShouldBe("_p2p._tcp.cluster.internal (SRV)");
+
+        var ipv6Target = DnsDiscoveryTarget.Parse("[2001:DB8::1]:8400");
+        ipv6Target.ToString().ShouldBe("[2001:db8::1]:8400");
     }
 
     [Fact]
@@ -57,6 +74,10 @@ public sealed class DnsPeerDiscoveryTests
     [InlineData("peer1.internal:notaport")]
     [InlineData("http://")]
     [InlineData("[::1:8081")]
+    [InlineData("[127.0.0.1]:8081")]
+    [InlineData("http://[127.0.0.1]:8081")]
+    [InlineData("peer 1.internal:8081")]
+    [InlineData("*:8081")]
     public void DnsDiscoveryTarget_Parse_WithInvalidInput_ShouldThrowArgumentException(string input)
     {
         Should.Throw<ArgumentException>(() => DnsDiscoveryTarget.Parse(input));
@@ -65,6 +86,8 @@ public sealed class DnsPeerDiscoveryTests
     [Theory]
     [InlineData("peer1.internal:0")]
     [InlineData("peer1.internal:65536")]
+    [InlineData("[::1]:0")]
+    [InlineData("https://peer1.internal:70000/mesh")]
     public void DnsDiscoveryTarget_Parse_WithOutOfRangePort_ShouldThrowArgumentOutOfRangeException(string input)
     {
         Should.Throw<ArgumentOutOfRangeException>(() => DnsDiscoveryTarget.Parse(input));

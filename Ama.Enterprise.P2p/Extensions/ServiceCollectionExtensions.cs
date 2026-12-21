@@ -28,6 +28,8 @@ public static class ServiceCollectionExtensions
         string meshId, 
         Action<P2pNodeOptions>? configureNodeOptions = null)
     {
+        ArgumentNullException.ThrowIfNull(services);
+
         if (string.IsNullOrWhiteSpace(meshId))
         {
             throw new ArgumentException("Mesh ID cannot be null or empty.", nameof(meshId));
@@ -51,6 +53,8 @@ public static class ServiceCollectionExtensions
         }
 
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<P2pNodeOptions>, P2pNodeOptionsValidator>());
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<FailureDetectorOptions>, FailureDetectorOptionsValidator>());
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<WireEncoderOptions>, WireEncoderOptionsValidator>());
 
         services.AddAmaEnterpriseLicense();
 
@@ -58,7 +62,6 @@ public static class ServiceCollectionExtensions
         {
             services.AddSingleton<P2pHostedService>();
             services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(sp => sp.GetRequiredService<P2pHostedService>());
-            services.AddSingleton<IPeerTopologyObserver>(sp => sp.GetRequiredService<P2pHostedService>());
         }
 
         if (!services.Any(s => s.ImplementationType == typeof(DirectMessageSender)))
@@ -104,30 +107,91 @@ public static class ServiceCollectionExtensions
             new TimeBasedFailureDetector(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<FailureDetectorOptions>>(),
-                sp.GetRequiredService<ILogger<TimeBasedFailureDetector>>()));
+                sp.GetRequiredService<ILogger<TimeBasedFailureDetector>>(),
+                sp.GetService<System.Diagnostics.Metrics.IMeterFactory>(),
+                sp.GetService<TimeProvider>()));
+
+        services.TryAddKeyedSingleton<IPeerHealthReporter>(meshId, (sp, key) =>
+            new PeerHealthReporter(
+                CrdtStringPool.Shared.GetOrAdd((string)key!),
+                sp.GetRequiredService<IPeerRegistry>(),
+                sp.GetRequiredKeyedService<IFailureDetector>(key),
+                sp.GetRequiredService<ILogger<PeerHealthReporter>>()));
         
         services.TryAddKeyedSingleton<IPeerHandshakeCoordinator>(meshId, (sp, key) =>
             new PeerHandshakeCoordinator(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
                 sp.GetRequiredKeyedService<PeerEndpoint>(key),
-                sp.GetRequiredKeyedService<IPeerHandshaker>(key),
+                () => sp.GetRequiredKeyedService<IPeerHandshaker>(key),
                 sp.GetRequiredKeyedService<IPeerAuthenticator>(key),
                 sp.GetRequiredKeyedService<IFailureDetector>(key),
                 sp.GetRequiredService<IPeerRegistry>(),
                 sp.GetRequiredService<ILogger<PeerHandshakeCoordinator>>()));
 
         services.AddKeyedSingleton(meshId, (sp, key) =>
-            new TransportRouter(sp.GetKeyedServices<ITransport>(key), sp.GetService<System.Diagnostics.Metrics.IMeterFactory>()));
+            new TransportRouter(
+                CrdtStringPool.Shared.GetOrAdd((string)key!),
+                () => sp.GetKeyedServices<ITransport>(key).ToArray(),
+                sp.GetService<System.Diagnostics.Metrics.IMeterFactory>()));
+
+        services.AddSingleton<IPeerTopologyObserver>(sp =>
+            sp.GetRequiredKeyedService<TransportRouter>(meshId));
 
         services.AddKeyedSingleton<ITransportRouter>(meshId, (sp, key) =>
             sp.GetRequiredKeyedService<TransportRouter>(key));
 
         services.AddKeyedSingleton<IApplicationPayloadDispatcher>(meshId, (sp, key) =>
             new ApplicationPayloadDispatcher(
-                CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetKeyedServices<IApplicationPayloadHandler>(key),
                 sp.GetRequiredService<ILogger<ApplicationPayloadDispatcher>>()));
+
+        services.TryAddKeyedSingleton<IPeerHealthMonitor>(meshId, (sp, key) =>
+            new PeerHealthMonitor(
+                CrdtStringPool.Shared.GetOrAdd((string)key!),
+                sp.GetRequiredService<IPeerRegistry>(),
+                sp.GetRequiredKeyedService<IFailureDetector>(key),
+                sp.GetRequiredKeyedService<IPeerHealthReporter>(key),
+                sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
+                sp.GetRequiredService<ILogger<PeerHealthMonitor>>(),
+                sp.GetService<IOptionsMonitor<FailureDetectorOptions>>(),
+                sp.GetKeyedService<ITransportRouter>(key),
+                sp.GetKeyedService<TransportRouter>(key)));
+
+        services.AddSingleton<IPeerTopologyObserver>(sp =>
+            sp.GetRequiredKeyedService<IPeerHealthMonitor>(meshId));
+
+        services.TryAddKeyedSingleton<IPeerDiscoveryScheduler>(meshId, (sp, key) =>
+            new PeerDiscoveryScheduler(
+                CrdtStringPool.Shared.GetOrAdd((string)key!),
+                sp.GetRequiredService<IPeerRegistry>(),
+                sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
+                sp.GetRequiredService<ILogger<PeerDiscoveryScheduler>>(),
+                sp.GetKeyedService<IPeerDiscovery>(key)));
+
+        services.AddSingleton<IPeerTopologyObserver>(sp =>
+            sp.GetRequiredKeyedService<IPeerDiscoveryScheduler>(meshId));
+
+        services.TryAddKeyedSingleton<IGracefulGoodbyeBroadcaster>(meshId, (sp, key) =>
+            new GracefulGoodbyeBroadcaster(
+                CrdtStringPool.Shared.GetOrAdd((string)key!),
+                sp.GetRequiredService<IPeerRegistry>(),
+                sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
+                sp.GetRequiredService<ILogger<GracefulGoodbyeBroadcaster>>(),
+                sp.GetKeyedService<ITransportRouter>(key)));
+
+        services.TryAddKeyedSingleton<IInboundMessagePipeline>(meshId, (sp, key) =>
+            new InboundMessagePipeline(
+                CrdtStringPool.Shared.GetOrAdd((string)key!),
+                sp.GetRequiredService<IPeerRegistry>(),
+                sp.GetRequiredKeyedService<IPeerHealthReporter>(key),
+                sp.GetRequiredKeyedService<IPeerHealthMonitor>(key),
+                sp.GetRequiredKeyedService<IApplicationPayloadDispatcher>(key),
+                sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
+                sp.GetRequiredService<ILogger<InboundMessagePipeline>>(),
+                sp.GetKeyedService<IInboundMessageQueue<IMeshMessage>>(key),
+                sp.GetKeyedServices<ITransportListener>(key),
+                sp.GetKeyedService<IP2pAlgorithm>(key) ?? sp.GetService<IP2pAlgorithm>()));
 
         services.AddSingleton(new P2pMeshMetadata(meshId));
 
@@ -141,7 +205,14 @@ public static class ServiceCollectionExtensions
         this IP2pMeshBuilder builder, 
         Action<FailureDetectorOptions> configureOptions)
     {
+        ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(configureOptions);
+        ArgumentNullException.ThrowIfNull(builder.Services);
+
+        if (string.IsNullOrWhiteSpace(builder.MeshId))
+        {
+            throw new ArgumentException("Mesh ID cannot be null or empty.", nameof(builder));
+        }
 
         var meshId = CrdtStringPool.Shared.GetOrAdd(builder.MeshId);
         var tracker = P2pMeshRegistrationTracker.GetOrCreate(builder.Services);
@@ -151,6 +222,7 @@ public static class ServiceCollectionExtensions
         }
 
         builder.Services.Configure(meshId, configureOptions);
+        builder.Services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<FailureDetectorOptions>, FailureDetectorOptionsValidator>());
 
         return builder;
     }

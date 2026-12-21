@@ -2021,6 +2021,98 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         remainingOps.Select(o => o.Operation.ShardClock).ShouldBe([4L, 5L, 6L]);
     }
 
+    [IntegrationFact]
+    public async Task MemoryCrdtStorage_PartitionedClockOrderedJournal_SupportsOutOfOrderInsertsRangeDotsTrimWrapAroundAndDocumentDeletion()
+    {
+        // Arrange
+        using var sp = (ServiceProvider)BuildNode("PartitionReplicaA");
+        using var storage = ActivatorUtilities.CreateInstance<MemoryCrdtStorage>(sp);
+
+        var duplicateId = Guid.NewGuid();
+        var batch = new List<JournaledOperation>
+        {
+            // Out-of-order and duplicate-clock operations for ReplicaA on shard-1 across two documents
+            new("journal-doc:doc-1", default(CrdtOperation) with { Id = duplicateId, ReplicaId = "ReplicaA", ShardId = "shard-1", ShardClock = 5, Clock = 5 }),
+            new("journal-doc:doc-1", default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "ReplicaA", ShardId = "shard-1", ShardClock = 1, Clock = 1 }),
+            new("journal-doc:doc-2", default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "ReplicaA", ShardId = "shard-1", ShardClock = 3, Clock = 3 }),
+            new("journal-doc:doc-2", default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "ReplicaA", ShardId = "shard-1", ShardClock = 3, Clock = 4 }),
+            new("journal-doc:doc-1", default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "ReplicaA", ShardId = "shard-1", ShardClock = 2, Clock = 2 }),
+            new("journal-doc:doc-1", default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "ReplicaA", ShardId = "shard-1", ShardClock = 4, Clock = 4 }),
+            // Duplicate operation ID should be ignored
+            new("journal-doc:doc-1", default(CrdtOperation) with { Id = duplicateId, ReplicaId = "ReplicaA", ShardId = "shard-1", ShardClock = 5, Clock = 5 }),
+            // Operations from ReplicaB on shard-1 and ReplicaA on shard-2 must remain strictly isolated
+            new("journal-doc:doc-1", default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "ReplicaB", ShardId = "shard-1", ShardClock = 2, Clock = 1 }),
+            new("journal-doc:doc-1", default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "ReplicaB", ShardId = "shard-1", ShardClock = 4, Clock = 2 }),
+            new("journal-doc:doc-3", default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "ReplicaA", ShardId = "shard-2", ShardClock = 2, Clock = 1 })
+        };
+
+        // Act 1 - Append out-of-order batch
+        await storage.AppendBatchAsync(batch, CancellationToken.None);
+
+        // Assert 1 - Deduplicated count and clock-ordered range query (minShardClock, maxShardClock]
+        (await storage.GetJournalCountAsync("shard-1", CancellationToken.None)).ShouldBe(8L);
+        (await storage.GetJournalCountAsync("shard-2", CancellationToken.None)).ShouldBe(1L);
+
+        var rangeOps = await storage.GetOperationsByRangeAsync("shard-1", "ReplicaA", 1, 4, CancellationToken.None).ToListAsync();
+        rangeOps.Select(o => o.Operation.ShardClock).ShouldBe([2L, 3L, 3L, 4L]);
+        rangeOps.All(o => o.Operation.ReplicaId == "ReplicaA").ShouldBeTrue();
+
+        var emptyBoundaryRange = await storage.GetOperationsByRangeAsync("shard-1", "ReplicaA", 4, 4, CancellationToken.None).ToListAsync();
+        emptyBoundaryRange.ShouldBeEmpty();
+
+        // Assert 2 - Unsorted/duplicate dots lookup returns matching operations in ascending clock order without duplicates
+        var dotOps = await storage.GetOperationsByDotsAsync("shard-1", "ReplicaA", [5L, 3L, 99L, 3L, 0L, 1L], CancellationToken.None).ToListAsync();
+        dotOps.Select(o => o.Operation.ShardClock).ShouldBe([1L, 3L, 3L, 5L]);
+        dotOps[1].Operation.Clock.ShouldBe(3L);
+        dotOps[2].Operation.Clock.ShouldBe(4L);
+
+        // Act 2 - Exercise ring-buffer growth, wrap-around front trimming, out-of-order insertion after wrap-around, and shrinking
+        var burstOps = new List<CrdtOperation>(120);
+        for (long clock = 6; clock <= 125; clock++)
+        {
+            burstOps.Add(default(CrdtOperation) with
+            {
+                Id = Guid.NewGuid(),
+                ReplicaId = "ReplicaA",
+                ShardId = "shard-1",
+                ShardClock = clock,
+                Clock = clock
+            });
+        }
+
+        await storage.AppendAsync("doc-1", burstOps, CancellationToken.None);
+        await storage.TrimAsync("shard-1", new Dictionary<string, long> { ["ReplicaA"] = 100 }, CancellationToken.None);
+
+        // Append more items and an out-of-order item while head is wrapped mid-buffer
+        await storage.AppendAsync(
+            "doc-1",
+            [
+                default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "ReplicaA", ShardId = "shard-1", ShardClock = 130, Clock = 130 },
+                default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "ReplicaA", ShardId = "shard-1", ShardClock = 112, Clock = 999 }
+            ],
+            CancellationToken.None);
+
+        var wrappedRange = await storage.GetOperationsByRangeAsync("shard-1", "ReplicaA", 110, 114, CancellationToken.None).ToListAsync();
+        wrappedRange.Select(o => o.Operation.ShardClock).ShouldBe([111L, 112L, 112L, 113L, 114L]);
+
+        // Act 3 - Delete doc-1 from shard-1 (leaving ReplicaA ops for doc-2 had they not been trimmed; add one doc-2 op first to verify compaction order)
+        await storage.AppendAsync(
+            "journal-doc:doc-2",
+            [
+                default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "ReplicaA", ShardId = "shard-1", ShardClock = 105, Clock = 105 },
+                default(CrdtOperation) with { Id = Guid.NewGuid(), ReplicaId = "ReplicaA", ShardId = "shard-1", ShardClock = 128, Clock = 128 }
+            ],
+            CancellationToken.None);
+
+        await storage.DeleteDocumentAsync("shard-1", "journal-doc:doc-1", CancellationToken.None);
+
+        // Assert 3 - Only doc-2 operations remain on shard-1 in ascending clock order, and shard-2 remains untouched
+        var survivingShard1Ops = await storage.GetOperationsByRangeAsync("shard-1", "ReplicaA", 0, 200, CancellationToken.None).ToListAsync();
+        survivingShard1Ops.Select(o => o.Operation.ShardClock).ShouldBe([105L, 128L]);
+        (await storage.GetJournalCountAsync("shard-1", CancellationToken.None)).ShouldBe(2L);
+        (await storage.GetJournalCountAsync("shard-2", CancellationToken.None)).ShouldBe(1L);
+    }
+
     private sealed class ReadOnlyEmptySeedStorage : IDistributedCrdtReadOnlyStorage
     {
         public Task<ShardVersionVectorMap?> LoadShardVersionVectorMapAsync(string replicaId, CancellationToken cancellationToken = default)

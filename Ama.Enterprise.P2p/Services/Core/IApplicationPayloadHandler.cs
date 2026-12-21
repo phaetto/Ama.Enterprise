@@ -6,17 +6,29 @@ using System.Threading.Tasks;
 using Ama.Enterprise.P2p.Models.Core;
 
 /// <summary>
-/// Defines a domain-level consumer for abstract P2P application payloads.
+/// Processes application payloads received from peers on a P2P mesh.
 /// </summary>
+/// <example>
+/// <code>
+/// public sealed class SyncPayloadHandler : IApplicationPayloadHandler
+/// {
+///     public Task HandlePayloadAsync(string meshId, PeerId senderId, ReadOnlyMemory&lt;byte&gt; payload, CancellationToken cancellationToken)
+///     {
+///         Console.WriteLine($"Received {payload.Length} bytes from {senderId.Value} on mesh {meshId}.");
+///         return Task.CompletedTask;
+///     }
+/// }
+/// </code>
+/// </example>
 public interface IApplicationPayloadHandler
 {
     /// <summary>
-    /// Processes an incoming application payload unwrapped from the network protocol envelope.
+    /// Handles an incoming application payload unwrapped from a mesh transport message.
     /// </summary>
-    /// <param name="meshId">The explicit network mesh ID context.</param>
-    /// <param name="senderId">The localized peer identity representing the origin of the payload.</param>
-    /// <param name="payload">The raw unboxed application business payload.</param>
+    /// <param name="meshId">The identifier of the mesh where the payload was received.</param>
+    /// <param name="senderId">The peer identifier of the node that sent the payload.</param>
+    /// <param name="payload">The raw application payload bytes.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
-    /// <returns>A task representing the asynchronous handling operation.</returns>
+    /// <returns>A task that represents the asynchronous handling operation.</returns>
     Task HandlePayloadAsync(string meshId, PeerId senderId, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken);
 }

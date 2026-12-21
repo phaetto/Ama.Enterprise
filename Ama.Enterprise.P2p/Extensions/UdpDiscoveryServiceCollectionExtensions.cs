@@ -34,7 +34,7 @@ public static class UdpDiscoveryServiceCollectionExtensions
 
         var meshId = CrdtStringPool.Shared.GetOrAdd(builder.MeshId);
         var tracker = P2pMeshRegistrationTracker.GetOrCreate(builder.Services);
-        if (!tracker.TryRegister(CrdtStringPool.Shared.GetOrAdd(meshId + "_UdpDiscovery"), configureOptions))
+        if (!tracker.TryRegister(meshId, configureOptions))
         {
             return builder;
         }
@@ -66,10 +66,16 @@ public static class UdpDiscoveryServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(configureOptions);
+        ArgumentNullException.ThrowIfNull(builder.Services);
+
+        if (string.IsNullOrWhiteSpace(builder.MeshId))
+        {
+            throw new ArgumentException("Mesh ID cannot be null or whitespace.", nameof(builder));
+        }
 
         var meshId = CrdtStringPool.Shared.GetOrAdd(builder.MeshId);
         var tracker = P2pMeshRegistrationTracker.GetOrCreate(builder.Services);
-        if (!tracker.TryRegister(CrdtStringPool.Shared.GetOrAdd(meshId + "_UdpHandshaker"), configureOptions))
+        if (!tracker.TryRegister(meshId, configureOptions))
         {
             return builder;
         }
@@ -80,13 +86,9 @@ public static class UdpDiscoveryServiceCollectionExtensions
             new UdpPeerHandshaker(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<UdpHandshakeOptions>>(),
-                sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
-                sp.GetRequiredKeyedService<PeerEndpoint>(key),
+                sp.GetRequiredKeyedService<IPeerHandshakeCoordinator>(key),
                 sp.GetRequiredService<ICrdtSerializer>(),
                 sp.GetRequiredService<ILogger<UdpPeerHandshaker>>(),
-                sp.GetRequiredKeyedService<IPeerAuthenticator>(key),
-                sp.GetRequiredService<IPeerRegistry>(),
-                sp.GetRequiredKeyedService<IFailureDetector>(key),
                 sp.GetService<IMeterFactory>()));
 
         return builder;

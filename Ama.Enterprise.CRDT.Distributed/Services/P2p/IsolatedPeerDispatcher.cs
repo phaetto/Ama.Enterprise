@@ -1,6 +1,7 @@
 namespace Ama.Enterprise.CRDT.Distributed.Services.P2p;
 
 using System;
+using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
 using Ama.Enterprise.P2p.Models.Core;
@@ -16,6 +17,7 @@ public sealed class IsolatedPeerDispatcher : IIsolatedPeerDispatcher
 {
     private readonly IServiceProvider serviceProvider;
     private readonly ILogger<IsolatedPeerDispatcher> logger;
+    private readonly ConcurrentDictionary<string, IFailureDetector?> failureDetectorsByMesh = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="IsolatedPeerDispatcher"/> class.
@@ -53,13 +55,14 @@ public sealed class IsolatedPeerDispatcher : IIsolatedPeerDispatcher
             timeoutMilliseconds,
             useExplicitMeshOverload,
             operationDescription,
+            failureDetectorsByMesh,
             cancellationToken);
     }
 
     /// <summary>
     /// Executes an isolated direct send to a single peer using the specified service provider and logger.
     /// </summary>
-    internal static async Task<bool> SendToPeerIsolatedCoreAsync(
+    internal static Task<bool> SendToPeerIsolatedCoreAsync(
         IServiceProvider scopeServiceProvider,
         ILogger logger,
         IDirectMessageSender directSender,
@@ -70,6 +73,35 @@ public sealed class IsolatedPeerDispatcher : IIsolatedPeerDispatcher
         int timeoutMilliseconds,
         bool useExplicitMeshOverload,
         string operationDescription,
+        CancellationToken cancellationToken = default)
+    {
+        return SendToPeerIsolatedCoreAsync(
+            scopeServiceProvider,
+            logger,
+            directSender,
+            peerRegistry,
+            meshId,
+            targetPeer,
+            payload,
+            timeoutMilliseconds,
+            useExplicitMeshOverload,
+            operationDescription,
+            failureDetectorCache: null,
+            cancellationToken);
+    }
+
+    private static async Task<bool> SendToPeerIsolatedCoreAsync(
+        IServiceProvider scopeServiceProvider,
+        ILogger logger,
+        IDirectMessageSender directSender,
+        IPeerRegistry peerRegistry,
+        string meshId,
+        PeerNode targetPeer,
+        byte[] payload,
+        int timeoutMilliseconds,
+        bool useExplicitMeshOverload,
+        string operationDescription,
+        ConcurrentDictionary<string, IFailureDetector?>? failureDetectorCache,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scopeServiceProvider);
@@ -94,7 +126,7 @@ public sealed class IsolatedPeerDispatcher : IIsolatedPeerDispatcher
 
             if (directSender is not DirectMessageSender)
             {
-                var failureDetector = scopeServiceProvider.GetKeyedService<IFailureDetector>(meshId);
+                var failureDetector = ResolveFailureDetector(scopeServiceProvider, failureDetectorCache, meshId);
                 if (failureDetector is not null)
                 {
                     await failureDetector.RecordSendSuccessAsync(targetPeer.Id, CancellationToken.None).ConfigureAwait(false);
@@ -119,15 +151,35 @@ public sealed class IsolatedPeerDispatcher : IIsolatedPeerDispatcher
             var timedOutBeforeSendCompleted = sendTask is { IsCompleted: false } || timeoutCts.IsCancellationRequested;
             if (timedOutBeforeSendCompleted || directSender is not DirectMessageSender)
             {
-                await ReportPeerSendFailureAsync(scopeServiceProvider, logger, peerRegistry, meshId, targetPeer, operationDescription).ConfigureAwait(false);
+                await ReportPeerSendFailureAsync(scopeServiceProvider, failureDetectorCache, logger, peerRegistry, meshId, targetPeer, operationDescription).ConfigureAwait(false);
             }
 
             return false;
         }
     }
 
+    private static IFailureDetector? ResolveFailureDetector(
+        IServiceProvider scopeServiceProvider,
+        ConcurrentDictionary<string, IFailureDetector?>? failureDetectorCache,
+        string meshId)
+    {
+        if (failureDetectorCache is null)
+        {
+            return scopeServiceProvider.GetKeyedService<IFailureDetector>(meshId);
+        }
+
+        if (failureDetectorCache.TryGetValue(meshId, out var cached))
+        {
+            return cached;
+        }
+
+        var resolved = scopeServiceProvider.GetKeyedService<IFailureDetector>(meshId);
+        return failureDetectorCache.GetOrAdd(meshId, resolved);
+    }
+
     private static async Task ReportPeerSendFailureAsync(
         IServiceProvider scopeServiceProvider,
+        ConcurrentDictionary<string, IFailureDetector?>? failureDetectorCache,
         ILogger logger,
         IPeerRegistry peerRegistry,
         string meshId,
@@ -136,7 +188,7 @@ public sealed class IsolatedPeerDispatcher : IIsolatedPeerDispatcher
     {
         try
         {
-            var failureDetector = scopeServiceProvider.GetKeyedService<IFailureDetector>(meshId);
+            var failureDetector = ResolveFailureDetector(scopeServiceProvider, failureDetectorCache, meshId);
             if (failureDetector is null)
             {
                 if (peerRegistry is InMemoryPeerRegistry inMemoryRegistry)

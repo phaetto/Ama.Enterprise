@@ -188,6 +188,211 @@ public sealed class PeerHandshakeCoordinatorTests
         harness.Coordinator.LocalHandshakeAddress.ShouldBe(expectedAddress);
     }
 
+    [Fact]
+    public async Task CreateLocalPayloadAsync_ShouldIncludeCurrentLocalIdentityEndpointAndHandshakeData()
+    {
+        var localPeerId = Guid.NewGuid();
+        var authBytes = new byte[] { 9, 8, 7 };
+        var harness = CreateHarness(localPeerId);
+        harness.Authenticator
+            .Setup(a => a.GetLocalHandshakeDataAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(authBytes);
+
+        var payload = await harness.Coordinator.CreateLocalPayloadAsync(CancellationToken.None);
+
+        payload.Node.Id.Value.ShouldBe(localPeerId);
+        payload.Node.Endpoint.ShouldBe(new TcpPeerEndpoint("127.0.0.1", 8080));
+        payload.HandshakeData.ShouldBe(authBytes);
+    }
+
+    [Fact]
+    public async Task AuthenticateInboundHandshakeAsync_WhenValid_ShouldAuthenticateRecordHeartbeatAndOptionallyRegister()
+    {
+        var localPeerId = Guid.NewGuid();
+        var remoteNode = new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("10.0.0.8", 8080));
+        var remoteAuthBytes = new byte[] { 5, 6, 7 };
+        var harness = CreateHarness(localPeerId);
+
+        harness.Authenticator
+            .Setup(a => a.AuthenticateAsync(
+                remoteNode,
+                It.Is<ReadOnlyMemory<byte>>(m => MatchesBytes(m, remoteAuthBytes)),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        var inboundPayload = new PeerHandshakePayload
+        {
+            Node = remoteNode,
+            HandshakeData = remoteAuthBytes
+        };
+
+        var withoutRegister = await harness.Coordinator.AuthenticateInboundHandshakeAsync(
+            inboundPayload,
+            registerPeer: false,
+            CancellationToken.None);
+
+        withoutRegister.ShouldBe(remoteNode);
+        harness.FailureDetector.Verify(f => f.RecordHeartbeatAsync(remoteNode.Id, It.IsAny<CancellationToken>()), Times.Once);
+        harness.PeerRegistry.Verify(
+            r => r.AddOrUpdatePeerAsync(It.IsAny<string>(), It.IsAny<PeerNode>(), It.IsAny<PeerStatus>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+
+        var withRegister = await harness.Coordinator.AuthenticateInboundHandshakeAsync(
+            inboundPayload,
+            registerPeer: true,
+            CancellationToken.None);
+
+        withRegister.ShouldBe(remoteNode);
+        harness.PeerRegistry.Verify(
+            r => r.AddOrUpdatePeerAsync(TestMeshId, remoteNode, PeerStatus.Active, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task AuthenticateInboundHandshakeAsync_WhenSelfEmptyNullEndpointOrAuthenticatorThrows_ShouldReturnNullSafely()
+    {
+        var localPeerId = Guid.NewGuid();
+        var harness = CreateHarness(localPeerId);
+
+        var selfPayload = new PeerHandshakePayload
+        {
+            Node = new PeerNode(new PeerId(localPeerId), new TcpPeerEndpoint("10.0.0.1", 8080)),
+            HandshakeData = Array.Empty<byte>()
+        };
+        var emptyIdPayload = new PeerHandshakePayload
+        {
+            Node = new PeerNode(new PeerId(Guid.Empty), new TcpPeerEndpoint("10.0.0.1", 8080)),
+            HandshakeData = Array.Empty<byte>()
+        };
+        var nullEndpointPayload = new PeerHandshakePayload
+        {
+            Node = new PeerNode(new PeerId(Guid.NewGuid()), null!),
+            HandshakeData = Array.Empty<byte>()
+        };
+        var throwingNode = new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("10.0.0.9", 8080));
+        var throwingPayload = new PeerHandshakePayload
+        {
+            Node = throwingNode,
+            HandshakeData = Array.Empty<byte>()
+        };
+
+        harness.Authenticator
+            .Setup(a => a.AuthenticateAsync(throwingNode, It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("Simulated token validator failure."));
+
+        (await harness.Coordinator.AuthenticateInboundHandshakeAsync(selfPayload)).ShouldBeNull();
+        (await harness.Coordinator.AuthenticateInboundHandshakeAsync(emptyIdPayload)).ShouldBeNull();
+        (await harness.Coordinator.AuthenticateInboundHandshakeAsync(nullEndpointPayload)).ShouldBeNull();
+        (await harness.Coordinator.AuthenticateInboundHandshakeAsync(throwingPayload)).ShouldBeNull();
+
+        harness.FailureDetector.Verify(f => f.RecordHeartbeatAsync(It.IsAny<PeerId>(), It.IsAny<CancellationToken>()), Times.Never);
+        harness.PeerRegistry.Verify(
+            r => r.AddOrUpdatePeerAsync(It.IsAny<string>(), It.IsAny<PeerNode>(), It.IsAny<PeerStatus>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task HandshakeBatchAsync_ShouldDeduplicateSkipSelfIsolateFailuresAndRespectMaxConcurrency()
+    {
+        var localPeerId = Guid.NewGuid();
+        var localAddress = HandshakeAddress.Parse("udp://10.0.0.1:9000");
+        var slowAddress = HandshakeAddress.Parse("udp://10.0.0.2:9000");
+        var throwingAddress = HandshakeAddress.Parse("udp://10.0.0.3:9000");
+        var healthyAddress1 = HandshakeAddress.Parse("udp://10.0.0.4:9000");
+        var healthyAddress2 = HandshakeAddress.Parse("udp://10.0.0.5:9000");
+
+        var peer1 = new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("10.0.0.4", 8080));
+        var peer2 = new PeerNode(new PeerId(Guid.NewGuid()), new TcpPeerEndpoint("10.0.0.5", 8080));
+
+        var activeCalls = 0;
+        var maxObservedCalls = 0;
+
+        var harness = CreateHarness(localPeerId);
+        harness.Handshaker.Setup(h => h.LocalHandshakeAddress).Returns(localAddress);
+        harness.Authenticator
+            .Setup(a => a.AuthenticateAsync(It.IsAny<PeerNode>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        harness.Handshaker
+            .Setup(h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), It.IsAny<HandshakeAddress>(), It.IsAny<CancellationToken>()))
+            .Returns(async (PeerHandshakePayload _, HandshakeAddress address, CancellationToken ct) =>
+            {
+                var current = Interlocked.Increment(ref activeCalls);
+                int observed = Volatile.Read(ref maxObservedCalls);
+                while (current > observed && Interlocked.CompareExchange(ref maxObservedCalls, current, observed) != observed)
+                {
+                    observed = Volatile.Read(ref maxObservedCalls);
+                }
+
+                try
+                {
+                    if (address.Equals(slowAddress))
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                        return (PeerHandshakePayload?)null;
+                    }
+
+                    if (address.Equals(throwingAddress))
+                    {
+                        throw new InvalidOperationException("Simulated transport error.");
+                    }
+
+                    await Task.Delay(TimeSpan.FromMilliseconds(25), ct).ConfigureAwait(false);
+                    var node = address.Equals(healthyAddress1) ? peer1 : peer2;
+                    return new PeerHandshakePayload
+                    {
+                        Node = node,
+                        HandshakeData = Array.Empty<byte>()
+                    };
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref activeCalls);
+                }
+            });
+
+        var targets = new[]
+        {
+            default,
+            localAddress,
+            slowAddress,
+            throwingAddress,
+            healthyAddress1,
+            healthyAddress1, // duplicate
+            healthyAddress2
+        };
+
+        var discovered = await harness.Coordinator.HandshakeBatchAsync(
+            targets,
+            TimeSpan.FromMilliseconds(120),
+            registerPeer: false,
+            maxConcurrency: 2,
+            CancellationToken.None);
+
+        discovered.Count.ShouldBe(2);
+        discovered.ShouldContain(peer1);
+        discovered.ShouldContain(peer2);
+        maxObservedCalls.ShouldBeLessThanOrEqualTo(2);
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), localAddress, It.IsAny<CancellationToken>()),
+            Times.Never);
+        harness.Handshaker.Verify(
+            h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), healthyAddress1, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task HandshakeBatchAsync_WithInvalidArguments_ShouldThrow()
+    {
+        var harness = CreateHarness(Guid.NewGuid());
+
+        await Should.ThrowAsync<ArgumentNullException>(() =>
+            harness.Coordinator.HandshakeBatchAsync(null!, TimeSpan.FromSeconds(1)));
+
+        await Should.ThrowAsync<ArgumentOutOfRangeException>(() =>
+            harness.Coordinator.HandshakeBatchAsync(Array.Empty<HandshakeAddress>(), TimeSpan.Zero));
+    }
+
     private static CoordinatorTestHarness CreateHarness(Guid localPeerId)
     {
         var nodeOptions = new P2pNodeOptions { LocalPeerId = localPeerId };

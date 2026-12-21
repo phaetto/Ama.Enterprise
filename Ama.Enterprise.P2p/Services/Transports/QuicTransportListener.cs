@@ -9,8 +9,10 @@ using System.IO;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using Ama.CRDT.Services.Pooling;
 using Ama.Enterprise.P2p;
 using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Models.Transports;
@@ -19,11 +21,12 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Implements inbound network listener extracting localized multiplexed QUIC streams safely mapping native robust pipelines.
+/// Listens for inbound multiplexed QUIC TLS 1.3 connections and decodes framed mesh messages.
 /// </summary>
-public sealed class QuicTransportListener : ITransportListener, IDisposable
+public sealed class QuicTransportListener : ITransportListener, IAsyncDisposable, IDisposable
 {
     private readonly string meshId;
+    private readonly KeyValuePair<string, object?> meshTag;
     private readonly IOptionsMonitor<QuicTransportOptions> optionsMonitor;
     private readonly IMeshWireEncoder wireEncoder;
     private readonly ILogger<QuicTransportListener> logger;
@@ -31,11 +34,15 @@ public sealed class QuicTransportListener : ITransportListener, IDisposable
     private QuicListener? quicListener;
     private CancellationTokenSource? listenerCts;
     private Task? listeningTask;
+    private int disposedState;
 
     private readonly Meter meter;
     private readonly Counter<long> messagesReceivedCounter;
     private readonly Histogram<long> payloadBytesHistogram;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="QuicTransportListener"/> class.
+    /// </summary>
     public QuicTransportListener(
         string meshId,
         IOptionsMonitor<QuicTransportOptions> optionsMonitor,
@@ -48,7 +55,8 @@ public sealed class QuicTransportListener : ITransportListener, IDisposable
         ArgumentNullException.ThrowIfNull(wireEncoder);
         ArgumentNullException.ThrowIfNull(logger);
 
-        this.meshId = meshId;
+        this.meshId = CrdtStringPool.Shared.GetOrAdd(meshId);
+        this.meshTag = new KeyValuePair<string, object?>("mesh_id", this.meshId);
         this.optionsMonitor = optionsMonitor;
         this.wireEncoder = wireEncoder;
         this.logger = logger;
@@ -73,13 +81,13 @@ public sealed class QuicTransportListener : ITransportListener, IDisposable
 
         if (!QuicListener.IsSupported)
         {
-            logger.LogError("[{MeshId}] QUIC is not supported on this platform natively. Listener aborted.", meshId);
+            logger.LogError("[{MeshId}] QUIC is not supported on this platform. Listener startup aborted.", meshId);
             throw new PlatformNotSupportedException("System.Net.Quic is not supported on this operating system.");
         }
 
         if (options.ServerCertificate is null)
         {
-            logger.LogError("[{MeshId}] QUIC listener requires a valid TLS 1.3 ServerCertificate explicitly configured natively.", meshId);
+            logger.LogError("[{MeshId}] QUIC listener requires a TLS 1.3 ServerCertificate.", meshId);
             throw new InvalidOperationException("A valid ServerCertificate must be supplied via QuicTransportOptions.");
         }
 
@@ -87,9 +95,16 @@ public sealed class QuicTransportListener : ITransportListener, IDisposable
 
         try
         {
-            var endPoint = string.Equals(options.ListenHost, "+", StringComparison.OrdinalIgnoreCase) 
-                ? new IPEndPoint(IPAddress.Any, options.ListenPort)
-                : new IPEndPoint(IPAddress.Parse(options.ListenHost), options.ListenPort);
+            IPEndPoint endPoint;
+            if (string.Equals(options.ListenHost, "+", StringComparison.OrdinalIgnoreCase))
+            {
+                endPoint = new IPEndPoint(IPAddress.Any, options.ListenPort);
+            }
+            else
+            {
+                var address = await ListenHostResolver.ResolveListenAddressAsync(options.ListenHost, listenerCts.Token).ConfigureAwait(false);
+                endPoint = new IPEndPoint(address, options.ListenPort);
+            }
 
             var listenerOptions = new QuicListenerOptions
             {
@@ -110,11 +125,13 @@ public sealed class QuicTransportListener : ITransportListener, IDisposable
             };
 
             quicListener = await QuicListener.ListenAsync(listenerOptions, listenerCts.Token).ConfigureAwait(false);
-            logger.LogInformation("[{MeshId}] Listening globally for QUIC TLS 1.3 P2P traffic on {EndPoint}", meshId, quicListener.LocalEndPoint);
+            logger.LogInformation("[{MeshId}] Listening for QUIC TLS 1.3 P2P traffic on {EndPoint}", meshId, quicListener.LocalEndPoint);
         }
-        catch (QuicException ex)
+        catch (Exception ex) when (ex is QuicException or SocketException)
         {
-            logger.LogError(ex, "[{MeshId}] Failed to bind internal QUIC listener natively.", meshId);
+            listenerCts.Dispose();
+            listenerCts = null;
+            logger.LogError(ex, "[{MeshId}] Failed to bind QUIC listener on {Host}:{Port}.", meshId, options.ListenHost, options.ListenPort);
             throw;
         }
 
@@ -124,26 +141,101 @@ public sealed class QuicTransportListener : ITransportListener, IDisposable
     /// <inheritdoc />
     public async Task StopListeningAsync(CancellationToken cancellationToken)
     {
-        if (listenerCts is not null)
+        var cts = Interlocked.Exchange(ref listenerCts, null);
+        if (cts is not null)
         {
-            await listenerCts.CancelAsync().ConfigureAwait(false);
+            await cts.CancelAsync().ConfigureAwait(false);
+            cts.Dispose();
         }
 
-        if (listeningTask is not null)
+        var task = Interlocked.Exchange(ref listeningTask, null);
+        if (task is not null)
         {
             try
             {
-                await listeningTask.ConfigureAwait(false);
+                await task.ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException)
+            {
+            }
         }
 
-        if (quicListener is not null)
+        var listener = Interlocked.Exchange(ref quicListener, null);
+        if (listener is not null)
         {
-            await quicListener.DisposeAsync().ConfigureAwait(false);
+            await SafeDisposeListenerAsync(listener).ConfigureAwait(false);
         }
 
         logger.LogInformation("[{MeshId}] QUIC transport listener stopped safely.", meshId);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref disposedState, 1) != 0)
+        {
+            return;
+        }
+
+        var cts = Interlocked.Exchange(ref listenerCts, null);
+        if (cts is not null)
+        {
+            await cts.CancelAsync().ConfigureAwait(false);
+            cts.Dispose();
+        }
+
+        var task = Interlocked.Exchange(ref listeningTask, null);
+        if (task is not null)
+        {
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        var listener = Interlocked.Exchange(ref quicListener, null);
+        if (listener is not null)
+        {
+            await SafeDisposeListenerAsync(listener).ConfigureAwait(false);
+        }
+
+        meter.Dispose();
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref disposedState, 1) != 0)
+        {
+            return;
+        }
+
+        var cts = Interlocked.Exchange(ref listenerCts, null);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            cts.Dispose();
+        }
+
+        Interlocked.Exchange(ref listeningTask, null);
+
+        var listener = Interlocked.Exchange(ref quicListener, null);
+        if (listener is not null)
+        {
+            _ = SafeDisposeListenerAsync(listener);
+        }
+
+        meter.Dispose();
     }
 
     private async Task ListenLoopAsync(Func<IMeshMessage, Task> onMessageReceived, CancellationToken cancellationToken)
@@ -164,12 +256,12 @@ public sealed class QuicTransportListener : ITransportListener, IDisposable
             catch (QuicException ex)
             {
                 if (cancellationToken.IsCancellationRequested) break;
-                logger.LogError(ex, "[{MeshId}] QUIC listener error encountered mapping incoming pipeline safely.", meshId);
+                logger.LogError(ex, "[{MeshId}] QUIC listener error while accepting inbound connection.", meshId);
             }
             catch (Exception ex)
             {
                 if (cancellationToken.IsCancellationRequested) break;
-                logger.LogError(ex, "[{MeshId}] Fatal error bridging incoming QUIC payloads explicitly.", meshId);
+                logger.LogError(ex, "[{MeshId}] Unexpected error in QUIC listener accept loop.", meshId);
             }
         }
     }
@@ -191,7 +283,7 @@ public sealed class QuicTransportListener : ITransportListener, IDisposable
         catch (QuicException) { /* Connection closed or reset remotely */ }
         catch (Exception ex)
         {
-            logger.LogError(ex, "[{MeshId}] Exception isolating explicitly mapped QUIC connection parsing natively.", meshId);
+            logger.LogError(ex, "[{MeshId}] Error processing inbound QUIC connection.", meshId);
         }
     }
 
@@ -211,11 +303,11 @@ public sealed class QuicTransportListener : ITransportListener, IDisposable
                 }
                 catch (EndOfStreamException)
                 {
-                    return; // Close natively
+                    return;
                 }
                 catch (IOException ex) when (ex.InnerException is QuicException)
                 {
-                    return; // Dropped connection
+                    return;
                 }
                 finally
                 {
@@ -223,10 +315,10 @@ public sealed class QuicTransportListener : ITransportListener, IDisposable
                 }
 
                 var options = optionsMonitor.Get(meshId);
-                
+
                 if (payloadLength <= 0 || payloadLength > options.MaxMessageSize)
                 {
-                    logger.LogWarning("[{MeshId}] Rejecting invalidly mapped QUIC payload structured over bounding length limits: {Length} bytes.", meshId, payloadLength);
+                    logger.LogWarning("[{MeshId}] Rejecting inbound QUIC frame with invalid length: {Length} bytes.", meshId, payloadLength);
                     return;
                 }
 
@@ -235,32 +327,18 @@ public sealed class QuicTransportListener : ITransportListener, IDisposable
                 {
                     await stream.ReadExactlyAsync(rentedBuffer.AsMemory(0, payloadLength), cancellationToken).ConfigureAwait(false);
 
-                    var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
-                    messagesReceivedCounter.Add(1, tags);
-                    payloadBytesHistogram.Record(payloadLength, tags);
+                    messagesReceivedCounter.Add(1, meshTag);
+                    payloadBytesHistogram.Record(payloadLength, meshTag);
 
-                    var message = wireEncoder.Decode(rentedBuffer.AsSpan(0, payloadLength));
-                    
-                    if (message is not null)
+                    if (InboundPayloadValidator.TryDecodeAndValidate(
+                        wireEncoder,
+                        rentedBuffer.AsSpan(0, payloadLength),
+                        meshId,
+                        out var message,
+                        logger,
+                        "QUIC"))
                     {
-                        if (!IsMajorVersionCompatible(message.ProtocolVersion, Constants.ProtocolVersion))
-                        {
-                            logger.LogWarning("[{MeshId}] Rejected message explicitly: Decoded version {MsgVersion} mismatches localized constraints {LocalVersion}.", 
-                                meshId, message.ProtocolVersion, Constants.ProtocolVersion);
-                            return;
-                        }
-
-                        if (!string.Equals(message.MeshId, meshId, StringComparison.Ordinal))
-                        {
-                            logger.LogWarning("[{MeshId}] Dropped QUIC payload resolving foreign architectural target {ForeignMeshId}.", meshId, message.MeshId);
-                            return;
-                        }
-
                         await onMessageReceived(message).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        logger.LogWarning("[{MeshId}] Rejected corrupt localized QUIC envelope bridging natively unreadable bounds.", meshId);
                     }
                 }
                 finally
@@ -272,32 +350,18 @@ public sealed class QuicTransportListener : ITransportListener, IDisposable
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            logger.LogError(ex, "[{MeshId}] Exception parsing structural multiplexed QUIC stream payload.", meshId);
+            logger.LogError(ex, "[{MeshId}] Error reading inbound QUIC stream.", meshId);
         }
     }
 
-    private static bool IsMajorVersionCompatible(string? version1, string? version2)
+    private static async Task SafeDisposeListenerAsync(QuicListener listener)
     {
-        if (string.IsNullOrWhiteSpace(version1) || string.IsNullOrWhiteSpace(version2)) 
+        try
         {
-            return true;
+            await listener.DisposeAsync().ConfigureAwait(false);
         }
-
-        var v1Major = version1.Split('.')[0];
-        var v2Major = version2.Split('.')[0];
-
-        return string.Equals(v1Major, v2Major, StringComparison.Ordinal);
-    }
-
-    /// <inheritdoc />
-    public void Dispose()
-    {
-        if (listenerCts is not null)
+        catch
         {
-            listenerCts.Cancel();
-            listenerCts.Dispose();
         }
-
-        meter.Dispose();
     }
 }

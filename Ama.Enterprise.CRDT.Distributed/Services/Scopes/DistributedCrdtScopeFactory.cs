@@ -6,7 +6,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using Ama.CRDT.Services;
 using Ama.CRDT.Services.Pooling;
-using Ama.CRDT.Services.Providers;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services.Documents;
 using Ama.Enterprise.CRDT.Distributed.Services.Observers;
@@ -69,15 +68,12 @@ public sealed class DistributedCrdtScopeFactory : IDistributedCrdtScopeFactory
         var serviceScope = crdtScopeFactory.CreateScope(compositeReplicaId);
         try
         {
-            var rawSp = serviceScope.ServiceProvider;
-            var sp = rawSp is SystemRegistryServiceProvider ? rawSp : new SystemRegistryServiceProvider(rawSp);
+            var sp = SystemRegistryServiceProvider.ResolveOrWrap(serviceScope.ServiceProvider);
 
             var scopeContext = sp.GetRequiredService<CrdtScopeContext>();
             scopeContext.ScopeId = scopeId;
             scopeContext.HostReplicaId = hostReplicaId;
             scopeContext.ReplicaId = compositeReplicaId;
-
-            DecorateScopeSystemRegistryProviders(sp);
 
             var storage = sp.GetRequiredService<IDistributedCrdtStorage>();
             var clusterTracker = sp.GetRequiredService<IClusterStateTracker>();
@@ -105,21 +101,6 @@ public sealed class DistributedCrdtScopeFactory : IDistributedCrdtScopeFactory
         {
             serviceScope.Dispose();
             throw;
-        }
-    }
-
-    private static void DecorateScopeSystemRegistryProviders(IServiceProvider sp)
-    {
-        var shardIdProvider = sp.GetService<IShardIdProvider>();
-        if (shardIdProvider is SystemRegistryShardIdProviderDecorator shardDecorator)
-        {
-            shardDecorator.EnsureInnerResolved(sp);
-        }
-
-        var docIdProvider = sp.GetService<IDocumentIdProvider>();
-        if (docIdProvider is SystemRegistryDocumentIdProviderDecorator docDecorator)
-        {
-            docDecorator.EnsureInnerResolved(sp);
         }
     }
 

@@ -6,9 +6,9 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 
 /// <summary>
-/// Represents a known peer node in the gossip network, combining its identity and endpoint.
+/// Represents a known peer node in the P2P mesh network, combining its identity and data-plane endpoint.
 /// </summary>
-public record struct PeerNode : IEquatable<PeerNode>, IExtensibleDistributedPayload
+public readonly record struct PeerNode : IEquatable<PeerNode>, IExtensibleDistributedPayload
 {
     /// <summary>
     /// Gets the unique identifier of the peer.
@@ -20,19 +20,38 @@ public record struct PeerNode : IEquatable<PeerNode>, IExtensibleDistributedPayl
     /// </summary>
     public PeerEndpoint Endpoint { get; init; }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Gets or initializes unknown JSON properties captured during deserialization.
+    /// </summary>
     [JsonExtensionData]
-    public IDictionary<string, JsonElement>? JsonExtensionData { get; set; }
+    public IDictionary<string, JsonElement>? JsonExtensionData { get; init; }
+
+    /// <summary>
+    /// Gets or initializes unknown trailing binary elements captured during MessagePack deserialization.
+    /// </summary>
+    [JsonIgnore]
+    public IList<ReadOnlyMemory<byte>>? BinaryExtensionData { get; init; }
 
     /// <inheritdoc />
-    [JsonIgnore]
-    public IList<ReadOnlyMemory<byte>>? BinaryExtensionData { get; set; }
+    IDictionary<string, JsonElement>? IExtensibleDistributedPayload.JsonExtensionData
+    {
+        get => JsonExtensionData;
+        set => throw new NotSupportedException($"{nameof(PeerNode)} is immutable.");
+    }
+
+    /// <inheritdoc />
+    IList<ReadOnlyMemory<byte>>? IExtensibleDistributedPayload.BinaryExtensionData
+    {
+        get => BinaryExtensionData;
+        set => throw new NotSupportedException($"{nameof(PeerNode)} is immutable.");
+    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PeerNode"/> struct.
     /// </summary>
     /// <param name="id">The peer identifier.</param>
     /// <param name="endpoint">The network endpoint.</param>
+    [JsonConstructor]
     public PeerNode(PeerId id, PeerEndpoint endpoint)
     {
         Id = id;

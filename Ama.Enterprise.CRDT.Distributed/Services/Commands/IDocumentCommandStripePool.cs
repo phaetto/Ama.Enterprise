@@ -60,30 +60,6 @@ public interface IDocumentCommandStripePool
     bool IsCurrentThreadProcessingTarget(IDocumentCommandTarget target);
 
     /// <summary>
-    /// Marks or restores the <see cref="StripeExecutionFrame.IsInsideObserverCallback"/> flag on the current asynchronous execution frame.
-    /// </summary>
-    /// <param name="isInsideObserverCallback">The new observer callback flag state to apply.</param>
-    /// <param name="previousState">When this method returns, contains the previous observer callback flag state if an execution frame was active.</param>
-    /// <returns><see langword="true"/> if an execution frame was active or updated; otherwise, <see langword="false"/>.</returns>
-    /// <example>
-    /// <code>
-    /// var updated = stripePool.TrySetObserverCallbackState(true, out var previous);
-    /// try
-    /// {
-    ///     await observer.OnStateChangedAsync(state);
-    /// }
-    /// finally
-    /// {
-    ///     if (updated)
-    ///     {
-    ///         stripePool.TrySetObserverCallbackState(previous, out _);
-    ///     }
-    /// }
-    /// </code>
-    /// </example>
-    bool TrySetObserverCallbackState(bool isInsideObserverCallback, out bool previousState);
-
-    /// <summary>
     /// Enters a tracked observer callback execution scope that sets <see cref="StripeExecutionFrame.IsInsideObserverCallback"/> to <see langword="true"/>
     /// for the duration of the observer notification and forbids synchronous acknowledged command re-entry.
     /// </summary>

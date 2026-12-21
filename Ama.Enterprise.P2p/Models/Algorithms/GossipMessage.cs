@@ -139,27 +139,29 @@ public sealed record GossipMessage : IMeshMessage, IEquatable<GossipMessage>
     public override int GetHashCode()
     {
         var hash = new HashCode();
-        hash.Add(MeshId);
-        hash.Add(ProtocolVersion);
+        hash.Add(MeshId, StringComparer.Ordinal);
+        hash.Add(ProtocolVersion, StringComparer.Ordinal);
         hash.Add(MessageId);
         hash.Add(SenderId);
         hash.Add(TimeToLive);
         hash.Add(MessageType);
-        
+
         if (DigestIds is not null)
         {
             hash.Add(DigestIds.Length);
+            foreach (var digestId in DigestIds)
+            {
+                hash.Add(digestId);
+            }
         }
-        
+
         var span = Payload.Span;
+        hash.Add(span.Length);
         if (!span.IsEmpty)
         {
-            hash.Add(span.Length);
-            hash.Add(span[0]);
-            hash.Add(span[span.Length / 2]);
-            hash.Add(span[span.Length - 1]);
+            hash.AddBytes(span);
         }
-        
+
         return hash.ToHashCode();
     }
 }

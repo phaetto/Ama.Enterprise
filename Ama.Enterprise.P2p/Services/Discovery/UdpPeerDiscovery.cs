@@ -23,14 +23,19 @@ using Microsoft.Extensions.Options;
 public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
 {
     private readonly string meshId;
+    private readonly KeyValuePair<string, object?> meshTag;
     private readonly IOptionsMonitor<UdpDiscoveryOptions> discoveryOptionsMonitor;
     private readonly IPeerHandshakeCoordinator handshakeCoordinator;
     private readonly ILogger<UdpPeerDiscovery> logger;
     private readonly ICrdtSerializer serializer;
+    private readonly ConcurrentDictionary<HandshakeAddress, byte> inFlightReverseHandshakes = new();
+    private readonly ConcurrentDictionary<long, Task> activeReverseHandshakeTasks = new();
 
     private UdpClient? listener;
+    private SemaphoreSlim? reverseHandshakeConcurrencyGate;
     private CancellationTokenSource? backgroundTaskCancellationSource;
     private Task? listenTask;
+    private long nextReverseHandshakeTaskId;
     private bool isDisposed;
 
     private readonly Meter meter;
@@ -61,6 +66,7 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
         }
 
         this.meshId = CrdtStringPool.Shared.GetOrAdd(meshId);
+        this.meshTag = new KeyValuePair<string, object?>("mesh_id", this.meshId);
         this.discoveryOptionsMonitor = discoveryOptionsMonitor ?? throw new ArgumentNullException(nameof(discoveryOptionsMonitor));
         this.handshakeCoordinator = handshakeCoordinator ?? throw new ArgumentNullException(nameof(handshakeCoordinator));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -81,6 +87,10 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
         ObjectDisposedException.ThrowIf(isDisposed, this);
 
         var options = discoveryOptionsMonitor.Get(meshId);
+        var maxReverseConcurrency = Math.Max(1, options.MaxConcurrentReverseHandshakes);
+
+        inFlightReverseHandshakes.Clear();
+        reverseHandshakeConcurrencyGate = new SemaphoreSlim(maxReverseConcurrency, maxReverseConcurrency);
         backgroundTaskCancellationSource = new CancellationTokenSource();
 
         var multicastAddress = IPAddress.Parse(options.MulticastAddress);
@@ -93,7 +103,7 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
         listener.Client.Bind(localIpEndpoint);
         listener.JoinMulticastGroup(multicastAddress);
 
-        listenTask = ListenLoopAsync(backgroundTaskCancellationSource.Token);
+        listenTask = ListenLoopAsync(listener, reverseHandshakeConcurrencyGate, backgroundTaskCancellationSource.Token);
 
         logger.LogInformation(
             "[{MeshId}] UDP Peer Discovery started passive listening on multicast group {Address}:{Port}.",
@@ -107,25 +117,40 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
     /// <inheritdoc />
     public async Task StopListeningAsync(CancellationToken cancellationToken)
     {
-        if (backgroundTaskCancellationSource is null)
+        var cts = Interlocked.Exchange(ref backgroundTaskCancellationSource, null);
+        if (cts is null)
         {
             return;
         }
 
-        await backgroundTaskCancellationSource.CancelAsync().ConfigureAwait(false);
+        await cts.CancelAsync().ConfigureAwait(false);
+        cts.Dispose();
 
-        if (listenTask is not null)
+        var udpListener = Interlocked.Exchange(ref listener, null);
+        udpListener?.Close();
+
+        var task = Interlocked.Exchange(ref listenTask, null);
+        if (task is not null)
         {
             try
             {
-                await listenTask.ConfigureAwait(false);
+                await task.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
             }
         }
 
-        listener?.Close();
+        if (!activeReverseHandshakeTasks.IsEmpty)
+        {
+            try
+            {
+                await Task.WhenAll(activeReverseHandshakeTasks.Values).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
     }
 
     /// <inheritdoc />
@@ -133,9 +158,7 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
     {
         ObjectDisposedException.ThrowIf(isDisposed, this);
 
-        var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
         var options = discoveryOptionsMonitor.Get(meshId);
-        var discoveredPeers = new ConcurrentBag<PeerNode>();
 
         var targetAddress = IPAddress.Parse(options.MulticastAddress);
         var addressFamily = targetAddress.AddressFamily;
@@ -154,14 +177,13 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
         var requestBytes = serializer.SerializeToBytes(discoveryPayload);
         var targetEndpoint = new IPEndPoint(targetAddress, options.MulticastPort);
 
-        await client.SendAsync(requestBytes, requestBytes.Length, targetEndpoint).ConfigureAwait(false);
-        multicastsSentCounter.Add(1, tags);
+        await client.SendAsync(requestBytes, targetEndpoint, cancellationToken).ConfigureAwait(false);
+        multicastsSentCounter.Add(1, meshTag);
 
         using var receiveTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         receiveTimeoutCts.CancelAfter(options.DiscoveryTimeout);
 
         var seenAddresses = new HashSet<HandshakeAddress>();
-        var handshakeTasks = new List<Task>();
 
         try
         {
@@ -189,10 +211,7 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
                         continue;
                     }
 
-                    if (seenAddresses.Add(resolvedAddress))
-                    {
-                        handshakeTasks.Add(PerformHandshakeAsync(resolvedAddress, options.DiscoveryTimeout, discoveredPeers, cancellationToken));
-                    }
+                    seenAddresses.Add(resolvedAddress);
                 }
                 catch (Exception ex)
                 {
@@ -200,22 +219,28 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
         }
 
-        if (handshakeTasks.Count > 0)
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (seenAddresses.Count == 0)
         {
-            try
-            {
-                await Task.WhenAll(handshakeTasks).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-            }
+            return Array.Empty<PeerNode>();
         }
 
-        peersFoundCounter.Add(discoveredPeers.Count, tags);
+        var maxConcurrency = Math.Max(1, options.MaxConcurrentReverseHandshakes);
+        var discoveredPeers = await handshakeCoordinator
+            .HandshakeBatchAsync(
+                seenAddresses,
+                options.DiscoveryTimeout,
+                registerPeer: false,
+                maxConcurrency: maxConcurrency,
+                cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
+        peersFoundCounter.Add(discoveredPeers.Count, meshTag);
         return discoveredPeers;
     }
 
@@ -227,27 +252,36 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
             return;
         }
 
-        backgroundTaskCancellationSource?.Cancel();
-        backgroundTaskCancellationSource?.Dispose();
-        listener?.Dispose();
+        var cts = Interlocked.Exchange(ref backgroundTaskCancellationSource, null);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            cts.Dispose();
+        }
+
+        Interlocked.Exchange(ref listenTask, null);
+
+        var udpListener = Interlocked.Exchange(ref listener, null);
+        udpListener?.Dispose();
+
         meter.Dispose();
         isDisposed = true;
     }
 
-    private async Task ListenLoopAsync(CancellationToken token)
+    private async Task ListenLoopAsync(UdpClient multicastListener, SemaphoreSlim concurrencyGate, CancellationToken token)
     {
-        if (listener is null)
-        {
-            return;
-        }
-
-        var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
-
         try
         {
             while (!token.IsCancellationRequested)
             {
-                var result = await listener.ReceiveAsync(token).ConfigureAwait(false);
+                var result = await multicastListener.ReceiveAsync(token).ConfigureAwait(false);
 
                 try
                 {
@@ -258,7 +292,7 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
                         continue;
                     }
 
-                    multicastsReceivedCounter.Add(1, tags);
+                    multicastsReceivedCounter.Add(1, meshTag);
 
                     var localHandshakeAddress = handshakeCoordinator.LocalHandshakeAddress;
                     var pong = new UdpDiscoveryMessage
@@ -268,7 +302,7 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
                     };
 
                     var responseBytes = serializer.SerializeToBytes(pong);
-                    await listener.SendAsync(responseBytes, responseBytes.Length, result.RemoteEndPoint).ConfigureAwait(false);
+                    await multicastListener.SendAsync(responseBytes, result.RemoteEndPoint, token).ConfigureAwait(false);
 
                     if (!HandshakeAddress.TryParse(ping.HandshakeAddress, out var advertisedPingAddress))
                     {
@@ -281,26 +315,33 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
                         continue;
                     }
 
-                    _ = Task.Run(async () =>
+                    if (!inFlightReverseHandshakes.TryAdd(resolvedPingAddress, 0))
                     {
-                        try
-                        {
-                            var options = discoveryOptionsMonitor.Get(meshId);
-                            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                            timeoutCts.CancelAfter(options.DiscoveryTimeout);
+                        logger.LogTrace("[{MeshId}] Skipping duplicate in-flight reverse handshake for {TargetAddress}.", meshId, resolvedPingAddress);
+                        continue;
+                    }
 
-                            await handshakeCoordinator
-                                .HandshakeAsync(resolvedPingAddress, registerPeer: true, timeoutCts.Token)
-                                .ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                        }
-                        catch (Exception ex)
-                        {
-                            logger.LogTrace(ex, "[{MeshId}] Failed to process active reverse handshake for {TargetAddress}.", meshId, resolvedPingAddress);
-                        }
-                    }, token);
+                    if (!concurrencyGate.Wait(0))
+                    {
+                        inFlightReverseHandshakes.TryRemove(resolvedPingAddress, out _);
+                        logger.LogDebug("[{MeshId}] Throttling reverse handshake for {TargetAddress} because max concurrency was reached.", meshId, resolvedPingAddress);
+                        continue;
+                    }
+
+                    var taskId = Interlocked.Increment(ref nextReverseHandshakeTaskId);
+                    var reverseTask = Task.Run(
+                        () => ExecuteReverseHandshakeAsync(resolvedPingAddress, concurrencyGate, taskId, token),
+                        CancellationToken.None);
+
+                    activeReverseHandshakeTasks[taskId] = reverseTask;
+                    if (reverseTask.IsCompleted)
+                    {
+                        activeReverseHandshakeTasks.TryRemove(taskId, out _);
+                    }
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    break;
                 }
                 catch (Exception ex)
                 {
@@ -311,38 +352,48 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
         catch (OperationCanceledException)
         {
         }
+        catch (ObjectDisposedException)
+        {
+        }
         catch (SocketException ex)
         {
             logger.LogDebug(ex, "[{MeshId}] UDP multicast listener socket exception.", meshId);
         }
     }
 
-    private async Task PerformHandshakeAsync(
+    private async Task ExecuteReverseHandshakeAsync(
         HandshakeAddress targetAddress,
-        TimeSpan timeout,
-        ConcurrentBag<PeerNode> discoveredPeers,
-        CancellationToken cancellationToken)
+        SemaphoreSlim concurrencyGate,
+        long taskId,
+        CancellationToken token)
     {
         try
         {
-            using var handshakeTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            handshakeTimeoutCts.CancelAfter(timeout);
-
-            var discoveredPeer = await handshakeCoordinator
-                .HandshakeAsync(targetAddress, registerPeer: false, handshakeTimeoutCts.Token)
-                .ConfigureAwait(false);
-
-            if (discoveredPeer.HasValue)
+            if (token.IsCancellationRequested)
             {
-                discoveredPeers.Add(discoveredPeer.Value);
+                return;
             }
+
+            var options = discoveryOptionsMonitor.Get(meshId);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeoutCts.CancelAfter(options.DiscoveryTimeout);
+
+            await handshakeCoordinator
+                .HandshakeAsync(targetAddress, registerPeer: true, timeoutCts.Token)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
         }
         catch (Exception ex)
         {
-            logger.LogTrace(ex, "[{MeshId}] UDP discovery handshake failed for {TargetAddress}.", meshId, targetAddress);
+            logger.LogTrace(ex, "[{MeshId}] Failed to process active reverse handshake for {TargetAddress}.", meshId, targetAddress);
+        }
+        finally
+        {
+            inFlightReverseHandshakes.TryRemove(targetAddress, out _);
+            activeReverseHandshakeTasks.TryRemove(taskId, out _);
+            concurrencyGate.Release();
         }
     }
 
@@ -362,15 +413,17 @@ public sealed class UdpPeerDiscovery : IPeerDiscovery, IDisposable
             return true;
         }
 
-        if (advertisedAddress.Equals(localAddress))
+        if (advertisedAddress.Equals(localAddress) && LocalNetworkAddressCache.IsLocalAddress(observedRemoteIp))
         {
-            var normalizedIp = observedRemoteIp.IsIPv4MappedToIPv6
-                ? observedRemoteIp.MapToIPv4()
-                : observedRemoteIp;
+            return true;
+        }
 
-            return IPAddress.IsLoopback(normalizedIp) ||
-                   normalizedIp.Equals(IPAddress.Any) ||
-                   normalizedIp.Equals(IPAddress.IPv6Any);
+        if (resolvedAddress.TryGetHostAndPort(out var resolvedHost, out _) &&
+            IPAddress.TryParse(resolvedHost, out var resolvedIp) &&
+            LocalNetworkAddressCache.IsLocalAddress(resolvedIp) &&
+            localAddress.WithFallbackHost(resolvedIp).Equals(resolvedAddress))
+        {
+            return true;
         }
 
         return false;

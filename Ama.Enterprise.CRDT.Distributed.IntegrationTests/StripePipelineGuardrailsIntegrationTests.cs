@@ -319,16 +319,22 @@ public sealed class StripePipelineGuardrailsIntegrationTests
     }
 
     [IntegrationFact]
-    public async Task ExecutionLineage_TrySetObserverCallbackState_PropagatesObserverFlagIntoSpawnedChildLineageAndRestoresState()
+    public async Task ExecutionLineage_EnterObserverCallbackScope_PropagatesObserverFlagIntoSpawnedChildLineageAndRestoresState()
     {
         // Arrange
         await using var sp = BuildNode();
         var stripePool = sp.GetRequiredService<IDocumentCommandStripePool>();
         var distinctPair = FindDistinctStripeShards(DefaultReplicaId, stripePool.StripeCount);
 
-        // Outside any stripe worker, TrySetObserverCallbackState returns false
-        stripePool.TrySetObserverCallbackState(true, out var outsidePrev).ShouldBeFalse();
-        outsidePrev.ShouldBeFalse();
+        // Outside any stripe worker, EnterObserverCallbackScope sets a non-stripe observer frame and restores null on dispose
+        using (var outsideScope = stripePool.EnterObserverCallbackScope())
+        {
+            stripePool.CurrentExecutionFrame.ShouldNotBeNull();
+            stripePool.CurrentExecutionFrame!.Value.StripeIndex.ShouldBe(-1);
+            stripePool.CurrentExecutionFrame.Value.IsInsideObserverCallback.ShouldBeTrue();
+        }
+
+        stripePool.CurrentExecutionFrame.ShouldBeNull();
 
         var childFrameTcs = new TaskCompletionSource<StripeExecutionFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
         var childTarget = new ProbeCommandTarget(
@@ -345,18 +351,16 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         bool frameDuringObserver = false;
         bool frameAfterRestore = true;
 
-        var parentTarget = new ProbeCommandTarget(
+        ProbeCommandTarget? parentTarget = null;
+        parentTarget = new ProbeCommandTarget(
             DefaultReplicaId,
             "observer-parent-doc",
             distinctPair.ShardA,
             _ =>
             {
                 frameBeforeToggle = stripePool.CurrentExecutionFrame!.Value.IsInsideObserverCallback;
-                var updated = stripePool.TrySetObserverCallbackState(true, out var prev);
-                updated.ShouldBeTrue();
-                prev.ShouldBeFalse();
 
-                try
+                using (stripePool.EnterObserverCallbackScope(parentTarget))
                 {
                     frameDuringObserver = stripePool.CurrentExecutionFrame!.Value.IsInsideObserverCallback;
 
@@ -364,10 +368,6 @@ public sealed class StripePipelineGuardrailsIntegrationTests
                     childCmd.Target = childTarget;
                     childCmd.Type = DocumentCommandType.ApplyRemoteIntent;
                     stripePool.TryEnqueueFireAndForget(childCmd).ShouldBeTrue();
-                }
-                finally
-                {
-                    stripePool.TrySetObserverCallbackState(prev, out var not_used).ShouldBeTrue();
                 }
 
                 frameAfterRestore = stripePool.CurrentExecutionFrame!.Value.IsInsideObserverCallback;
@@ -725,21 +725,15 @@ public sealed class StripePipelineGuardrailsIntegrationTests
                 await stripePool.FlushScopeAsync(DefaultReplicaId, CancellationToken.None);
             });
 
-        var observerFlushTarget = new ProbeCommandTarget(
+        ProbeCommandTarget? observerFlushTarget = null;
+        observerFlushTarget = new ProbeCommandTarget(
             DefaultReplicaId,
             "flush-from-observer-doc",
             distinctPair.ShardB,
             async _ =>
             {
-                stripePool.TrySetObserverCallbackState(true, out var prev);
-                try
-                {
-                    await stripePool.FlushScopeAsync(DefaultReplicaId, CancellationToken.None);
-                }
-                finally
-                {
-                    stripePool.TrySetObserverCallbackState(prev, out var not_used);
-                }
+                using var observerScope = stripePool.EnterObserverCallbackScope(observerFlushTarget);
+                await stripePool.FlushScopeAsync(DefaultReplicaId, CancellationToken.None);
             });
 
         // Act & Assert 1 - Direct FlushScopeAsync inside a stripe worker fails fast
@@ -2423,6 +2417,316 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         validExternalInitTarget.CompleteInitialization();
 
         await externalInitRanCommandTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [IntegrationFact]
+    public void PooledDocumentCommand_SpawnLineageInfo_RemainsNullOnRootCommands_PopulatesOnNestedSpawns_AndResetsCleanly()
+    {
+        // Arrange
+        var cmd = new PooledDocumentCommand();
+        cmd.SpawnDepth.ShouldBe(0);
+        cmd.SpawnLineage.ShouldBeNull();
+        cmd.GetEffectiveParentLineage().ShouldBeNull();
+
+        var depth0Frame = new StripeExecutionFrame(
+            StripeIndex: 2,
+            SpawnDepth: 0,
+            CommandType: DocumentCommandType.ApplyRemoteIntent,
+            TargetDocumentId: "doc-parent-1",
+            TargetShardId: "shard-1",
+            IsInsideObserverCallback: true,
+            ScopeReplicaId: DefaultReplicaId);
+
+        // Act 1 - Depth 1 spawn records SpawnLineageInfo without eagerly allocating multi-hop CommandLineage
+        cmd.RecordSpawnParent(depth0Frame, nextSpawnDepth: 1);
+
+        // Assert 1
+        cmd.SpawnDepth.ShouldBe(1);
+        cmd.SpawnLineage.ShouldNotBeNull();
+        var depth1Lineage = cmd.SpawnLineage!.Value;
+        depth1Lineage.ParentStripeIndex.ShouldBe(2);
+        depth1Lineage.ParentCommandType.ShouldBe(DocumentCommandType.ApplyRemoteIntent);
+        depth1Lineage.ParentDocumentId.ShouldBe("doc-parent-1");
+        depth1Lineage.ParentShardId.ShouldBe("shard-1");
+        depth1Lineage.ParentScopeReplicaId.ShouldBe(DefaultReplicaId);
+        depth1Lineage.ParentWasInsideObserverCallback.ShouldBeTrue();
+        depth1Lineage.CommandLineage.ShouldBeNull();
+        cmd.GetEffectiveParentLineage().ShouldNotBeNull();
+        cmd.GetEffectiveParentLineage()!.ShouldContain("Doc='doc-parent-1'");
+        cmd.GetEffectiveParentLineage()!.ShouldContain("Observer=True");
+
+        var matchingLineage = SpawnLineageInfo.FromParentFrame(depth0Frame, nextSpawnDepth: 1);
+        depth1Lineage.ShouldBe(matchingLineage);
+        depth1Lineage.GetHashCode().ShouldBe(matchingLineage.GetHashCode());
+
+        // Act 2 - Depth 2 spawn captures full multi-hop CommandLineage chain
+        var depth1Frame = new StripeExecutionFrame(
+            StripeIndex: 5,
+            SpawnDepth: 1,
+            CommandType: DocumentCommandType.ApplyRemotePatch,
+            TargetDocumentId: "doc-parent-2",
+            TargetShardId: "shard-2",
+            IsInsideObserverCallback: false,
+            ScopeReplicaId: DefaultReplicaId,
+            ParentLineage: cmd.GetEffectiveParentLineage());
+
+        cmd.RecordSpawnParent(depth1Frame, nextSpawnDepth: 2);
+        cmd.SpawnDepth.ShouldBe(2);
+        cmd.SpawnLineage.ShouldNotBeNull();
+        cmd.SpawnLineage!.Value.CommandLineage.ShouldNotBeNull();
+        cmd.SpawnLineage.Value.CommandLineage!.ShouldContain(" -> ");
+
+        // Act 3 - Reset returns SpawnLineage to null
+        cmd.PrepareExecution();
+        cmd.CancelBeforeEnqueue();
+        cmd.TryReleaseAndReset().ShouldBeTrue();
+
+        cmd.SpawnDepth.ShouldBe(0);
+        cmd.SpawnLineage.ShouldBeNull();
+        cmd.GetEffectiveParentLineage().ShouldBeNull();
+    }
+
+    [IntegrationFact]
+    public void DistributedCrdtModels_StructuralEqualityAndHashCode_CompareDeepPayloadsOperationsAndOptions()
+    {
+        // 1. DistributedCrdtOptions deep equality
+        var optionsA = new DistributedCrdtOptions
+        {
+            WalDirectoryPath = "/tmp/wal-a",
+            ShutdownPosixSignals = new List<string> { "SIGTERM", "SIGINT" }
+        };
+        var optionsB = new DistributedCrdtOptions
+        {
+            WalDirectoryPath = "/tmp/wal-a",
+            ShutdownPosixSignals = new[] { "SIGTERM", "SIGINT" }
+        };
+
+        optionsA.Equals(optionsB).ShouldBeTrue();
+        optionsA.Equals((object)optionsB).ShouldBeTrue();
+        optionsA.GetHashCode().ShouldBe(optionsB.GetHashCode());
+
+        optionsB.ShutdownPosixSignals = new List<string> { "SIGINT", "SIGTERM" };
+        optionsA.Equals(optionsB).ShouldBeFalse();
+
+        optionsB.ShutdownPosixSignals = new List<string> { "SIGTERM", "SIGINT" };
+        optionsB.StripeWatchdogStallThresholdMilliseconds = 7_500;
+        optionsA.Equals(optionsB).ShouldBeFalse();
+        optionsA.Equals(null).ShouldBeFalse();
+
+        // 2. CrdtMessageWrapper deep byte[] Payload SequenceEqual equality
+        var payloadA = new byte[] { 10, 20, 30, 40 };
+        var payloadB = new byte[] { 10, 20, 30, 40 };
+        var payloadDiff = new byte[] { 10, 20, 99, 40 };
+
+        var wrapperA = new CrdtMessageWrapper("doc-1", "CrdtPatch", payloadA, "replica-1", "alias-a", "scope-1");
+        var wrapperB = new CrdtMessageWrapper("doc-1", "CrdtPatch", payloadB, "replica-1", "alias-a", "scope-1");
+        var wrapperDiff = new CrdtMessageWrapper("doc-1", "CrdtPatch", payloadDiff, "replica-1", "alias-a", "scope-1");
+        var wrapperNullPayload = new CrdtMessageWrapper("doc-1", "CrdtPatch", null, "replica-1", "alias-a", "scope-1");
+
+        ReferenceEquals(payloadA, payloadB).ShouldBeFalse();
+        wrapperA.ShouldBe(wrapperB);
+        wrapperA.GetHashCode().ShouldBe(wrapperB.GetHashCode());
+        wrapperA.ShouldNotBe(wrapperDiff);
+        wrapperA.ShouldNotBe(wrapperNullPayload);
+
+        // 3. CrdtPatchMessage deep CrdtPatch Operations sequence equality across distinct collection types
+        var op1 = new CrdtOperation(
+            Guid.Parse("11111111-1111-1111-1111-111111111111"),
+            "replica-1",
+            "$.Entries",
+            OperationType.Upsert,
+            "val-1",
+            new CrdtTimestamp(100L),
+            1L,
+            ShardId: "shard-1");
+
+        var op2 = op1 with
+        {
+            Id = Guid.Parse("22222222-2222-2222-2222-222222222222"),
+            Clock = 2L
+        };
+
+        var patchMsgList = new CrdtPatchMessage("replica-1", new CrdtPatch(new List<CrdtOperation> { op1, op2 }));
+        var patchMsgArray = new CrdtPatchMessage("replica-1", new CrdtPatch(new[] { op1, op2 }));
+        var patchMsgDiffOrder = new CrdtPatchMessage("replica-1", new CrdtPatch(new[] { op2, op1 }));
+        var patchMsgDefault = new CrdtPatchMessage("replica-1", default);
+
+        patchMsgList.ShouldBe(patchMsgArray);
+        patchMsgList.GetHashCode().ShouldBe(patchMsgArray.GetHashCode());
+        patchMsgList.ShouldNotBe(patchMsgDiffOrder);
+        patchMsgList.ShouldNotBe(patchMsgDefault);
+    }
+
+    [IntegrationFact]
+    public async Task ShardVersionVectorManagerAndHandoffRegistry_UseDedicatedPrivateLock_NeverLockingOnSharedMapOrDvvInstances()
+    {
+        // Arrange
+        await using var sp = BuildNode();
+        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(DefaultReplicaId);
+        var replicaContext = scope.ServiceProvider.GetRequiredService<Ama.CRDT.Services.ReplicaContext>();
+        var versionVectorManager = scope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
+        var handoffRegistry = scope.ServiceProvider.GetRequiredService<IDemotedShardHandoffRegistry>();
+
+        versionVectorManager.SyncRoot.ShouldBeOfType<Lock>();
+        ReferenceEquals(versionVectorManager.SyncRoot, (object)replicaContext.ShardVersionVectors).ShouldBeFalse();
+
+        versionVectorManager.EnsureShardRegistered("shard-lock-test");
+        var storedDvv = replicaContext.ShardVersionVectors["shard-lock-test"];
+
+        var incomingDvv = new DottedVersionVector();
+        incomingDvv.Add("remote-replica-1", 1L);
+        incomingDvv.Add("evicted-replica", 1L);
+        var incomingMap = new ShardVersionVectorMap { ["shard-lock-test"] = incomingDvv };
+
+        var batchDvvA = new DottedVersionVector();
+        batchDvvA.Add("remote-replica-1", 2L);
+        var batchDvvB = new DottedVersionVector();
+        batchDvvB.Add("remote-replica-1", 3L);
+        var batchMapA = new ShardVersionVectorMap { ["shard-lock-batch"] = batchDvvA };
+        var batchMapB = new ShardVersionVectorMap { ["shard-lock-batch"] = batchDvvB };
+        string[] batchDocs = ["doc-a", "doc-b"];
+
+        // Act - Hold Monitor locks on externally accessible ShardVersionVectors and DottedVersionVector instances on this thread,
+        // and execute manager + handoff operations on a separate thread to prove they never lock on those shared mutable objects.
+        Monitor.Enter(replicaContext.ShardVersionVectors);
+        Monitor.Enter(storedDvv);
+        Monitor.Enter(incomingDvv);
+        Monitor.Enter(batchDvvA);
+        Monitor.Enter(batchDvvB);
+        try
+        {
+            await Task.Run(() =>
+            {
+                versionVectorManager.MergeShardState("shard-lock-test", incomingMap);
+                versionVectorManager.RecordDocumentSnapshotMerge("shard-lock-batch", "doc-a", batchMapA, batchDocs);
+                versionVectorManager.RecordDocumentSnapshotMerge("shard-lock-batch", "doc-b", batchMapB, batchDocs);
+                _ = versionVectorManager.GetShardSnapshot("shard-lock-test");
+                _ = versionVectorManager.GetFullSnapshot();
+                versionVectorManager.EvictReplicas(["evicted-replica"]);
+
+                handoffRegistry.RecordDemotedShard("shard-demoted", incomingDvv, ["barrier-doc:doc-1"]);
+                _ = handoffRegistry.GetAvailableHandoffStateSnapshot();
+            }).WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        finally
+        {
+            Monitor.Exit(batchDvvB);
+            Monitor.Exit(batchDvvA);
+            Monitor.Exit(incomingDvv);
+            Monitor.Exit(storedDvv);
+            Monitor.Exit(replicaContext.ShardVersionVectors);
+        }
+
+        // Assert
+        var fullSnapshot = versionVectorManager.GetFullSnapshot();
+        fullSnapshot.ShouldContainKey("shard-lock-test");
+        fullSnapshot["shard-lock-test"].Versions.ShouldContainKeyAndValue("remote-replica-1", 1L);
+        fullSnapshot["shard-lock-test"].Versions.ShouldNotContainKey("evicted-replica");
+
+        fullSnapshot.ShouldContainKey("shard-lock-batch");
+        fullSnapshot["shard-lock-batch"].Versions.ShouldContainKeyAndValue("remote-replica-1", 2L);
+
+        handoffRegistry.TryGetHandoffShard("shard-demoted", out var handoffEntry).ShouldBeTrue();
+        handoffEntry.FinalDvv.Versions.ShouldContainKeyAndValue("remote-replica-1", 1L);
+    }
+
+    [IntegrationFact]
+    public void ExtractedStripeComponents_PriorityFairnessExecutionGuardAndWatchdogMonitor_EnforceFairnessLineageAndDiagnostics()
+    {
+        // 1. PriorityStripeQueue: verify Low-lane starvation prevention after 32 Normal commands while keeping FlushBarrier strictly ordered last
+        using var queue = new PriorityStripeQueue(capacity: 64);
+
+        var lowCompactCmd = new PooledDocumentCommand
+        {
+            Type = DocumentCommandType.CompactMetadata,
+            DocumentId = "low-compact-doc"
+        };
+        queue.TryWrite(lowCompactCmd, bypassCapacity: false).ShouldBeTrue();
+
+        var flushBarrierCmd = new PooledDocumentCommand
+        {
+            Type = DocumentCommandType.FlushBarrier,
+            PriorityOverride = CrdtCommandPriority.Low
+        };
+        queue.TryWrite(flushBarrierCmd, bypassCapacity: true).ShouldBeTrue();
+
+        for (int i = 0; i < 40; i++)
+        {
+            var normalCmd = new PooledDocumentCommand
+            {
+                Type = DocumentCommandType.ApplyPatch,
+                DocumentId = $"normal-doc-{i}"
+            };
+            queue.TryWrite(normalCmd, bypassCapacity: false).ShouldBeTrue();
+        }
+
+        queue.Count.ShouldBe(42);
+        queue.NormalCount.ShouldBe(40);
+        queue.LowCount.ShouldBe(2);
+
+        var dequeuedOrder = new List<DocumentCommandType>(42);
+        var consecutiveHighOrNormal = 0;
+        while (queue.TryDequeueNext(ref consecutiveHighOrNormal, out var dequeued))
+        {
+            dequeuedOrder.Add(dequeued.Type);
+        }
+
+        dequeuedOrder.Count.ShouldBe(42);
+        dequeuedOrder[32].ShouldBe(DocumentCommandType.CompactMetadata);
+        dequeuedOrder[41].ShouldBe(DocumentCommandType.FlushBarrier);
+
+        // 2. StripeExecutionGuard & StripeWatchdogMonitor: verify frame scoping, cross-stripe guard, and active/idle dump formatting
+        using var loggerFactory = LoggerFactory.Create(_ => { });
+        var logger = loggerFactory.CreateLogger<DocumentCommandStripePool>();
+        var guard = new StripeExecutionGuard(
+            stripeCount: 4,
+            throwOnCrossStripeSynchronousWait: true,
+            maxCommandSpawnDepth: 4,
+            throwOnMaxCommandSpawnDepthExceeded: true,
+            logger);
+
+        guard.CurrentExecutionFrame.ShouldBeNull();
+        guard.IsCurrentThreadStripeProcessor.ShouldBeFalse();
+
+        var target = new ProbeCommandTarget(DefaultReplicaId, "component-doc", "shard-0", _ => Task.CompletedTask);
+        var activeCmd = new PooledDocumentCommand
+        {
+            Target = target,
+            Type = DocumentCommandType.ApplyRemoteIntent
+        };
+
+        using var monitor = new StripeWatchdogMonitor(
+            [queue],
+            () => 1,
+            enableWatchdog: false,
+            stallThresholdMilliseconds: 5_000,
+            logger);
+
+        using (guard.EnterExecutionScope(new StripeExecutionFrame(
+            StripeIndex: 0,
+            SpawnDepth: 0,
+            CommandType: DocumentCommandType.ApplyRemoteIntent,
+            TargetDocumentId: target.DocumentId,
+            TargetShardId: target.ShardId,
+            IsInsideObserverCallback: false,
+            ScopeReplicaId: target.ScopeReplicaId)))
+        {
+            guard.IsCurrentThreadStripeProcessor.ShouldBeTrue();
+            guard.CurrentStripeIndex.ShouldBe(0);
+
+            Should.Throw<InvalidOperationException>(() =>
+                guard.ValidateSynchronousWait(guard.CurrentExecutionFrame, targetStripeIndex: 1, activeCmd, target));
+
+            monitor.RecordCommandStarted(0, activeCmd);
+            var activeDump = monitor.CaptureDiagnosticsDump();
+            activeDump.ShouldContain("Stripe 0");
+            activeDump.ShouldContain("Cmd=ApplyRemoteIntent");
+            activeDump.ShouldContain("Doc='component-doc'");
+            monitor.RecordCommandCompleted(0);
+        }
+
+        guard.CurrentExecutionFrame.ShouldBeNull();
+        monitor.CaptureDiagnosticsDump().ShouldContain("Stripe 0 [Queued=0 (H=0, N=0, L=0)]: IDLE");
     }
 
     private static ServiceProvider BuildNode(

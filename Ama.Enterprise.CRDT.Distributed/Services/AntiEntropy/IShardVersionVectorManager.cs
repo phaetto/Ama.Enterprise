@@ -11,16 +11,16 @@ using Ama.CRDT.Models;
 /// <example>
 /// <code>
 /// versionVectorManager.EnsureShardRegistered("shard-0");
-/// var snapshot = await versionVectorManager.GetShardSnapshotAsync("shard-0", cancellationToken);
+/// var snapshot = await versionVectorManager.GetShardsSnapshotAsync(["shard-0"], cancellationToken);
 /// versionVectorManager.MergeShardState("shard-0", incomingMap);
 /// </code>
 /// </example>
 public interface IShardVersionVectorManager
 {
     /// <summary>
-    /// Gets the scope-level synchronization root used to protect all reads and mutations of the replica's shard version vector map.
+    /// Gets the dedicated scope-level <see cref="Lock"/> used to synchronize all reads and mutations of the replica's shard version vector state.
     /// </summary>
-    object SyncRoot { get; }
+    Lock SyncRoot { get; }
 
     /// <summary>
     /// Gets a snapshot list of all currently tracked shard identifiers.

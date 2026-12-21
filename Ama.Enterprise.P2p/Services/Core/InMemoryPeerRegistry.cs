@@ -3,7 +3,6 @@ namespace Ama.Enterprise.P2p.Services.Core;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Ama.CRDT.Services.Pooling;
@@ -11,7 +10,7 @@ using Ama.Enterprise.P2p.Models.Core;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// Implements an in-memory thread-safe registry tracking peering topology globally across configured multiplexed networks.
+/// Implements a mesh-partitioned, lock-free-read in-memory registry tracking peer topology and reverse endpoint lookups across multiplexed networks.
 /// </summary>
 public sealed class InMemoryPeerRegistry(
     IEnumerable<IPeerTopologyObserver> topologyObservers,
@@ -22,7 +21,7 @@ public sealed class InMemoryPeerRegistry(
     private readonly ILogger<InMemoryPeerRegistry> logger = logger ?? throw new ArgumentNullException(nameof(logger));
     private readonly ICrdtStringPool stringPool = stringPool ?? CrdtStringPool.Shared;
 
-    private readonly ConcurrentDictionary<PeerRegistryKey, PeerEntry> peers = new();
+    private readonly ConcurrentDictionary<string, MeshPeerPartition> meshes = new(StringComparer.Ordinal);
     private long topologyVersion = 1;
 
     /// <inheritdoc />
@@ -41,38 +40,67 @@ public sealed class InMemoryPeerRegistry(
             throw new ArgumentException("Peer ID cannot be empty.", nameof(node));
         }
 
-        meshId = stringPool.GetOrAdd(meshId);
-        var key = new PeerRegistryKey(meshId, node.Id);
-        var entry = new PeerEntry(meshId, node, status);
-        var isNew = false;
-        PeerStatus? oldStatus = null;
+        cancellationToken.ThrowIfCancellationRequested();
 
-        peers.AddOrUpdate(
-            key,
-            _ =>
+        meshId = stringPool.GetOrAdd(meshId);
+        var partition = meshes.GetOrAdd(meshId, static _ => new MeshPeerPartition());
+        var entry = new PeerRegistryEntry(node, status);
+
+        bool isNew;
+        bool statusChanged;
+        bool endpointChanged;
+        PeerStatus oldStatus = default;
+
+        lock (partition.WriteLock)
+        {
+            if (partition.PeersById.TryGetValue(node.Id, out var existing))
+            {
+                isNew = false;
+                oldStatus = existing.Status;
+                statusChanged = oldStatus != status;
+                endpointChanged = !Equals(existing.Node.Endpoint, node.Endpoint);
+
+                if (endpointChanged && existing.Node.Endpoint is not null)
+                {
+                    partition.PeerIdsByEndpoint.TryRemove(KeyValuePair.Create(existing.Node.Endpoint, node.Id));
+                }
+            }
+            else
             {
                 isNew = true;
-                return entry;
-            },
-            (_, existing) =>
-            {
-                oldStatus = existing.Status;
-                return entry;
-            });
+                statusChanged = false;
+                endpointChanged = false;
+            }
 
-        if (isNew || (oldStatus.HasValue && oldStatus.Value != status))
-        {
-            Interlocked.Increment(ref topologyVersion);
+            partition.PeersById[node.Id] = entry;
+            if (node.Endpoint is not null)
+            {
+                partition.PeerIdsByEndpoint[node.Endpoint] = node.Id;
+            }
+
+            if (isNew || statusChanged || endpointChanged)
+            {
+                Interlocked.Increment(ref topologyVersion);
+            }
         }
 
-        if (isNew)
+        if (isNew || endpointChanged)
         {
-            logger.LogInformation("[{MeshId}] New peer joined the registry: {PeerId}", meshId, node.Id.Value);
+            if (isNew)
+            {
+                logger.LogInformation("[{MeshId}] New peer joined the registry: {PeerId}", meshId, node.Id.Value);
+            }
+            else
+            {
+                logger.LogInformation("[{MeshId}] Peer {PeerId} updated its endpoint in the registry.", meshId, node.Id.Value);
+            }
+
             await NotifyObserversAsync(observer => observer.OnPeerJoinedAsync(meshId, node, cancellationToken)).ConfigureAwait(false);
         }
-        else if (oldStatus.HasValue && oldStatus.Value != status)
+
+        if (!isNew && statusChanged)
         {
-            logger.LogInformation("[{MeshId}] Peer {PeerId} status changed from {OldStatus} to {NewStatus}", meshId, node.Id.Value, oldStatus.Value, status);
+            logger.LogInformation("[{MeshId}] Peer {PeerId} status changed from {OldStatus} to {NewStatus}", meshId, node.Id.Value, oldStatus, status);
             await NotifyObserversAsync(observer => observer.OnPeerStatusChangedAsync(meshId, node.Id, status, cancellationToken)).ConfigureAwait(false);
         }
     }
@@ -90,11 +118,32 @@ public sealed class InMemoryPeerRegistry(
             throw new ArgumentException("Peer ID cannot be empty.", nameof(peerId));
         }
 
-        meshId = stringPool.GetOrAdd(meshId);
-        var key = new PeerRegistryKey(meshId, peerId);
-        if (peers.TryRemove(key, out _))
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!meshes.TryGetValue(meshId, out var partition))
         {
-            Interlocked.Increment(ref topologyVersion);
+            return;
+        }
+
+        meshId = stringPool.GetOrAdd(meshId);
+        var removed = false;
+
+        lock (partition.WriteLock)
+        {
+            if (partition.PeersById.TryRemove(peerId, out var existing))
+            {
+                removed = true;
+                if (existing.Node.Endpoint is not null)
+                {
+                    partition.PeerIdsByEndpoint.TryRemove(KeyValuePair.Create(existing.Node.Endpoint, peerId));
+                }
+
+                Interlocked.Increment(ref topologyVersion);
+            }
+        }
+
+        if (removed)
+        {
             logger.LogInformation("[{MeshId}] Peer {PeerId} was removed from the registry.", meshId, peerId.Value);
             await NotifyObserversAsync(observer => observer.OnPeerDepartedAsync(meshId, peerId, cancellationToken)).ConfigureAwait(false);
         }
@@ -109,12 +158,17 @@ public sealed class InMemoryPeerRegistry(
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        meshId = stringPool.GetOrAdd(meshId);
-        
-        var result = peers.Values
-            .Where(entry => string.Equals(entry.MeshId, meshId, StringComparison.Ordinal))
-            .Select(entry => entry.Node)
-            .ToList();
+
+        if (!meshes.TryGetValue(meshId, out var partition) || partition.PeersById.IsEmpty)
+        {
+            return Task.FromResult<IEnumerable<PeerNode>>(Array.Empty<PeerNode>());
+        }
+
+        var result = new List<PeerNode>(partition.PeersById.Count);
+        foreach (var kvp in partition.PeersById)
+        {
+            result.Add(kvp.Value.Node);
+        }
 
         return Task.FromResult<IEnumerable<PeerNode>>(result);
     }
@@ -128,79 +182,110 @@ public sealed class InMemoryPeerRegistry(
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        meshId = stringPool.GetOrAdd(meshId);
-        
-        var result = peers.Values
-            .Where(entry => string.Equals(entry.MeshId, meshId, StringComparison.Ordinal) && entry.Status == status)
-            .Select(entry => entry.Node)
-            .ToList();
+
+        if (!meshes.TryGetValue(meshId, out var partition) || partition.PeersById.IsEmpty)
+        {
+            return Task.FromResult<IEnumerable<PeerNode>>(Array.Empty<PeerNode>());
+        }
+
+        var result = new List<PeerNode>();
+        foreach (var kvp in partition.PeersById)
+        {
+            if (kvp.Value.Status == status)
+            {
+                result.Add(kvp.Value.Node);
+            }
+        }
 
         return Task.FromResult<IEnumerable<PeerNode>>(result);
     }
 
-    /// <summary>
-    /// Atomically updates the status of an already-registered peer without resurrecting peers that have already been removed.
-    /// </summary>
-    /// <param name="meshId">The identifier of the mesh.</param>
-    /// <param name="peerId">The unique identifier of the peer.</param>
-    /// <param name="newStatus">The new status to apply.</param>
-    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
-    /// <returns><see langword="true"/> if the peer existed and its status changed; otherwise, <see langword="false"/>.</returns>
+    /// <inheritdoc />
+    public ValueTask<PeerRegistryEntry?> TryGetPeerAsync(string meshId, PeerId peerId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(meshId))
+        {
+            throw new ArgumentException("Mesh ID cannot be null or empty.", nameof(meshId));
+        }
+
+        if (peerId.Value == Guid.Empty)
+        {
+            throw new ArgumentException("Peer ID cannot be empty.", nameof(peerId));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (meshes.TryGetValue(meshId, out var partition) &&
+            partition.PeersById.TryGetValue(peerId, out var entry))
+        {
+            return ValueTask.FromResult<PeerRegistryEntry?>(entry);
+        }
+
+        return ValueTask.FromResult<PeerRegistryEntry?>(null);
+    }
+
+    /// <inheritdoc />
+    public ValueTask<PeerRegistryEntry?> TryGetPeerByEndpointAsync(string meshId, PeerEndpoint endpoint, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(meshId))
+        {
+            throw new ArgumentException("Mesh ID cannot be null or empty.", nameof(meshId));
+        }
+
+        ArgumentNullException.ThrowIfNull(endpoint);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (meshes.TryGetValue(meshId, out var partition) &&
+            partition.PeerIdsByEndpoint.TryGetValue(endpoint, out var peerId) &&
+            partition.PeersById.TryGetValue(peerId, out var entry) &&
+            Equals(entry.Node.Endpoint, endpoint))
+        {
+            return ValueTask.FromResult<PeerRegistryEntry?>(entry);
+        }
+
+        return ValueTask.FromResult<PeerRegistryEntry?>(null);
+    }
+
+    /// <inheritdoc />
     public async ValueTask<bool> TryUpdatePeerStatusAsync(string meshId, PeerId peerId, PeerStatus newStatus, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(meshId) || peerId.Value == Guid.Empty)
+        if (string.IsNullOrWhiteSpace(meshId))
+        {
+            throw new ArgumentException("Mesh ID cannot be null or empty.", nameof(meshId));
+        }
+
+        if (peerId.Value == Guid.Empty)
+        {
+            throw new ArgumentException("Peer ID cannot be empty.", nameof(peerId));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!meshes.TryGetValue(meshId, out var partition))
         {
             return false;
         }
 
         meshId = stringPool.GetOrAdd(meshId);
-        var key = new PeerRegistryKey(meshId, peerId);
+        PeerStatus oldStatus;
 
-        while (peers.TryGetValue(key, out var existing))
+        lock (partition.WriteLock)
         {
-            if (existing.Status == newStatus)
+            if (!partition.PeersById.TryGetValue(peerId, out var existing) ||
+                existing.Status == newStatus ||
+                existing.Status == PeerStatus.Dead)
             {
                 return false;
             }
 
-            if (existing.Status == PeerStatus.Dead && newStatus == PeerStatus.Suspect)
-            {
-                return false;
-            }
-
-            var updated = existing with { Status = newStatus };
-            if (peers.TryUpdate(key, updated, existing))
-            {
-                Interlocked.Increment(ref topologyVersion);
-                logger.LogInformation("[{MeshId}] Peer {PeerId} status changed from {OldStatus} to {NewStatus}", meshId, peerId.Value, existing.Status, newStatus);
-                await NotifyObserversAsync(observer => observer.OnPeerStatusChangedAsync(meshId, peerId, newStatus, cancellationToken)).ConfigureAwait(false);
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    internal async ValueTask TryRecoverSuspectPeerAsync(string meshId, PeerId peerId, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(meshId) || peerId.Value == Guid.Empty)
-        {
-            return;
-        }
-
-        var key = new PeerRegistryKey(meshId, peerId);
-        if (!peers.TryGetValue(key, out var existing) || existing.Status != PeerStatus.Suspect)
-        {
-            return;
-        }
-
-        var updated = existing with { Status = PeerStatus.Active };
-        if (peers.TryUpdate(key, updated, existing))
-        {
+            oldStatus = existing.Status;
+            partition.PeersById[peerId] = new PeerRegistryEntry(existing.Node, newStatus);
             Interlocked.Increment(ref topologyVersion);
-            logger.LogInformation("[{MeshId}] Peer {PeerId} recovered from Suspect to Active upon inbound traffic.", meshId, peerId.Value);
-            await NotifyObserversAsync(observer => observer.OnPeerStatusChangedAsync(meshId, peerId, PeerStatus.Active, cancellationToken)).ConfigureAwait(false);
         }
+
+        logger.LogInformation("[{MeshId}] Peer {PeerId} status changed from {OldStatus} to {NewStatus}", meshId, peerId.Value, oldStatus, newStatus);
+        await NotifyObserversAsync(observer => observer.OnPeerStatusChangedAsync(meshId, peerId, newStatus, cancellationToken)).ConfigureAwait(false);
+        return true;
     }
 
     private async Task NotifyObserversAsync(Func<IPeerTopologyObserver, Task> action)
@@ -218,7 +303,12 @@ public sealed class InMemoryPeerRegistry(
         }
     }
 
-    private readonly record struct PeerRegistryKey(string MeshId, PeerId PeerId);
+    private sealed class MeshPeerPartition
+    {
+        public Lock WriteLock { get; } = new();
 
-    private readonly record struct PeerEntry(string MeshId, PeerNode Node, PeerStatus Status);
+        public ConcurrentDictionary<PeerId, PeerRegistryEntry> PeersById { get; } = new();
+
+        public ConcurrentDictionary<PeerEndpoint, PeerId> PeerIdsByEndpoint { get; } = new();
+    }
 }

@@ -6,16 +6,31 @@ using System.Threading.Tasks;
 using Ama.Enterprise.P2p.Models.Discovery;
 
 /// <summary>
-/// Interface defining the contract for resolving DNS SRV records.
-/// Designed to abstract over third-party libraries since the underlying .NET framework lacks native SRV resolution implementations.
+/// Resolves DNS SRV records into target hostnames and ports for headless service discovery.
 /// </summary>
+/// <example>
+/// <code>
+/// public sealed class StaticSrvResolver : IDnsSrvResolver
+/// {
+///     public Task&lt;IEnumerable&lt;SrvRecordTarget&gt;&gt; ResolveSrvAsync(string hostname, CancellationToken cancellationToken)
+///     {
+///         IEnumerable&lt;SrvRecordTarget&gt; targets =
+///         [
+///             new SrvRecordTarget("node-1.mesh.local", 9001),
+///             new SrvRecordTarget("node-2.mesh.local", 9001)
+///         ];
+///         return Task.FromResult(targets);
+///     }
+/// }
+/// </code>
+/// </example>
 public interface IDnsSrvResolver
 {
     /// <summary>
-    /// Resolves the specified hostname for SRV records, returning the target hostnames and respective ports.
+    /// Queries DNS SRV records for the specified service hostname.
     /// </summary>
-    /// <param name="hostname">The DNS SRV hostname to resolve.</param>
-    /// <param name="cancellationToken">The cancellation token to observe.</param>
-    /// <returns>A collection of resolved SRV targets including target hosts and ports.</returns>
+    /// <param name="hostname">The DNS SRV hostname to resolve (for example, <c>_p2p._tcp.cluster.local</c>).</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>A task containing the resolved SRV target hosts and ports.</returns>
     Task<IEnumerable<SrvRecordTarget>> ResolveSrvAsync(string hostname, CancellationToken cancellationToken);
 }

@@ -12,16 +12,17 @@ using Ama.CRDT.Services.Versioning;
 using Ama.Enterprise.CRDT.Distributed.Extensions;
 
 /// <summary>
-/// Default implementation of <see cref="IShardVersionVectorManager"/> that synchronizes and isolates all mutations to <see cref="ReplicaContext.ShardVersionVectors"/>.
+/// Default implementation of <see cref="IShardVersionVectorManager"/> that synchronizes and isolates all mutations to <see cref="ReplicaContext.ShardVersionVectors"/>
+/// using dedicated private <see cref="Lock"/> instances.
 /// </summary>
 public sealed class ShardVersionVectorManager : IShardVersionVectorManager
 {
     private readonly ReplicaContext replicaContext;
     private readonly IVersionVectorSyncService syncService;
     private readonly ICrdtStringPool stringPool;
-    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, DottedVersionVector>> pendingDocumentSnapshots = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, int> pendingShardExpectedCounts = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, long> pendingShardLastActivityTicks = new(StringComparer.Ordinal);
+    private readonly Lock syncRoot = new();
+    private readonly Lock pendingSnapshotsLock = new();
+    private readonly Dictionary<string, PendingShardSnapshotBatch> pendingShardBatches = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, long> lastShardSnapshotMergeTicks = new(StringComparer.Ordinal);
     private long lastSnapshotMergeTicks;
 
@@ -36,19 +37,20 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
     }
 
     /// <inheritdoc />
-    public object SyncRoot => replicaContext.ShardVersionVectors;
+    public Lock SyncRoot => syncRoot;
 
     /// <inheritdoc />
     public IReadOnlyList<string> GetShardIds()
     {
-        var sourceMap = replicaContext.ShardVersionVectors;
-        lock (sourceMap)
+        lock (syncRoot)
         {
+            var sourceMap = replicaContext.ShardVersionVectors;
             var list = new List<string>(sourceMap.Count);
             foreach (var key in sourceMap.Keys)
             {
                 list.Add(stringPool.GetOrAdd(key));
             }
+
             return list;
         }
     }
@@ -62,14 +64,15 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
         }
 
         shardId = stringPool.GetOrAdd(shardId);
-        var sourceMap = replicaContext.ShardVersionVectors;
-        lock (sourceMap)
+        lock (syncRoot)
         {
+            var sourceMap = replicaContext.ShardVersionVectors;
             var map = new ShardVersionVectorMap();
             if (sourceMap.TryGetValue(shardId, out var dvv))
             {
-                map[shardId] = dvv.Clone(stringPool, lockSource: true);
+                map[shardId] = dvv.Clone(stringPool);
             }
+
             return map;
         }
     }
@@ -80,9 +83,9 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
         ArgumentNullException.ThrowIfNull(shardIds);
 
         var allowedShards = shardIds as ISet<string> ?? new HashSet<string>(shardIds, StringComparer.Ordinal);
-        var sourceMap = replicaContext.ShardVersionVectors;
-        lock (sourceMap)
+        lock (syncRoot)
         {
+            var sourceMap = replicaContext.ShardVersionVectors;
             var map = new ShardVersionVectorMap();
             foreach (var shardKvp in sourceMap)
             {
@@ -91,8 +94,9 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
                     continue;
                 }
 
-                map[stringPool.GetOrAdd(shardKvp.Key)] = shardKvp.Value.Clone(stringPool, lockSource: true);
+                map[stringPool.GetOrAdd(shardKvp.Key)] = shardKvp.Value.Clone(stringPool);
             }
+
             return map;
         }
     }
@@ -100,14 +104,15 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
     /// <inheritdoc />
     public ShardVersionVectorMap GetFullSnapshot()
     {
-        var sourceMap = replicaContext.ShardVersionVectors;
-        lock (sourceMap)
+        lock (syncRoot)
         {
+            var sourceMap = replicaContext.ShardVersionVectors;
             var map = new ShardVersionVectorMap();
             foreach (var shardKvp in sourceMap)
             {
-                map[stringPool.GetOrAdd(shardKvp.Key)] = shardKvp.Value.Clone(stringPool, lockSource: true);
+                map[stringPool.GetOrAdd(shardKvp.Key)] = shardKvp.Value.Clone(stringPool);
             }
+
             return map;
         }
     }
@@ -139,9 +144,9 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
 
         shardId = stringPool.GetOrAdd(shardId);
 
-        var sourceMap = replicaContext.ShardVersionVectors;
-        lock (sourceMap)
+        lock (syncRoot)
         {
+            var sourceMap = replicaContext.ShardVersionVectors;
             if (!sourceMap.ContainsKey(shardId))
             {
                 sourceMap[shardId] = new DottedVersionVector();
@@ -155,9 +160,9 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
         ArgumentNullException.ThrowIfNull(shardIds);
 
         var result = new HashSet<string>(StringComparer.Ordinal);
-        var sourceMap = replicaContext.ShardVersionVectors;
-        lock (sourceMap)
+        lock (syncRoot)
         {
+            var sourceMap = replicaContext.ShardVersionVectors;
             foreach (var rawShardId in shardIds)
             {
                 if (!string.IsNullOrWhiteSpace(rawShardId))
@@ -167,6 +172,7 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
                     {
                         sourceMap[shardId] = new DottedVersionVector();
                     }
+
                     result.Add(shardId);
                 }
             }
@@ -188,6 +194,7 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
         {
             throw new ArgumentException("Shard ID cannot be null or empty.", nameof(shardId));
         }
+
         ArgumentNullException.ThrowIfNull(incomingState);
 
         shardId = stringPool.GetOrAdd(shardId);
@@ -206,10 +213,12 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
         {
             throw new ArgumentException("Shard ID cannot be null or empty.", nameof(shardId));
         }
+
         if (string.IsNullOrWhiteSpace(documentId))
         {
             throw new ArgumentException("Document ID cannot be null or empty.", nameof(documentId));
         }
+
         ArgumentNullException.ThrowIfNull(incomingState);
         ArgumentNullException.ThrowIfNull(activeShardDocumentIds);
 
@@ -220,73 +229,79 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
         {
             return;
         }
+
         var nowTicks = Environment.TickCount64;
         Volatile.Write(ref lastSnapshotMergeTicks, nowTicks);
         lastShardSnapshotMergeTicks[shardId] = nowTicks;
 
         if (activeShardDocumentIds.Count <= 1)
         {
-            pendingDocumentSnapshots.TryRemove(shardId, out _);
-            pendingShardExpectedCounts.TryRemove(shardId, out _);
-            pendingShardLastActivityTicks.TryRemove(shardId, out _);
+            lock (pendingSnapshotsLock)
+            {
+                pendingShardBatches.Remove(shardId);
+            }
+
             MergeDvvIntoShard(shardId, incomingDvv);
             return;
         }
 
-        var existingExpected = pendingShardExpectedCounts.AddOrUpdate(
-            shardId,
-            activeShardDocumentIds.Count,
-            (_, prev) => Math.Max(prev, activeShardDocumentIds.Count));
-        pendingShardLastActivityTicks[shardId] = nowTicks;
-
-        var docMap = pendingDocumentSnapshots.GetOrAdd(shardId, _ => new ConcurrentDictionary<string, DottedVersionVector>(StringComparer.Ordinal));
         DottedVersionVector clonedIncoming;
-        lock (SyncRoot)
+        lock (syncRoot)
         {
-            clonedIncoming = incomingDvv.Clone(stringPool, lockSource: true);
+            clonedIncoming = incomingDvv.Clone(stringPool);
         }
 
-        docMap.AddOrUpdate(
-            documentId,
-            clonedIncoming,
-            (_, existing) =>
-            {
-                lock (existing)
-                {
-                    existing.Merge(clonedIncoming);
-                    return existing;
-                }
-            });
-
-        foreach (var activeDocId in activeShardDocumentIds)
+        List<DottedVersionVector>? completedBatchDvvs = null;
+        lock (pendingSnapshotsLock)
         {
-            if (!docMap.ContainsKey(activeDocId))
+            if (!pendingShardBatches.TryGetValue(shardId, out var batch))
             {
-                return;
+                batch = new PendingShardSnapshotBatch(activeShardDocumentIds.Count, nowTicks);
+                pendingShardBatches[shardId] = batch;
+            }
+            else
+            {
+                batch.ExpectedCount = Math.Max(batch.ExpectedCount, activeShardDocumentIds.Count);
+                batch.LastActivityTicks = nowTicks;
+            }
+
+            if (batch.DocumentVectors.TryGetValue(documentId, out var existing))
+            {
+                existing.Merge(clonedIncoming);
+            }
+            else
+            {
+                batch.DocumentVectors[documentId] = clonedIncoming;
+            }
+
+            var allActivePresent = true;
+            for (int i = 0; i < activeShardDocumentIds.Count; i++)
+            {
+                if (!batch.DocumentVectors.ContainsKey(activeShardDocumentIds[i]))
+                {
+                    allActivePresent = false;
+                    break;
+                }
+            }
+
+            if (allActivePresent && batch.DocumentVectors.Count >= batch.ExpectedCount)
+            {
+                completedBatchDvvs = new List<DottedVersionVector>(batch.DocumentVectors.Count);
+                foreach (var docDvv in batch.DocumentVectors.Values)
+                {
+                    completedBatchDvvs.Add(docDvv.Clone(stringPool));
+                }
+
+                pendingShardBatches.Remove(shardId);
             }
         }
 
-        if (docMap.Count < existingExpected)
+        if (completedBatchDvvs != null && completedBatchDvvs.Count >= activeShardDocumentIds.Count)
         {
-            return;
-        }
-
-        var dvvList = new List<DottedVersionVector>(docMap.Count);
-        foreach (var docDvv in docMap.Values)
-        {
-            dvvList.Add(docDvv.Clone(stringPool, lockSource: true));
-        }
-
-        if (dvvList.Count >= activeShardDocumentIds.Count)
-        {
-            var gmvv = CalculateSnapshotBatchMinimumVersions(dvvList, stringPool);
-            var mergedDots = IntersectSnapshotDots(dvvList, gmvv.AsReadOnly(), stringPool);
+            var gmvv = CalculateSnapshotBatchMinimumVersions(completedBatchDvvs, stringPool);
+            var mergedDots = IntersectSnapshotDots(completedBatchDvvs, gmvv.AsReadOnly(), stringPool);
             var safeFloorDvv = new DottedVersionVector(gmvv, mergedDots);
             MergeDvvIntoShard(shardId, safeFloorDvv);
-            docMap.Clear();
-            pendingDocumentSnapshots.TryRemove(shardId, out _);
-            pendingShardExpectedCounts.TryRemove(shardId, out _);
-            pendingShardLastActivityTicks.TryRemove(shardId, out _);
         }
     }
 
@@ -313,29 +328,38 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
         var isActive = lastGlobalTicks > 0 && (nowTicks - lastGlobalTicks) < windowMs;
         var totalRemaining = 0;
 
-        foreach (var kvp in pendingDocumentSnapshots)
+        lock (pendingSnapshotsLock)
         {
-            var shardId = kvp.Key;
-            var docMap = kvp.Value;
-            if (!pendingShardLastActivityTicks.TryGetValue(shardId, out var shardLastTicks) ||
-                (nowTicks - shardLastTicks) >= windowMs)
+            List<string>? staleShardIds = null;
+            foreach (var kvp in pendingShardBatches)
             {
-                // Stale incomplete batch (e.g., sender disconnected mid-stream): clean up tracking so future batches aren't blocked.
-                pendingDocumentSnapshots.TryRemove(shardId, out _);
-                pendingShardExpectedCounts.TryRemove(shardId, out _);
-                pendingShardLastActivityTicks.TryRemove(shardId, out _);
-                continue;
+                var shardId = kvp.Key;
+                var batch = kvp.Value;
+                if ((nowTicks - batch.LastActivityTicks) >= windowMs)
+                {
+                    staleShardIds ??= new List<string>();
+                    staleShardIds.Add(shardId);
+                    continue;
+                }
+
+                isActive = true;
+                var receivedCount = batch.DocumentVectors.Count;
+                if (batch.ExpectedCount > receivedCount)
+                {
+                    totalRemaining += batch.ExpectedCount - receivedCount;
+                }
+                else
+                {
+                    totalRemaining += 1;
+                }
             }
 
-            isActive = true;
-            var receivedCount = docMap.Count;
-            if (pendingShardExpectedCounts.TryGetValue(shardId, out var expectedCount) && expectedCount > receivedCount)
+            if (staleShardIds != null)
             {
-                totalRemaining += expectedCount - receivedCount;
-            }
-            else
-            {
-                totalRemaining += 1;
+                for (int i = 0; i < staleShardIds.Count; i++)
+                {
+                    pendingShardBatches.Remove(staleShardIds[i]);
+                }
             }
         }
 
@@ -359,26 +383,26 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
                        (nowTicks - lastShardTicks) < windowMs;
         var remaining = 0;
 
-        if (pendingDocumentSnapshots.TryGetValue(shardId, out var docMap))
+        lock (pendingSnapshotsLock)
         {
-            if (!pendingShardLastActivityTicks.TryGetValue(shardId, out var shardLastTicks) ||
-                (nowTicks - shardLastTicks) >= windowMs)
+            if (pendingShardBatches.TryGetValue(shardId, out var batch))
             {
-                pendingDocumentSnapshots.TryRemove(shardId, out _);
-                pendingShardExpectedCounts.TryRemove(shardId, out _);
-                pendingShardLastActivityTicks.TryRemove(shardId, out _);
-            }
-            else
-            {
-                isActive = true;
-                var receivedCount = docMap.Count;
-                if (pendingShardExpectedCounts.TryGetValue(shardId, out var expectedCount) && expectedCount > receivedCount)
+                if ((nowTicks - batch.LastActivityTicks) >= windowMs)
                 {
-                    remaining = expectedCount - receivedCount;
+                    pendingShardBatches.Remove(shardId);
                 }
                 else
                 {
-                    remaining = 1;
+                    isActive = true;
+                    var receivedCount = batch.DocumentVectors.Count;
+                    if (batch.ExpectedCount > receivedCount)
+                    {
+                        remaining = batch.ExpectedCount - receivedCount;
+                    }
+                    else
+                    {
+                        remaining = 1;
+                    }
                 }
             }
         }
@@ -392,14 +416,14 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
     {
         ArgumentNullException.ThrowIfNull(savedMap);
 
-        var sourceMap = replicaContext.ShardVersionVectors;
-        lock (sourceMap)
+        lock (syncRoot)
         {
+            var sourceMap = replicaContext.ShardVersionVectors;
             sourceMap.Clear();
             foreach (var kvp in savedMap)
             {
                 var pooledKey = stringPool.GetOrAdd(kvp.Key);
-                sourceMap[pooledKey] = kvp.Value.Clone(stringPool, lockSource: true);
+                sourceMap[pooledKey] = kvp.Value.Clone(stringPool);
             }
         }
     }
@@ -413,15 +437,16 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
         }
 
         shardId = stringPool.GetOrAdd(shardId);
-        pendingDocumentSnapshots.TryRemove(shardId, out _);
-        pendingShardExpectedCounts.TryRemove(shardId, out _);
-        pendingShardLastActivityTicks.TryRemove(shardId, out _);
+        lock (pendingSnapshotsLock)
+        {
+            pendingShardBatches.Remove(shardId);
+        }
+
         lastShardSnapshotMergeTicks.TryRemove(shardId, out _);
 
-        var sourceMap = replicaContext.ShardVersionVectors;
-        lock (sourceMap)
+        lock (syncRoot)
         {
-            sourceMap.Remove(shardId);
+            replicaContext.ShardVersionVectors.Remove(shardId);
         }
     }
 
@@ -433,34 +458,33 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
             return;
         }
 
-        pendingDocumentSnapshots.Clear();
-        pendingShardExpectedCounts.Clear();
-        pendingShardLastActivityTicks.Clear();
+        lock (pendingSnapshotsLock)
+        {
+            pendingShardBatches.Clear();
+        }
+
         lastShardSnapshotMergeTicks.Clear();
 
-        var sourceMap = replicaContext.ShardVersionVectors;
-        lock (sourceMap)
+        lock (syncRoot)
         {
+            var sourceMap = replicaContext.ShardVersionVectors;
             foreach (var kvp in sourceMap)
             {
                 var dvv = kvp.Value;
-                lock (dvv)
+                var cleanedDvv = syncService.RemoveEvictedReplicas(dvv, replicaIds);
+
+                dvv.Versions.Clear();
+                foreach (var versionKvp in cleanedDvv.Versions)
                 {
-                    var cleanedDvv = syncService.RemoveEvictedReplicas(dvv, replicaIds);
+                    dvv.Versions[stringPool.GetOrAdd(versionKvp.Key)] = versionKvp.Value;
+                }
 
-                    dvv.Versions.Clear();
-                    foreach (var versionKvp in cleanedDvv.Versions)
+                dvv.Dots.Clear();
+                if (cleanedDvv.Dots != null)
+                {
+                    foreach (var dotKvp in cleanedDvv.Dots)
                     {
-                        dvv.Versions[stringPool.GetOrAdd(versionKvp.Key)] = versionKvp.Value;
-                    }
-
-                    dvv.Dots.Clear();
-                    if (cleanedDvv.Dots != null)
-                    {
-                        foreach (var dotKvp in cleanedDvv.Dots)
-                        {
-                            dvv.Dots[stringPool.GetOrAdd(dotKvp.Key)] = new HashSet<long>(dotKvp.Value);
-                        }
+                        dvv.Dots[stringPool.GetOrAdd(dotKvp.Key)] = new HashSet<long>(dotKvp.Value);
                     }
                 }
             }
@@ -470,50 +494,48 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
     /// <inheritdoc />
     public void Clear()
     {
-        pendingDocumentSnapshots.Clear();
-        pendingShardExpectedCounts.Clear();
-        pendingShardLastActivityTicks.Clear();
+        lock (pendingSnapshotsLock)
+        {
+            pendingShardBatches.Clear();
+        }
+
         lastShardSnapshotMergeTicks.Clear();
 
-        var sourceMap = replicaContext.ShardVersionVectors;
-        lock (sourceMap)
+        lock (syncRoot)
         {
-            sourceMap.Clear();
+            replicaContext.ShardVersionVectors.Clear();
         }
     }
 
     private void MergeDvvIntoShard(string shardId, DottedVersionVector incomingDvv)
     {
         shardId = stringPool.GetOrAdd(shardId);
-        var sourceMap = replicaContext.ShardVersionVectors;
-        lock (sourceMap)
+        lock (syncRoot)
         {
-            var clonedIncoming = incomingDvv.Clone(stringPool, lockSource: true);
+            var sourceMap = replicaContext.ShardVersionVectors;
+            var clonedIncoming = incomingDvv.Clone(stringPool);
             if (!sourceMap.TryGetValue(shardId, out var dvv))
             {
                 dvv = new DottedVersionVector();
                 sourceMap[shardId] = dvv;
             }
 
-            lock (dvv)
-            {
-                var localReplicaId = replicaContext.ReplicaId;
-                var hasLocalProgress = !string.IsNullOrEmpty(localReplicaId) &&
-                    ((dvv.Versions.TryGetValue(localReplicaId, out var localVer) && localVer > 0) ||
-                     (dvv.Dots != null && dvv.Dots.TryGetValue(localReplicaId, out var localDots) && localDots.Count > 0));
+            var localReplicaId = replicaContext.ReplicaId;
+            var hasLocalProgress = !string.IsNullOrEmpty(localReplicaId) &&
+                ((dvv.Versions.TryGetValue(localReplicaId, out var localVer) && localVer > 0) ||
+                 (dvv.Dots != null && dvv.Dots.TryGetValue(localReplicaId, out var localDots) && localDots.Count > 0));
 
-                if (hasLocalProgress &&
-                    ((clonedIncoming.Versions != null && clonedIncoming.Versions.ContainsKey(localReplicaId!)) ||
-                     (clonedIncoming.Dots != null && clonedIncoming.Dots.ContainsKey(localReplicaId!))))
-                {
-                    clonedIncoming.Versions.Remove(localReplicaId!);
-                    clonedIncoming.Dots?.Remove(localReplicaId!);
-                    dvv.Merge(clonedIncoming);
-                }
-                else
-                {
-                    dvv.Merge(clonedIncoming);
-                }
+            if (hasLocalProgress &&
+                ((clonedIncoming.Versions != null && clonedIncoming.Versions.ContainsKey(localReplicaId!)) ||
+                 (clonedIncoming.Dots != null && clonedIncoming.Dots.ContainsKey(localReplicaId!))))
+            {
+                clonedIncoming.Versions.Remove(localReplicaId!);
+                clonedIncoming.Dots?.Remove(localReplicaId!);
+                dvv.Merge(clonedIncoming);
+            }
+            else
+            {
+                dvv.Merge(clonedIncoming);
             }
         }
     }
@@ -638,5 +660,12 @@ public sealed class ShardVersionVectorManager : IShardVersionVectorManager
         }
 
         return result;
+    }
+
+    private sealed class PendingShardSnapshotBatch(int expectedCount, long lastActivityTicks)
+    {
+        public Dictionary<string, DottedVersionVector> DocumentVectors { get; } = new(StringComparer.Ordinal);
+        public int ExpectedCount { get; set; } = expectedCount;
+        public long LastActivityTicks { get; set; } = lastActivityTicks;
     }
 }

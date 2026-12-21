@@ -12,16 +12,22 @@ using Ama.CRDT.Extensions;
 using Ama.CRDT.Models;
 using Ama.CRDT.Models.Aot;
 using Ama.CRDT.Models.Intents;
+using Ama.CRDT.Services;
 using Ama.CRDT.Services.Providers;
 using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
+using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
+using Ama.Enterprise.CRDT.Distributed.Services.Observers;
 using Ama.Enterprise.CRDT.Distributed.Services.Orchestration;
 using Ama.Enterprise.CRDT.Distributed.Services.P2p;
+using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Ama.Enterprise.P2p.Models.Core;
+using Ama.Enterprise.P2p.Models.Transports;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Moq;
 using Shouldly;
@@ -293,5 +299,286 @@ public sealed class ShardCatalogIndexAndHotPathTests
             var bucket = Math.Abs(StringComparer.Ordinal.GetHashCode(documentId)) % shardCount;
             return $"shard-{bucket:D2}";
         }
+    }
+
+    [Fact]
+    public async Task ScopedCoreCoordinators_SteadyStateHotPaths_ShouldPerformZeroServiceLocatorLookups()
+    {
+        var remotePeerId = new PeerId(Guid.NewGuid());
+        var remotePeerNode = new PeerNode(remotePeerId, new TcpPeerEndpoint("127.0.0.1", 19001));
+
+        var mockDirectSender = new Mock<IDirectMessageSender>();
+        mockDirectSender
+            .Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        mockDirectSender
+            .Setup(s => s.SendDirectAsync(It.IsAny<string>(), It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+
+        var mockPeerRegistry = new Mock<IPeerRegistry>();
+        mockPeerRegistry
+            .Setup(r => r.GetPeersByStatusAsync(It.IsAny<string>(), PeerStatus.Active, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([remotePeerNode]);
+        mockPeerRegistry
+            .Setup(r => r.GetAllPeersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([remotePeerNode]);
+
+        var mockAlgorithm = new Mock<IP2pAlgorithm>();
+        mockAlgorithm
+            .Setup(a => a.BroadcastAsync(It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+
+        var mockInboundQueue = new Mock<IInboundMessageQueue<IMeshMessage>>();
+        mockInboundQueue.SetupGet(q => q.PendingCount).Returns(0);
+
+        var mockDistributionManager = new Mock<IShardDistributionManager>();
+        mockDistributionManager
+            .Setup(d => d.IsShardLocalAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns((string shardId, CancellationToken _) =>
+                new ValueTask<bool>(!string.Equals(shardId, "remote-shard-99", StringComparison.Ordinal)));
+        mockDistributionManager
+            .Setup(d => d.GetTargetNodesForShardAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns((string shardId, CancellationToken _) =>
+                new ValueTask<IReadOnlyList<string>>(
+                    string.Equals(shardId, "remote-shard-99", StringComparison.Ordinal)
+                        ? ["node-remote"]
+                        : ["node-hotpath"]));
+
+        var countingTracker = new ScopedServiceLookupCounter();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddDistributedCrdtCore(options =>
+        {
+            options.UseDevelopment();
+            options.EnableSharding = true;
+            options.EnableGracefulShutdown = false;
+            options.ActiveSyncDebounceMilliseconds = 0;
+        });
+        services.AddCrdt()
+            .AddCrdtAotContext(new ShardCatalogTestCrdtAotContext())
+            .AddCrdtJsonTypeInfoResolver(ShardCatalogTestJsonContext.Default)
+            .AddCrdtSerializableType<IndexedItemState>("indexed-item");
+        services.AddDistributedDocumentType<IndexedItemState>("indexed-item");
+        services.AddSingleton(new P2pMeshMetadata("mesh-hotpath"));
+        services.AddSingleton(new DistributedCrdtReplicaRegistration("node-hotpath"));
+        services.AddSingleton(new DistributedCrdtP2pRegistration("mesh-hotpath", "node-hotpath"));
+        services.AddSingleton(mockDirectSender.Object);
+        services.AddSingleton(mockPeerRegistry.Object);
+        services.AddKeyedSingleton("mesh-hotpath", mockAlgorithm.Object);
+        services.AddKeyedSingleton("mesh-hotpath", mockInboundQueue.Object);
+        services.Replace(ServiceDescriptor.Scoped<IShardDistributionManager>(_ => mockDistributionManager.Object));
+
+        var innerCrdtScopeFactoryDescriptor = services.Last(d => d.ServiceType == typeof(ICrdtScopeFactory));
+        services.Remove(innerCrdtScopeFactoryDescriptor);
+        services.AddSingleton<ICrdtScopeFactory>(sp =>
+        {
+            var inner = (ICrdtScopeFactory)(innerCrdtScopeFactoryDescriptor.ImplementationFactory?.Invoke(sp)
+                ?? ActivatorUtilities.CreateInstance(sp, innerCrdtScopeFactoryDescriptor.ImplementationType!));
+            return new CountingCrdtScopeFactoryDecorator(inner, countingTracker);
+        });
+
+        await using var provider = services.BuildServiceProvider();
+        var scopeManager = provider.GetRequiredService<DistributedCrdtScopeManager>();
+        var scope = await scopeManager.GetOrCreateScopeAsync("node-hotpath", cancellationToken: CancellationToken.None);
+
+        var orchestrator = scope.Orchestrator;
+        var pullCoordinator = scope.ServiceProvider.GetRequiredService<ICrdtSnapshotPullCoordinator>();
+        var remoteProxyClient = scope.ServiceProvider.GetRequiredService<ICrdtRemoteProxyClient>();
+        var patchObservers = scope.ServiceProvider.GetServices<IDocumentPatchObserver>().ToList();
+        var patchBroadcaster = patchObservers.OfType<CrdtPatchBroadcaster>().Single();
+
+        scope.ClusterTracker.UpdatePeerState(
+            "node-remote",
+            remotePeerId.Value.ToString(),
+            new ShardVersionVectorMap());
+
+        // Warm-up pass: create document and exercise each path once so lazy circular caches are populated
+        const string docId = "hot-doc-1";
+        await orchestrator.CreateDocumentAsync(docId, "indexed-item", CancellationToken.None);
+        await orchestrator.ApplyIntentAsync<IndexedItemState>(
+            docId,
+            new SetIntent("Warmup"),
+            nameof(IndexedItemState.Label),
+            CancellationToken.None);
+
+        var localDoc = orchestrator.TryGetLocalDocument<IndexedItemState>(docId);
+        localDoc.ShouldNotBeNull();
+
+        var remotePatchOp = new CrdtOperation(
+            Guid.NewGuid(),
+            "node-remote",
+            "$.label",
+            OperationType.Upsert,
+            "WarmupRemote",
+            new CrdtTimestamp(2000L, 0, 1, "node-remote"),
+            1,
+            ShardId: localDoc.ShardId,
+            ShardClock: 1);
+        await localDoc.ApplyRemotePatchAsync(new CrdtPatch([remotePatchOp]), CancellationToken.None);
+        await localDoc.CompactMetadataAsync(CancellationToken.None);
+        _ = await localDoc.EstimateMemoryFootprintAsync(CancellationToken.None);
+        await patchBroadcaster.FlushAsync(CancellationToken.None);
+        _ = await orchestrator.EvaluateAndDispatchAntiEntropyStateAsync(CancellationToken.None);
+        await orchestrator.DispatchTopologyAnnouncementAsync(remotePeerId, CancellationToken.None);
+        _ = await pullCoordinator.PullShardAsync(orchestrator, localDoc.ShardId, CancellationToken.None);
+        _ = await remoteProxyClient.ForwardIntentAsync(
+            "remote-doc-1",
+            "remote-shard-99",
+            "indexed-item",
+            new SetIntent("RemoteWarmup"),
+            nameof(IndexedItemState.Label),
+            IntentDeliveryMode.FireAndForget,
+            CancellationToken.None);
+        await remoteProxyClient.ForwardPatchAsync(
+            "remote-doc-1",
+            "remote-shard-99",
+            "indexed-item",
+            new CrdtPatch([remotePatchOp]),
+            CancellationToken.None);
+
+        // Enable lookup counting for steady-state hot-path operations
+        countingTracker.ResetAndStartRecording();
+
+        await orchestrator.ApplyIntentAsync<IndexedItemState>(
+            docId,
+            new SetIntent("SteadyState-1"),
+            nameof(IndexedItemState.Label),
+            CancellationToken.None);
+        var data = await orchestrator.GetDocumentDataAsync<IndexedItemState>(docId, CancellationToken.None);
+        data.Label.ShouldBe("SteadyState-1");
+
+        var remotePatchOp2 = new CrdtOperation(
+            Guid.NewGuid(),
+            "node-remote",
+            "$.label",
+            OperationType.Upsert,
+            "SteadyState-2",
+            new CrdtTimestamp(3000L, 0, 2, "node-remote"),
+            2,
+            ShardId: localDoc.ShardId,
+            ShardClock: 2);
+        await localDoc.ApplyRemotePatchAsync(new CrdtPatch([remotePatchOp2]), CancellationToken.None);
+        await localDoc.CompactMetadataAsync(CancellationToken.None);
+        _ = await localDoc.EstimateMemoryFootprintAsync(CancellationToken.None);
+        await patchBroadcaster.FlushAsync(CancellationToken.None);
+
+        _ = await orchestrator.EvaluateAndDispatchAntiEntropyStateAsync(CancellationToken.None);
+        await orchestrator.DispatchTopologyAnnouncementAsync(remotePeerId, CancellationToken.None);
+        _ = await pullCoordinator.PullShardAsync(orchestrator, localDoc.ShardId, CancellationToken.None);
+
+        var forwarded = await remoteProxyClient.ForwardIntentAsync(
+            "remote-doc-1",
+            "remote-shard-99",
+            "indexed-item",
+            new SetIntent("RemoteSteady"),
+            nameof(IndexedItemState.Label),
+            IntentDeliveryMode.FireAndForget,
+            CancellationToken.None);
+        forwarded.ShouldBeTrue();
+
+        await remoteProxyClient.ForwardPatchAsync(
+            "remote-doc-1",
+            "remote-shard-99",
+            "indexed-item",
+            new CrdtPatch([remotePatchOp2]),
+            CancellationToken.None);
+
+        countingTracker.RecordedLookups.ShouldBeEmpty(
+            "Expected zero steady-state IServiceProvider lookups, but observed: " +
+            string.Join(", ", countingTracker.RecordedLookups));
+    }
+
+    private sealed class ScopedServiceLookupCounter
+    {
+        private readonly ConcurrentQueue<string> recordedLookups = new();
+        private int isRecording;
+
+        public IReadOnlyCollection<string> RecordedLookups => recordedLookups;
+
+        public void ResetAndStartRecording()
+        {
+            while (recordedLookups.TryDequeue(out _))
+            {
+            }
+
+            Volatile.Write(ref isRecording, 1);
+        }
+
+        public void Record(Type serviceType, object? key = null)
+        {
+            if (Volatile.Read(ref isRecording) == 0)
+            {
+                return;
+            }
+
+            recordedLookups.Enqueue(key is null ? serviceType.FullName ?? serviceType.Name : $"{serviceType.Name}[{key}]");
+        }
+    }
+
+    private sealed class CountingCrdtScopeFactoryDecorator(ICrdtScopeFactory inner, ScopedServiceLookupCounter counter) : ICrdtScopeFactory
+    {
+        public IServiceScope CreateScope(string replicaId)
+        {
+            return new CountingServiceScope(inner.CreateScope(replicaId), counter);
+        }
+
+        public IServiceScope CreateScope(string replicaId, ShardVersionVectorMap initialVersionVector)
+        {
+            return new CountingServiceScope(inner.CreateScope(replicaId, initialVersionVector), counter);
+        }
+    }
+
+    private sealed class CountingServiceScope : IServiceScope, IAsyncDisposable
+    {
+        private readonly IServiceScope inner;
+
+        public CountingServiceScope(IServiceScope inner, ScopedServiceLookupCounter counter)
+        {
+            this.inner = inner;
+            ServiceProvider = new CountingServiceProvider(inner.ServiceProvider, counter);
+        }
+
+        public IServiceProvider ServiceProvider { get; }
+
+        public void Dispose() => inner.Dispose();
+
+        public ValueTask DisposeAsync() =>
+            inner is IAsyncDisposable asyncDisposable ? asyncDisposable.DisposeAsync() : ValueTask.CompletedTask;
+    }
+
+    private sealed class CountingServiceProvider(IServiceProvider inner, ScopedServiceLookupCounter counter)
+        : IServiceProvider, IKeyedServiceProvider, IServiceProviderIsService, IServiceProviderIsKeyedService
+    {
+        public object? GetService(Type serviceType)
+        {
+            counter.Record(serviceType);
+            return inner.GetService(serviceType);
+        }
+
+        public object? GetKeyedService(Type serviceType, object? serviceKey)
+        {
+            counter.Record(serviceType, serviceKey);
+            return inner is IKeyedServiceProvider keyed
+                ? keyed.GetKeyedService(serviceType, serviceKey)
+                : null;
+        }
+
+        public object GetRequiredKeyedService(Type serviceType, object? serviceKey)
+        {
+            counter.Record(serviceType, serviceKey);
+            if (inner is IKeyedServiceProvider keyed)
+            {
+                return keyed.GetRequiredKeyedService(serviceType, serviceKey);
+            }
+
+            throw new InvalidOperationException("Inner provider does not support keyed services.");
+        }
+
+        public bool IsService(Type serviceType) =>
+            inner is IServiceProviderIsService isService && isService.IsService(serviceType);
+
+        public bool IsKeyedService(Type serviceType, object? serviceKey) =>
+            inner is IServiceProviderIsKeyedService isKeyed && isKeyed.IsKeyedService(serviceType, serviceKey);
     }
 }

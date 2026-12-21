@@ -34,30 +34,6 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
     private readonly ILogger<CrdtStateSyncPayloadProcessor> logger;
     private readonly ConcurrentDictionary<SnapshotDispatchKey, SnapshotDispatchState> recentSnapshotDispatches = new();
 
-    private readonly record struct SnapshotDispatchKey(string ScopeReplicaId, string PeerReplicaId, string ShardId);
-
-    private readonly record struct SnapshotDispatchState(
-        long DispatchedAtTicks,
-        long CooldownMs,
-        DottedVersionVector DispatchedDvv,
-        DottedVersionVector PeerSourceDvv);
-
-    private readonly record struct DocumentShardKey(string Key, string ShardId) : IEquatable<DocumentShardKey>
-    {
-        public bool Equals(DocumentShardKey other)
-        {
-            return string.Equals(Key, other.Key, StringComparison.Ordinal) &&
-                   string.Equals(ShardId, other.ShardId, StringComparison.Ordinal);
-        }
-
-        public override int GetHashCode()
-        {
-            return HashCode.Combine(
-                StringComparer.Ordinal.GetHashCode(Key ?? string.Empty),
-                StringComparer.Ordinal.GetHashCode(ShardId ?? string.Empty));
-        }
-    }
-
     public CrdtStateSyncPayloadProcessor(
         ICrdtSerializer serializer,
         ILogger<CrdtStateSyncPayloadProcessor> logger)
@@ -859,5 +835,63 @@ public sealed class CrdtStateSyncPayloadProcessor : ICrdtStateSyncPayloadProcess
         }
 
         return false;
+    }
+
+    private readonly record struct SnapshotDispatchKey(string ScopeReplicaId, string PeerReplicaId, string ShardId) : IEquatable<SnapshotDispatchKey>
+    {
+        public bool Equals(SnapshotDispatchKey other)
+        {
+            return string.Equals(ScopeReplicaId, other.ScopeReplicaId, StringComparison.Ordinal) &&
+                   string.Equals(PeerReplicaId, other.PeerReplicaId, StringComparison.Ordinal) &&
+                   string.Equals(ShardId, other.ShardId, StringComparison.Ordinal);
+        }
+
+        public override int GetHashCode()
+        {
+            return HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(ScopeReplicaId ?? string.Empty),
+                StringComparer.Ordinal.GetHashCode(PeerReplicaId ?? string.Empty),
+                StringComparer.Ordinal.GetHashCode(ShardId ?? string.Empty));
+        }
+    }
+
+    private readonly record struct SnapshotDispatchState(
+        long DispatchedAtTicks,
+        long CooldownMs,
+        DottedVersionVector DispatchedDvv,
+        DottedVersionVector PeerSourceDvv) : IEquatable<SnapshotDispatchState>
+    {
+        public bool Equals(SnapshotDispatchState other)
+        {
+            return DispatchedAtTicks == other.DispatchedAtTicks &&
+                   CooldownMs == other.CooldownMs &&
+                   DottedVersionVectorExtensions.AreEqual(DispatchedDvv, other.DispatchedDvv) &&
+                   DottedVersionVectorExtensions.AreEqual(PeerSourceDvv, other.PeerSourceDvv);
+        }
+
+        public override int GetHashCode()
+        {
+            return HashCode.Combine(
+                DispatchedAtTicks,
+                CooldownMs,
+                DispatchedDvv?.Versions.Count ?? 0,
+                PeerSourceDvv?.Versions.Count ?? 0);
+        }
+    }
+
+    private readonly record struct DocumentShardKey(string Key, string ShardId) : IEquatable<DocumentShardKey>
+    {
+        public bool Equals(DocumentShardKey other)
+        {
+            return string.Equals(Key, other.Key, StringComparison.Ordinal) &&
+                   string.Equals(ShardId, other.ShardId, StringComparison.Ordinal);
+        }
+
+        public override int GetHashCode()
+        {
+            return HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(Key ?? string.Empty),
+                StringComparer.Ordinal.GetHashCode(ShardId ?? string.Empty));
+        }
     }
 }

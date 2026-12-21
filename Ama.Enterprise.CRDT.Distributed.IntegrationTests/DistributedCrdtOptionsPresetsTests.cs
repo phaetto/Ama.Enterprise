@@ -2,16 +2,22 @@ namespace Ama.Enterprise.CRDT.Distributed.IntegrationTests;
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Ama.CRDT.Extensions;
 using Ama.CRDT.Models;
+using Ama.CRDT.Models.Intents;
+using Ama.CRDT.Services.Providers;
 using Ama.CRDT.Services.Serialization;
 using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
+using Ama.Enterprise.CRDT.Distributed.Services.Documents;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using Shouldly;
 using Xunit;
@@ -463,5 +469,210 @@ public sealed class DistributedCrdtOptionsPresetsTests
         devOptions.EnableStripeWatchdog.ShouldBeTrue();
         devOptions.MaxCommandSpawnDepth.ShouldBe(8);
         devOptions.StripeWatchdogStallThresholdMilliseconds.ShouldBe(5_000);
+    }
+
+    [Fact]
+    public async Task SystemRegistryScopeDecoration_ShouldWrapCustomProvidersRegardlessOfRegistrationOrder_AndPreserveScopedLifetimes()
+    {
+        // Case 1: Strict custom providers registered BEFORE AddDistributedCrdtCore
+        var beforeServices = new ServiceCollection();
+        beforeServices.AddLogging();
+        beforeServices.AddSingleton<IDocumentIdProvider, StrictCustomDocumentIdProvider>();
+        beforeServices.AddSingleton<IShardIdProvider>(new StrictScopedShardIdProvider("before-shard"));
+        beforeServices.AddDistributedCrdtCore(o => o.UseDevelopment());
+        beforeServices.AddDistributedCrdtReplica("replica-before");
+        beforeServices.AddCrdt()
+            .AddCrdtAotContext(new DynamicTestAotContext())
+            .AddCrdtJsonTypeInfoResolver(DynamicTestJsonContext.Default);
+        beforeServices.AddDistributedDocumentType<DocumentOrchestratorIntegrationTests.DynamicTestState>("dynamic-type");
+
+        beforeServices.Any(d => d.ImplementationInstance is SystemRegistryShardIdProviderDecorator).ShouldBeFalse();
+        beforeServices.Any(d => d.ImplementationInstance is SystemRegistryDocumentIdProviderDecorator).ShouldBeFalse();
+
+        using (var beforeProvider = beforeServices.BuildServiceProvider())
+        {
+            var scopeManager = beforeProvider.GetRequiredService<DistributedCrdtScopeManager>();
+            var scope = scopeManager.GetOrCreateScope("replica-before");
+
+            await scope.Orchestrator.InitializeAsync(CancellationToken.None);
+            scope.Orchestrator.Registry.ShardId.ShouldBe(Constants.SystemRegistryDocumentId);
+
+            await scope.Orchestrator.CreateDocumentAsync("doc-1", "dynamic-type", CancellationToken.None);
+            await scope.Orchestrator.ApplyIntentAsync<DocumentOrchestratorIntegrationTests.DynamicTestState>(
+                "doc-1",
+                new SetIntent(42),
+                nameof(DocumentOrchestratorIntegrationTests.DynamicTestState.Value),
+                CancellationToken.None);
+
+            var doc = scope.Orchestrator.TryGetLocalDocument<DocumentOrchestratorIntegrationTests.DynamicTestState>("doc-1");
+            doc.ShouldNotBeNull();
+            doc!.ShardId.ShouldBe("before-shard-doc-1");
+            doc.ReadData().Value.ShouldBe(42);
+            (await scope.Orchestrator.TryGetShardIdAsync("doc-1", "dynamic-type", CancellationToken.None)).ShouldBe("before-shard-doc-1");
+        }
+
+        // Case 2: Scoped custom providers registered AFTER AddDistributedCrdtCore, AddDistributedCrdtReplica, and AddDistributedDocumentType
+        var scopedInstancesCreated = 0;
+        var afterServices = new ServiceCollection();
+        afterServices.AddLogging();
+        afterServices.AddDistributedCrdtCore(o => o.UseDevelopment());
+        afterServices.AddDistributedCrdtReplica("replica-after-1");
+        afterServices.AddDistributedCrdtReplica("replica-after-2");
+        afterServices.AddCrdt()
+            .AddCrdtAotContext(new DynamicTestAotContext())
+            .AddCrdtJsonTypeInfoResolver(DynamicTestJsonContext.Default);
+        afterServices.AddDistributedDocumentType<DocumentOrchestratorIntegrationTests.DynamicTestState>("dynamic-type");
+        afterServices.AddScoped<IDocumentIdProvider, StrictCustomDocumentIdProvider>();
+        afterServices.Replace(ServiceDescriptor.Scoped<IShardIdProvider>(_ =>
+        {
+            var index = Interlocked.Increment(ref scopedInstancesCreated);
+            return new StrictScopedShardIdProvider($"after-scope-{index}");
+        }));
+
+        afterServices.Any(d => d.ImplementationInstance is SystemRegistryShardIdProviderDecorator).ShouldBeFalse();
+        afterServices.Any(d => d.ImplementationInstance is SystemRegistryDocumentIdProviderDecorator).ShouldBeFalse();
+
+        using (var afterProvider = afterServices.BuildServiceProvider())
+        {
+            var scopeManager = afterProvider.GetRequiredService<DistributedCrdtScopeManager>();
+            var scope1 = scopeManager.GetOrCreateScope("replica-after-1");
+            var scope2 = scopeManager.GetOrCreateScope("replica-after-2");
+
+            await scope1.Orchestrator.InitializeAsync(CancellationToken.None);
+            await scope2.Orchestrator.InitializeAsync(CancellationToken.None);
+
+            await scope1.Orchestrator.CreateDocumentAsync("doc-a", "dynamic-type", CancellationToken.None);
+            await scope2.Orchestrator.CreateDocumentAsync("doc-a", "dynamic-type", CancellationToken.None);
+
+            await scope1.Orchestrator.ApplyIntentAsync<DocumentOrchestratorIntegrationTests.DynamicTestState>(
+                "doc-a",
+                new SetIntent(101),
+                nameof(DocumentOrchestratorIntegrationTests.DynamicTestState.Value),
+                CancellationToken.None);
+
+            var doc1 = scope1.Orchestrator.TryGetLocalDocument<DocumentOrchestratorIntegrationTests.DynamicTestState>("doc-a");
+            var doc2 = scope2.Orchestrator.TryGetLocalDocument<DocumentOrchestratorIntegrationTests.DynamicTestState>("doc-a");
+
+            doc1.ShouldNotBeNull();
+            doc2.ShouldNotBeNull();
+            doc1!.ShardId.ShouldNotBe(doc2!.ShardId);
+            scopedInstancesCreated.ShouldBe(2);
+
+            await doc1.ResetLocalStateAsync("replica-after-1", CancellationToken.None);
+            doc1.ReadData().Id.ShouldBe("doc-a");
+            doc1.ReadData().Value.ShouldBe(0);
+        }
+    }
+
+    private sealed class StrictCustomDocumentIdProvider : IDocumentIdProvider
+    {
+        public IComparable GetDocumentId<T>(T? obj)
+        {
+            ArgumentNullException.ThrowIfNull(obj);
+
+            if (obj is CrdtRegistryState)
+            {
+                throw new NotSupportedException("CrdtRegistryState must be intercepted by SystemRegistryDocumentIdProviderDecorator.");
+            }
+
+            if (obj is DocumentOrchestratorIntegrationTests.DynamicTestState dynamicState)
+            {
+                return dynamicState.Id;
+            }
+
+            throw new NotSupportedException($"Unsupported document state type '{obj.GetType()}'.");
+        }
+
+        public void SetDocumentId<T>(T obj, IComparable id)
+        {
+            ArgumentNullException.ThrowIfNull(obj);
+            ArgumentNullException.ThrowIfNull(id);
+
+            if (obj is CrdtRegistryState)
+            {
+                throw new NotSupportedException("CrdtRegistryState must be intercepted by SystemRegistryDocumentIdProviderDecorator.");
+            }
+
+            if (obj is DocumentOrchestratorIntegrationTests.DynamicTestState dynamicState)
+            {
+                dynamicState.Id = id.ToString()!;
+                return;
+            }
+
+            throw new NotSupportedException($"Unsupported document state type '{obj.GetType()}'.");
+        }
+
+        public T CreateDocumentWithId<T>(IComparable id)
+        {
+            ArgumentNullException.ThrowIfNull(id);
+
+            if (typeof(T) == typeof(CrdtRegistryState))
+            {
+                throw new NotSupportedException("CrdtRegistryState must be intercepted by SystemRegistryDocumentIdProviderDecorator.");
+            }
+
+            if (typeof(T) == typeof(DocumentOrchestratorIntegrationTests.DynamicTestState))
+            {
+                return (T)(object)new DocumentOrchestratorIntegrationTests.DynamicTestState
+                {
+                    Id = id.ToString()!
+                };
+            }
+
+            throw new NotSupportedException($"Unsupported document state type '{typeof(T)}'.");
+        }
+    }
+
+    private sealed class StrictScopedShardIdProvider : IShardIdProvider
+    {
+        private readonly string prefix;
+
+        public StrictScopedShardIdProvider(string prefix)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(prefix);
+            this.prefix = prefix;
+        }
+
+        public string GetShardId<T>(CrdtDocument<T> document) where T : class
+        {
+            if (typeof(T) == typeof(CrdtRegistryState) || document.Data is CrdtRegistryState)
+            {
+                throw new NotSupportedException("CrdtRegistryState must be intercepted by SystemRegistryShardIdProviderDecorator.");
+            }
+
+            if (document.Data is DocumentOrchestratorIntegrationTests.DynamicTestState dynamicState)
+            {
+                return $"{prefix}-{dynamicState.Id}";
+            }
+
+            throw new NotSupportedException($"Unsupported document state type '{typeof(T)}'.");
+        }
+
+        public string GetShardId<T>(IComparable documentId) where T : class
+        {
+            ArgumentNullException.ThrowIfNull(documentId);
+
+            if (typeof(T) == typeof(CrdtRegistryState) ||
+                string.Equals(documentId.ToString(), Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
+            {
+                throw new NotSupportedException("CrdtRegistryState must be intercepted by SystemRegistryShardIdProviderDecorator.");
+            }
+
+            return $"{prefix}-{documentId}";
+        }
+
+        public string GetShardId(IComparable documentId, Type documentType)
+        {
+            ArgumentNullException.ThrowIfNull(documentId);
+            ArgumentNullException.ThrowIfNull(documentType);
+
+            if (documentType == typeof(CrdtRegistryState) ||
+                string.Equals(documentId.ToString(), Constants.SystemRegistryDocumentId, StringComparison.Ordinal))
+            {
+                throw new NotSupportedException("CrdtRegistryState must be intercepted by SystemRegistryShardIdProviderDecorator.");
+            }
+
+            return $"{prefix}-{documentId}";
+        }
     }
 }

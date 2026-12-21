@@ -38,13 +38,11 @@ public sealed class CrdtMaintenanceService : BackgroundService
         DistributedCrdtScopeManager scopeManager,
         IOptions<DistributedCrdtOptions> options,
         ILogger<CrdtMaintenanceService> logger,
-        IMeterFactory? meterFactory = null,
-        CrdtTrimCoordinator? trimCoordinator = null)
+        IMeterFactory? meterFactory = null)
     {
         this.scopeManager = scopeManager ?? throw new ArgumentNullException(nameof(scopeManager));
         this.options = options ?? throw new ArgumentNullException(nameof(options));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        _ = trimCoordinator;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.CRDT.Distributed.CrdtMaintenanceService") ?? new Meter("Ama.Enterprise.CRDT.Distributed.CrdtMaintenanceService");
         this.maintenanceCyclesCounter = this.meter.CreateCounter<long>("crdt.maintenance.cycles", "cycles", "Total background maintenance cycles executed");

@@ -7,32 +7,50 @@ using System.Threading.Tasks;
 using Ama.Enterprise.P2p.Models.Core;
 
 /// <summary>
-/// Defines mechanisms for discovering other peers within the network.
-/// Exposes lifecycle hooks for passive listeners alongside active polling intervals natively decoupled from loops.
+/// Discovers remote peers on a P2P mesh through passive listeners and periodic active probes.
 /// </summary>
+/// <example>
+/// <code>
+/// public sealed class SeedListPeerDiscovery(IPeerHandshakeCoordinator coordinator, IReadOnlyList&lt;HandshakeAddress&gt; seeds) : IPeerDiscovery
+/// {
+///     public TimeSpan DiscoveryInterval =&gt; TimeSpan.FromSeconds(10);
+///
+///     public Task StartListeningAsync(CancellationToken cancellationToken) =&gt; Task.CompletedTask;
+///
+///     public Task StopListeningAsync(CancellationToken cancellationToken) =&gt; Task.CompletedTask;
+///
+///     public async Task&lt;IEnumerable&lt;PeerNode&gt;&gt; DiscoverPeersAsync(CancellationToken cancellationToken)
+///     {
+///         return await coordinator.HandshakeBatchAsync(seeds, TimeSpan.FromSeconds(5), cancellationToken);
+///     }
+/// }
+/// </code>
+/// </example>
 public interface IPeerDiscovery
 {
     /// <summary>
-    /// Gets the explicitly configured interval between active discovery polling loop iterations.
+    /// Gets the preferred base interval between active discovery probes.
     /// </summary>
     TimeSpan DiscoveryInterval { get; }
 
     /// <summary>
-    /// Starts the inbound passive listener for remote discoveries (e.g., multicast or broadcast receivers).
+    /// Starts any passive inbound discovery listener (such as a multicast or broker subscription).
     /// </summary>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>A task that represents the asynchronous start operation.</returns>
     Task StartListeningAsync(CancellationToken cancellationToken);
 
     /// <summary>
-    /// Stops the inbound passive listener gracefully.
+    /// Stops any passive inbound discovery listener gracefully.
     /// </summary>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    /// <returns>A task that represents the asynchronous stop operation.</returns>
     Task StopListeningAsync(CancellationToken cancellationToken);
 
     /// <summary>
-    /// Executes an active discovery process to find available peers on the network explicitly explicitly decoupled from polling.
+    /// Runs a single active discovery pass to locate and handshake with available peers.
     /// </summary>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
-    /// <returns>A task containing an enumerable of discovered peers natively.</returns>
+    /// <returns>A task containing the peers discovered during this pass.</returns>
     Task<IEnumerable<PeerNode>> DiscoverPeersAsync(CancellationToken cancellationToken);
 }

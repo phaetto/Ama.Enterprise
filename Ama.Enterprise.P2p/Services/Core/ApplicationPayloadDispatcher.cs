@@ -10,21 +10,32 @@ using Microsoft.Extensions.Logging;
 /// <summary>
 /// Implements the generic application payload dispatcher, routing raw unwrapped payloads to all registered domain handlers.
 /// </summary>
-/// <remarks>
-/// Initializes a new instance of the <see cref="ApplicationPayloadDispatcher"/> class.
-/// </remarks>
-public sealed class ApplicationPayloadDispatcher(
-    string meshId,
-    IEnumerable<IApplicationPayloadHandler> handlers,
-    ILogger<ApplicationPayloadDispatcher> logger) : IApplicationPayloadDispatcher
+public sealed class ApplicationPayloadDispatcher : IApplicationPayloadDispatcher
 {
-    private readonly string meshId = meshId ?? throw new ArgumentNullException(nameof(meshId));
-    private readonly IEnumerable<IApplicationPayloadHandler> handlers = handlers ?? throw new ArgumentNullException(nameof(handlers));
-    private readonly ILogger<ApplicationPayloadDispatcher> logger = logger ?? throw new ArgumentNullException(nameof(logger));
+    private readonly IEnumerable<IApplicationPayloadHandler> handlers;
+    private readonly ILogger<ApplicationPayloadDispatcher> logger;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ApplicationPayloadDispatcher"/> class.
+    /// </summary>
+    /// <param name="handlers">The registered domain payload handlers.</param>
+    /// <param name="logger">The logger instance.</param>
+    public ApplicationPayloadDispatcher(
+        IEnumerable<IApplicationPayloadHandler> handlers,
+        ILogger<ApplicationPayloadDispatcher> logger)
+    {
+        ArgumentNullException.ThrowIfNull(handlers);
+        ArgumentNullException.ThrowIfNull(logger);
+
+        this.handlers = handlers;
+        this.logger = logger;
+    }
 
     /// <inheritdoc />
     public async Task DispatchAsync(string meshId, PeerId senderId, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
+
         foreach (var handler in handlers)
         {
             try

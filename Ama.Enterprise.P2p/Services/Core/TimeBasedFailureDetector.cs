@@ -11,45 +11,57 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Determines peer health based on the time elapsed since the last received heartbeat, decoupled from protocol-specific options.
+/// Determines peer health based on monotonic time elapsed since the last received heartbeat, decoupled from protocol-specific options.
 /// </summary>
-/// <remarks>
-/// Initializes a new instance of the <see cref="TimeBasedFailureDetector"/> class.
-/// </remarks>
 public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
 {
     private readonly string meshId;
     private readonly IOptionsMonitor<FailureDetectorOptions> optionsMonitor;
     private readonly ILogger<TimeBasedFailureDetector> logger;
+    private readonly TimeProvider timeProvider;
 
-    private readonly ConcurrentDictionary<PeerId, DateTimeOffset> lastHeartbeats = new ConcurrentDictionary<PeerId, DateTimeOffset>();
-    private readonly ConcurrentDictionary<PeerId, int> consecutiveSendFailures = new ConcurrentDictionary<PeerId, int>();
+    private readonly ConcurrentDictionary<PeerId, long> lastHeartbeatTimestamps = new();
+    private readonly ConcurrentDictionary<PeerId, int> consecutiveSendFailures = new();
 
     private readonly Meter meter;
     private readonly Counter<long> heartbeatsRecordedCounter;
     private readonly Counter<long> evaluationsCounter;
     private readonly Counter<long> sendFailuresRecordedCounter;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="TimeBasedFailureDetector"/> class.
+    /// </summary>
+    /// <param name="meshId">The identifier of the mesh monitored by this failure detector.</param>
+    /// <param name="optionsMonitor">The monitor providing failure detector threshold options.</param>
+    /// <param name="logger">The logger instance.</param>
+    /// <param name="meterFactory">An optional meter factory for telemetry instrumentation.</param>
+    /// <param name="timeProvider">An optional monotonic time provider; defaults to <see cref="TimeProvider.System"/>.</param>
     public TimeBasedFailureDetector(
         string meshId,
         IOptionsMonitor<FailureDetectorOptions> optionsMonitor,
         ILogger<TimeBasedFailureDetector> logger,
-        IMeterFactory? meterFactory = null)
+        IMeterFactory? meterFactory = null,
+        TimeProvider? timeProvider = null)
     {
-        this.meshId = meshId ?? throw new ArgumentNullException(nameof(meshId));
-        this.optionsMonitor = optionsMonitor ?? throw new ArgumentNullException(nameof(optionsMonitor));
-        this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
+        ArgumentNullException.ThrowIfNull(optionsMonitor);
+        ArgumentNullException.ThrowIfNull(logger);
+
+        this.meshId = meshId;
+        this.optionsMonitor = optionsMonitor;
+        this.logger = logger;
+        this.timeProvider = timeProvider ?? TimeProvider.System;
 
         this.meter = meterFactory?.Create("Ama.Enterprise.P2p.TimeBasedFailureDetector") ?? new Meter("Ama.Enterprise.P2p.TimeBasedFailureDetector");
-        
+
         this.heartbeatsRecordedCounter = this.meter.CreateCounter<long>(
-            "p2p.failure_detector.heartbeats_recorded", 
-            "heartbeats", 
+            "p2p.failure_detector.heartbeats_recorded",
+            "heartbeats",
             "Total peer heartbeats successfully recorded");
-            
+
         this.evaluationsCounter = this.meter.CreateCounter<long>(
-            "p2p.failure_detector.evaluations", 
-            "evaluations", 
+            "p2p.failure_detector.evaluations",
+            "evaluations",
             "Total peer health evaluations processed");
 
         this.sendFailuresRecordedCounter = this.meter.CreateCounter<long>(
@@ -60,7 +72,7 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
         this.meter.CreateObservableGauge(
             "p2p.failure_detector.tracked_peers",
             () => new Measurement<int>(
-                lastHeartbeats.Count,
+                lastHeartbeatTimestamps.Count,
                 new KeyValuePair<string, object?>("mesh_id", meshId)),
             "peers",
             "Current number of peers tracked by the failure detector");
@@ -74,11 +86,13 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
             throw new ArgumentException("Peer ID cannot be empty.", nameof(peerId));
         }
 
+        var nowTimestamp = timeProvider.GetTimestamp();
         consecutiveSendFailures.TryRemove(peerId, out _);
-        lastHeartbeats.AddOrUpdate(
+        lastHeartbeatTimestamps.AddOrUpdate(
             peerId,
-            _ => DateTimeOffset.UtcNow,
-            (_, _) => DateTimeOffset.UtcNow);
+            static (_, timestamp) => timestamp,
+            static (_, existingTimestamp, timestamp) => Math.Max(existingTimestamp, timestamp),
+            nowTimestamp);
 
         heartbeatsRecordedCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", meshId));
 
@@ -98,7 +112,7 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
         var failures = consecutiveSendFailures.AddOrUpdate(
             peerId,
             1,
-            (_, existing) => existing == int.MaxValue ? int.MaxValue : existing + 1);
+            static (_, existing) => existing == int.MaxValue ? int.MaxValue : existing + 1);
 
         sendFailuresRecordedCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", meshId));
 
@@ -115,9 +129,9 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
             return Task.FromResult(PeerStatus.Dead);
         }
 
-        if (lastHeartbeats.TryGetValue(peerId, out var lastSeen))
+        if (lastHeartbeatTimestamps.TryGetValue(peerId, out var lastSeenTimestamp))
         {
-            var timeSinceLastHeartbeat = DateTimeOffset.UtcNow - lastSeen;
+            var timeSinceLastHeartbeat = GetElapsedSinceTimestamp(lastSeenTimestamp);
             var heartbeatInterval = options.HeartbeatInterval;
             var deadThreshold = TimeSpan.FromTicks(heartbeatInterval.Ticks * options.DeadThresholdMultiplier);
             if (timeSinceLastHeartbeat >= deadThreshold)
@@ -188,13 +202,13 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
             return Task.FromResult(PeerStatus.Dead);
         }
 
-        if (!lastHeartbeats.TryGetValue(peerId, out var lastSeen))
+        if (!lastHeartbeatTimestamps.TryGetValue(peerId, out var lastSeenTimestamp))
         {
             // If we have never seen a heartbeat, we assume it's Dead or uninitialized.
             return Task.FromResult(PeerStatus.Dead);
         }
 
-        var timeSinceLastHeartbeat = DateTimeOffset.UtcNow - lastSeen;
+        var timeSinceLastHeartbeat = GetElapsedSinceTimestamp(lastSeenTimestamp);
         var heartbeatInterval = options.HeartbeatInterval;
 
         var suspectThreshold = TimeSpan.FromTicks(heartbeatInterval.Ticks * options.SuspectThresholdMultiplier);
@@ -214,18 +228,32 @@ public sealed class TimeBasedFailureDetector : IFailureDetector, IDisposable
         return Task.FromResult(PeerStatus.Active);
     }
 
-    internal void ForgetPeer(PeerId peerId)
+    /// <inheritdoc />
+    public void ForgetPeer(PeerId peerId)
     {
-        if (peerId.Value != Guid.Empty)
+        if (peerId.Value == Guid.Empty)
         {
-            lastHeartbeats.TryRemove(peerId, out _);
-            consecutiveSendFailures.TryRemove(peerId, out _);
+            throw new ArgumentException("Peer ID cannot be empty.", nameof(peerId));
         }
+
+        lastHeartbeatTimestamps.TryRemove(peerId, out _);
+        consecutiveSendFailures.TryRemove(peerId, out _);
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
         meter.Dispose();
+    }
+
+    private TimeSpan GetElapsedSinceTimestamp(long startingTimestamp)
+    {
+        var currentTimestamp = timeProvider.GetTimestamp();
+        if (currentTimestamp <= startingTimestamp)
+        {
+            return TimeSpan.Zero;
+        }
+
+        return timeProvider.GetElapsedTime(startingTimestamp, currentTimestamp);
     }
 }

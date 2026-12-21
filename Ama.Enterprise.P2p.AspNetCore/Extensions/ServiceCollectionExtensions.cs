@@ -6,6 +6,7 @@ using System.Net.Http;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Ama.CRDT.Extensions;
+using Ama.CRDT.Services.Pooling;
 using Ama.Enterprise.Licensing.Services;
 using Ama.Enterprise.P2p.AspNetCore.Models;
 using Ama.Enterprise.P2p.AspNetCore.Services;
@@ -22,12 +23,10 @@ using Microsoft.Extensions.Options;
 /// </summary>
 public static class ServiceCollectionExtensions
 {
-    private sealed record AspNetCoreSerializationMarker;
-
     internal static void TryAddAspNetCoreSerialization(IServiceCollection services)
     {
         var tracker = P2pMeshRegistrationTracker.GetOrCreate(services);
-        if (!tracker.TryRegister<AspNetCoreSerializationMarker>("AspNetCoreSerialization_Core", null))
+        if (!tracker.TryRegister("Global", "AspNetCoreSerialization"))
         {
             return;
         }
@@ -73,58 +72,61 @@ public static class ServiceCollectionExtensions
         Action<AspNetCoreTransportOptions>? configureOptions = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(builder.Services);
 
-        Action<AspNetCoreTransportOptions> configAction = options => 
-        {
-            configureOptions?.Invoke(options);
-        };
-
+        var meshId = CrdtStringPool.Shared.GetOrAdd(builder.MeshId);
         var tracker = P2pMeshRegistrationTracker.GetOrCreate(builder.Services);
-        if (!tracker.TryRegister(builder.MeshId + "_AspNetCoreTransport", configAction))
+        if (!tracker.TryRegister(meshId, configureOptions))
         {
             return builder;
         }
 
-        builder.Services.Configure(builder.MeshId, configAction);
+        if (configureOptions is null)
+        {
+            builder.Services.Configure<AspNetCoreTransportOptions>(meshId, _ => { });
+        }
+        else
+        {
+            builder.Services.Configure(meshId, configureOptions);
+        }
 
         TryAddAspNetCoreSerialization(builder.Services);
 
-        // Map unified Core HTTP dispatcher mechanisms globally across explicit isolated meshes safely natively.
         builder.Services.AddP2pHttpCore();
 
-        builder.Services.AddHttpClient($"{builder.MeshId}_P2pAspNetCoreTransport")
+        builder.Services.AddHttpClient($"{meshId}_P2pAspNetCoreTransport")
             .ConfigurePrimaryHttpMessageHandler(sp =>
             {
                 var handler = new HttpClientHandler();
                 var optionsMonitor = sp.GetRequiredService<IOptionsMonitor<AspNetCoreTransportOptions>>();
-                var options = optionsMonitor.Get(builder.MeshId);
-                
+                var options = optionsMonitor.Get(meshId);
+
                 if (options.IgnoreOutboundSslErrors)
                 {
                     handler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
                 }
-                
+
                 return handler;
             });
 
-        builder.Services.AddKeyedSingleton<PeerEndpoint>(builder.MeshId, (sp, key) =>
+        builder.Services.AddKeyedSingleton<PeerEndpoint>(meshId, (sp, key) =>
         {
             var options = sp.GetRequiredService<IOptionsMonitor<AspNetCoreTransportOptions>>().Get((string)key!);
             return new AspNetCorePeerEndpoint(options.AdvertisedHost, options.AdvertisedPort);
         });
 
-        builder.Services.AddKeyedSingleton<ITransport>(builder.MeshId, (sp, key) =>
+        builder.Services.AddKeyedSingleton<ITransport>(meshId, (sp, key) =>
             new AspNetCoreTransport(
-                (string)key!,
+                CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<AspNetCoreTransportOptions>>(),
                 sp.GetRequiredService<IHttpClientFactory>(),
                 sp.GetRequiredKeyedService<IMeshWireEncoder>(key),
                 sp.GetRequiredService<ILogger<AspNetCoreTransport>>(),
                 sp.GetService<System.Diagnostics.Metrics.IMeterFactory>()));
 
-        builder.Services.AddKeyedSingleton<ITransportListener>(builder.MeshId, (sp, key) =>
+        builder.Services.AddKeyedSingleton<ITransportListener>(meshId, (sp, key) =>
             new AspNetCoreTransportListener(
-                (string)key!,
+                CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<AspNetCoreTransportOptions>>(),
                 sp.GetRequiredService<IHttpInboundDispatcher>(),
                 sp.GetRequiredService<ILogger<AspNetCoreTransportListener>>(),

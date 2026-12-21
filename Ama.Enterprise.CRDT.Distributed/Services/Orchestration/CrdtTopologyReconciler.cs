@@ -43,41 +43,15 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
     private IScopeTopologyProvider? cachedTopologyProvider;
     private volatile bool optionalServicesResolved;
 
+    private IDocumentDemotionCoordinator? cachedDemotionCoordinator;
+    private IDocumentPromoter? cachedDocumentPromoter;
+    private ICrdtDocumentOrchestrator? cachedOrchestrator;
+    private int orchestratorResolved;
     private readonly Lock epochLock = new();
-    private readonly ConcurrentDictionary<string, PendingDocumentDemotionState> inFlightDemotions = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, int> inFlightDemotionCountsByShard = new(StringComparer.Ordinal);
     private RingTopologyEpochDto lastRebalancedEpoch = RingTopologyEpochDto.Uninitialized;
     private long lastCatalogReconciledRegistryVersion = -1;
     private long lastCatalogReconciledNonDeltaVersion = -1;
     private int lastCatalogReconciledEntryCount = -1;
-
-    private readonly record struct DemotedDocumentEntry(string CompositeKey, IDistributedCrdtDocument Document);
-
-    private sealed class PendingDocumentDemotionState(
-        string compositeKey,
-        string canonicalKey,
-        IDistributedCrdtDocument document)
-    {
-        public const int StateInFlight = 0;
-        public const int StateCheckpointedAndFinalizing = 1;
-        public const int StateReclaimed = 2;
-
-        private int shardCountReleased;
-
-        public string CompositeKey { get; } = compositeKey;
-
-        public string CanonicalKey { get; } = canonicalKey;
-
-        public string ShardId { get; } = document.ShardId;
-
-        public IDistributedCrdtDocument Document { get; } = document;
-
-        public TaskCompletionSource CompletionTcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public int State;
-
-        public bool TryMarkShardCountReleased() => Interlocked.Exchange(ref shardCountReleased, 1) == 0;
-    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CrdtTopologyReconciler"/> class.
@@ -96,7 +70,9 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         ICrdtStringPool? stringPool = null,
         IDemotedShardHandoffRegistry? handoffRegistry = null,
         ICrdtSnapshotPullCoordinator? pullCoordinator = null,
-        IShardCatalogIndex? shardCatalogIndex = null)
+        IShardCatalogIndex? shardCatalogIndex = null,
+        IDocumentDemotionCoordinator? demotionCoordinator = null,
+        IDocumentPromoter? documentPromoter = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -113,6 +89,8 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         this.cachedHandoffRegistry = handoffRegistry;
         this.cachedPullCoordinator = pullCoordinator;
         this.cachedShardCatalogIndex = shardCatalogIndex;
+        this.cachedDemotionCoordinator = demotionCoordinator;
+        this.cachedDocumentPromoter = documentPromoter;
         this.stringPool = stringPool ?? CrdtStringPool.Shared;
     }
 
@@ -588,8 +566,8 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         var promotedCount = 0;
         var demotedCount = 0;
         var deletedCount = 0;
-        var demotedDocs = new List<DemotedDocumentEntry>();
-        Dictionary<string, HashSet<string>>? demotedCatalogKeysByShard = null;
+        var demotedDocs = new List<DemotedDocumentEntryDto>();
+        IDictionary<string, ISet<string>>? demotedCatalogKeysByShard = null;
         HashSet<string>? localCandidateShardsForPull = null;
         HashSet<string>? validCatalogKeys = cachedShardCatalogIndex != null
             ? new HashSet<string>(Math.Max(16, registryMap.Count), StringComparer.Ordinal)
@@ -661,7 +639,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                         RecordDemotedCatalogKey(ref demotedCatalogKeysByShard, activeDoc.ShardId, compositeKey);
                         if (activeDocuments.TryRemove(compositeKey, out var removedDoc))
                         {
-                            demotedDocs.Add(new DemotedDocumentEntry(compositeKey, removedDoc));
+                            demotedDocs.Add(new DemotedDocumentEntryDto(compositeKey, removedDoc));
                             logger.LogDebug("Removed CRDT document footprint: {DocumentId} ({TypeAlias})", entry.DocumentId, entry.TypeAlias);
                         }
                     }
@@ -737,7 +715,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
                 var demoteKey = toDemote[i];
                 if (activeDocuments.TryRemove(demoteKey, out var doc))
                 {
-                    demotedDocs.Add(new DemotedDocumentEntry(demoteKey, doc));
+                    demotedDocs.Add(new DemotedDocumentEntryDto(demoteKey, doc));
                     logger.LogDebug("Removed CRDT document footprint: {DocumentId} ({TypeAlias})", doc.DocumentId, doc.TypeAlias);
                 }
             }
@@ -745,13 +723,11 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
 
         if (demotedDocs.Count > 0)
         {
-            demotedCount = ScheduleDemotionsOnDocumentStripes(
+            demotedCount = ResolveDemotionCoordinator(versionVectorManager).ScheduleDemotionsOnDocumentStripes(
                 registry,
                 demotedDocs,
                 demotedCatalogKeysByShard,
-                activeDocuments,
-                shardIdCache,
-                versionVectorManager);
+                activeDocuments);
         }
 
         PruneStaleShardsFromVersionVectorManager(registry, activeDocuments, demotedCatalogKeysByShard, versionVectorManager);
@@ -881,30 +857,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
     [StripeExecutionContext]
     public bool TryReclaimInFlightDemotedDocument(string compositeKey, out IDistributedCrdtDocument? document)
     {
-        document = null;
-        if (string.IsNullOrWhiteSpace(compositeKey))
-        {
-            return false;
-        }
-
-        if (!inFlightDemotions.TryGetValue(compositeKey, out var pendingState))
-        {
-            return false;
-        }
-
-        if (Interlocked.CompareExchange(
-                ref pendingState.State,
-                PendingDocumentDemotionState.StateReclaimed,
-                PendingDocumentDemotionState.StateInFlight) != PendingDocumentDemotionState.StateInFlight)
-        {
-            return false;
-        }
-
-        inFlightDemotions.TryRemove(new KeyValuePair<string, PendingDocumentDemotionState>(compositeKey, pendingState));
-        ReleaseInFlightShardCount(pendingState);
-        pendingState.CompletionTcs.TrySetResult();
-        document = pendingState.Document;
-        return true;
+        return ResolveDemotionCoordinator().TryReclaimInFlightDemotedDocument(compositeKey, out document);
     }
 
     /// <summary>
@@ -912,98 +865,24 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
     /// </summary>
     internal bool TryGetInFlightDemotingDocument(string compositeKey, out IDistributedCrdtDocument? document)
     {
-        document = null;
-        if (string.IsNullOrWhiteSpace(compositeKey))
-        {
-            return false;
-        }
-
-        if (inFlightDemotions.TryGetValue(compositeKey, out var pendingState) &&
-            Volatile.Read(ref pendingState.State) == PendingDocumentDemotionState.StateInFlight)
-        {
-            document = pendingState.Document;
-            return true;
-        }
-
-        return false;
+        return ResolveDemotionCoordinator().TryGetInFlightDemotingDocument(compositeKey, out document);
     }
 
     /// <inheritdoc />
     [ForbidFromStripeContext]
-    public async Task WaitForPendingDemotionsAsync(CancellationToken cancellationToken = default)
+    public Task WaitForPendingDemotionsAsync(CancellationToken cancellationToken = default)
     {
-        if (inFlightDemotions.IsEmpty)
-        {
-            return;
-        }
-
-        var stripePool = serviceProvider.GetService<IDocumentCommandStripePool>();
-        if (stripePool is { IsCurrentThreadStripeProcessor: true })
-        {
-            throw new InvalidOperationException(
-                "Cross-stripe synchronous demotion wait forbidden: WaitForPendingDemotionsAsync cannot be awaited from inside an active command stripe worker.");
-        }
-
-        while (!inFlightDemotions.IsEmpty)
-        {
-            List<Task>? pendingTasks = null;
-            foreach (var kvp in inFlightDemotions)
-            {
-                pendingTasks ??= new List<Task>();
-                pendingTasks.Add(kvp.Value.CompletionTcs.Task);
-            }
-
-            if (pendingTasks is null || pendingTasks.Count == 0)
-            {
-                break;
-            }
-
-            await Task.WhenAll(pendingTasks).WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
+        return ResolveDemotionCoordinator().WaitForPendingDemotionsAsync(cancellationToken);
     }
 
     /// <inheritdoc />
     [ForbidFromStripeContext]
-    public async Task WaitForDocumentDemotionIfPendingAsync(
+    public Task WaitForDocumentDemotionIfPendingAsync(
         string documentId,
         string? typeAlias = null,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(documentId) || inFlightDemotions.IsEmpty)
-        {
-            return;
-        }
-
-        var stripePool = serviceProvider.GetService<IDocumentCommandStripePool>();
-        if (stripePool is { IsCurrentThreadStripeProcessor: true })
-        {
-            return;
-        }
-
-        if (!string.IsNullOrWhiteSpace(typeAlias))
-        {
-            var compositeKey = CrdtRegistryEntry.GetRegistryKey(typeAlias, documentId);
-            if (inFlightDemotions.TryGetValue(compositeKey, out var exactPending))
-            {
-                await exactPending.CompletionTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-                return;
-            }
-        }
-
-        if (inFlightDemotions.TryGetValue(documentId, out var directPending))
-        {
-            await directPending.CompletionTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        foreach (var kvp in inFlightDemotions)
-        {
-            if (string.Equals(kvp.Value.Document.DocumentId, documentId, StringComparison.Ordinal) &&
-                (string.IsNullOrWhiteSpace(typeAlias) || string.Equals(kvp.Value.Document.TypeAlias, typeAlias, StringComparison.Ordinal)))
-            {
-                await kvp.Value.CompletionTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-        }
+        return ResolveDemotionCoordinator().WaitForDocumentDemotionIfPendingAsync(documentId, typeAlias, cancellationToken);
     }
 
     private void EnsureServicesResolved()
@@ -1018,6 +897,8 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         cachedHandoffRegistry ??= serviceProvider.GetService<IDemotedShardHandoffRegistry>();
         cachedPullCoordinator ??= serviceProvider.GetService<ICrdtSnapshotPullCoordinator>();
         cachedShardCatalogIndex ??= serviceProvider.GetService<IShardCatalogIndex>();
+        cachedDemotionCoordinator ??= serviceProvider.GetService<IDocumentDemotionCoordinator>();
+        cachedDocumentPromoter ??= serviceProvider.GetService<IDocumentPromoter>();
         cachedPeerRegistry = serviceProvider.GetService<IPeerRegistry>();
         cachedTopologyProvider = serviceProvider.GetService<IScopeTopologyProvider>();
         optionalServicesResolved = true;
@@ -1027,6 +908,67 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
     {
         EnsureServicesResolved();
         return cachedVersionVectorManager ??= serviceProvider.GetRequiredService<IShardVersionVectorManager>();
+    }
+
+    private IDocumentDemotionCoordinator ResolveDemotionCoordinator(IShardVersionVectorManager? resolvedVersionVectorManager = null)
+    {
+        EnsureServicesResolved();
+        if (cachedDemotionCoordinator is not null)
+        {
+            return cachedDemotionCoordinator;
+        }
+
+        var vvm = resolvedVersionVectorManager ?? ResolveVersionVectorManager();
+        var fallback = new DocumentDemotionCoordinator(
+            distributionManager,
+            vvm,
+            serviceProvider.GetService<ILogger<DocumentDemotionCoordinator>>()
+                ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<DocumentDemotionCoordinator>.Instance,
+            serviceProvider.GetService<IDocumentCommandStripePool>(),
+            cachedHandoffRegistry,
+            cachedShardCatalogIndex);
+
+        return Interlocked.CompareExchange(ref cachedDemotionCoordinator, fallback, null) ?? fallback;
+    }
+
+    private IDocumentPromoter ResolveDocumentPromoter(IShardVersionVectorManager? resolvedVersionVectorManager = null)
+    {
+        EnsureServicesResolved();
+        if (cachedDocumentPromoter is not null)
+        {
+            return cachedDocumentPromoter;
+        }
+
+        var vvm = resolvedVersionVectorManager ?? ResolveVersionVectorManager();
+        var fallback = new DocumentPromoter(
+            serviceProvider,
+            serviceProvider.GetService<IActiveDocumentCatalog>(),
+            cachedShardCatalogIndex,
+            distributionManager,
+            vvm,
+            serviceProvider.GetService<IDocumentCommandPipeline>(),
+            telemetry,
+            stringPool,
+            Options.Create(options),
+            logger,
+            ResolveDemotionCoordinator(vvm),
+            cachedHandoffRegistry,
+            cachedPullCoordinator);
+
+        return Interlocked.CompareExchange(ref cachedDocumentPromoter, fallback, null) ?? fallback;
+    }
+
+    private ICrdtDocumentOrchestrator? ResolveOrchestrator()
+    {
+        if (Volatile.Read(ref orchestratorResolved) != 0)
+        {
+            return Volatile.Read(ref cachedOrchestrator);
+        }
+
+        var resolved = serviceProvider.GetService<ICrdtDocumentOrchestrator>();
+        Volatile.Write(ref cachedOrchestrator, resolved);
+        Volatile.Write(ref orchestratorResolved, 1);
+        return resolved;
     }
 
     private bool CanUsePureRingEpochGuard()
@@ -1055,71 +997,16 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
         IShardVersionVectorManager versionVectorManager,
         CancellationToken cancellationToken)
     {
-        if (TryReclaimInFlightDemotedDocument(compositeKey, out var reclaimedDoc) && reclaimedDoc is not null)
-        {
-            if (activeDocuments.TryAdd(compositeKey, reclaimedDoc))
-            {
-                EnsureServicesResolved();
-                cachedShardCatalogIndex?.IndexDocument(reclaimedDoc.ShardId, compositeKey);
-                versionVectorManager.EnsureShardRegistered(reclaimedDoc.ShardId);
-                if (cachedHandoffRegistry != null && cachedHandoffRegistry.TryRemoveHandoffShard(reclaimedDoc.ShardId, out var restoredFromReclaim))
-                {
-                    versionVectorManager.MergeShardState(
-                        reclaimedDoc.ShardId,
-                        new Ama.CRDT.Models.ShardVersionVectorMap { [reclaimedDoc.ShardId] = restoredFromReclaim.FinalDvv });
-                }
+        var outcome = await ResolveDocumentPromoter(versionVectorManager).PromoteKnownLocalEntryAsync(
+            entry,
+            compositeKey,
+            factory,
+            activeDocuments,
+            orchestrator: null,
+            notifySnapshotPull: false,
+            cancellationToken).ConfigureAwait(false);
 
-                logger.LogDebug("Reclaimed in-flight demoting CRDT document into active ownership: {DocumentId} ({TypeAlias})", entry.DocumentId, entry.TypeAlias);
-                return true;
-            }
-
-            try
-            {
-                if (reclaimedDoc is IDisposable disposableReclaimed)
-                {
-                    disposableReclaimed.Dispose();
-                }
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-
-            return false;
-        }
-
-        var doc = factory.CreateDocument(serviceProvider, entry.DocumentId);
-        await doc.InitializeAsync(cancellationToken).ConfigureAwait(false);
-
-        if (activeDocuments.TryAdd(compositeKey, doc))
-        {
-            EnsureServicesResolved();
-            cachedShardCatalogIndex?.IndexDocument(doc.ShardId, compositeKey);
-            telemetry.RecordOrchestratorDocumentCreated(entry.DocumentId);
-            logger.LogDebug("Mapped new active CRDT document: {DocumentId} ({TypeAlias})", entry.DocumentId, entry.TypeAlias);
-            versionVectorManager.EnsureShardRegistered(doc.ShardId);
-
-            if (cachedHandoffRegistry != null && cachedHandoffRegistry.TryRemoveHandoffShard(doc.ShardId, out var restoredHandoff))
-            {
-                versionVectorManager.MergeShardState(
-                    doc.ShardId,
-                    new Ama.CRDT.Models.ShardVersionVectorMap { [doc.ShardId] = restoredHandoff.FinalDvv });
-            }
-
-            return true;
-        }
-
-        try
-        {
-            if (doc is IDisposable disposable)
-            {
-                disposable.Dispose();
-            }
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-
-        return false;
+        return outcome.WasNewlyPromoted;
     }
 
     [StripeExecutionContext]
@@ -1195,366 +1082,6 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
     }
 
     [StripeExecutionContext]
-    private int ScheduleDemotionsOnDocumentStripes(
-        IDistributedCrdtDocument<CrdtRegistryState> registry,
-        IReadOnlyList<DemotedDocumentEntry> docs,
-        Dictionary<string, HashSet<string>>? demotedCatalogKeysByShard,
-        ConcurrentDictionary<string, IDistributedCrdtDocument> activeDocuments,
-        ConcurrentDictionary<string, string> shardIdCache,
-        IShardVersionVectorManager versionVectorManager)
-    {
-        EnsureServicesResolved();
-
-        var activeShards = new HashSet<string>(StringComparer.Ordinal)
-        {
-            registry.ShardId
-        };
-
-        foreach (var remainingDoc in activeDocuments.Values)
-        {
-            activeShards.Add(remainingDoc.ShardId);
-        }
-
-        // Pre-record initial handoff metadata before any shard pruning so anti-entropy advisories never observe a causal gap
-        // while each demoted document drains its own worker stripe asynchronously.
-        if (cachedHandoffRegistry != null)
-        {
-            Dictionary<string, HashSet<string>>? initialKeysByShard = null;
-            Dictionary<string, IDistributedCrdtDocument>? representativeDocByShard = null;
-
-            for (int i = 0; i < docs.Count; i++)
-            {
-                var demotedDoc = docs[i].Document;
-                var demotedShardId = demotedDoc.ShardId;
-                if (activeShards.Contains(demotedShardId))
-                {
-                    continue;
-                }
-
-                initialKeysByShard ??= new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-                if (!initialKeysByShard.TryGetValue(demotedShardId, out var keySet))
-                {
-                    keySet = new HashSet<string>(StringComparer.Ordinal);
-                    if (demotedCatalogKeysByShard != null &&
-                        demotedCatalogKeysByShard.TryGetValue(demotedShardId, out var catalogKeySet))
-                    {
-                        keySet.UnionWith(catalogKeySet);
-                    }
-
-                    initialKeysByShard[demotedShardId] = keySet;
-                    representativeDocByShard ??= new Dictionary<string, IDistributedCrdtDocument>(StringComparer.Ordinal);
-                    representativeDocByShard[demotedShardId] = demotedDoc;
-                }
-
-                var canonicalKey = string.IsNullOrWhiteSpace(demotedDoc.TypeAlias)
-                    ? demotedDoc.DocumentId
-                    : CrdtRegistryEntry.GetRegistryKey(demotedDoc.TypeAlias, demotedDoc.DocumentId);
-                keySet.Add(canonicalKey);
-            }
-
-            if (initialKeysByShard is { Count: > 0 })
-            {
-                foreach (var shardKvp in initialKeysByShard)
-                {
-                    var demotedShardId = shardKvp.Key;
-                    var docKeys = new List<string>(shardKvp.Value.Count);
-                    foreach (var key in shardKvp.Value)
-                    {
-                        docKeys.Add(key);
-                    }
-
-                    var shardSnapshot = versionVectorManager.GetShardSnapshot(demotedShardId);
-                    if (!shardSnapshot.TryGetValue(demotedShardId, out var initialDvv))
-                    {
-                        if (representativeDocByShard != null &&
-                            representativeDocByShard.TryGetValue(demotedShardId, out var repDoc) &&
-                            repDoc.GetLocalState().TryGetValue(demotedShardId, out var repDvv))
-                        {
-                            initialDvv = repDvv;
-                        }
-                        else
-                        {
-                            initialDvv = new Ama.CRDT.Models.DottedVersionVector();
-                        }
-                    }
-
-                    cachedHandoffRegistry.RecordDemotedShard(demotedShardId, initialDvv, docKeys);
-                }
-            }
-        }
-
-        var scheduledDemotions = 0;
-        for (int i = 0; i < docs.Count; i++)
-        {
-            var demotedEntry = docs[i];
-            var doc = demotedEntry.Document;
-            var canonicalKey = string.IsNullOrWhiteSpace(doc.TypeAlias)
-                ? doc.DocumentId
-                : CrdtRegistryEntry.GetRegistryKey(doc.TypeAlias, doc.DocumentId);
-
-            var pendingState = new PendingDocumentDemotionState(demotedEntry.CompositeKey, canonicalKey, doc);
-            IncrementInFlightDemotionCount(pendingState.ShardId);
-            inFlightDemotions[demotedEntry.CompositeKey] = pendingState;
-
-            if (doc is IDemotableCrdtDocument demotableDoc)
-            {
-                var scheduled = demotableDoc.TryScheduleDemotionOnOwnStripe(
-                    (_, ct) => FinalizeScheduledDocumentDemotionAsync(
-                        registry,
-                        pendingState,
-                        activeDocuments,
-                        shardIdCache,
-                        versionVectorManager,
-                        ct));
-
-                if (scheduled)
-                {
-                    scheduledDemotions++;
-                    continue;
-                }
-
-                // Fallback only if the stripe pool or document was already disposed during node shutdown
-                inFlightDemotions.TryRemove(new KeyValuePair<string, PendingDocumentDemotionState>(demotedEntry.CompositeKey, pendingState));
-                ReleaseInFlightShardCount(pendingState);
-                pendingState.CompletionTcs.TrySetResult();
-                DisposeDocumentQuietly(doc);
-            }
-            else
-            {
-                scheduledDemotions++;
-                RunDetachedFallbackDemotion(
-                    registry,
-                    pendingState,
-                    activeDocuments,
-                    shardIdCache,
-                    versionVectorManager);
-            }
-        }
-
-        return scheduledDemotions;
-    }
-
-    [AllowDetachedStripeDispatch]
-    private void RunDetachedFallbackDemotion(
-        IDistributedCrdtDocument<CrdtRegistryState> registry,
-        PendingDocumentDemotionState pendingState,
-        ConcurrentDictionary<string, IDistributedCrdtDocument> activeDocuments,
-        ConcurrentDictionary<string, string> shardIdCache,
-        IShardVersionVectorManager versionVectorManager)
-    {
-        _ = DetachedTaskRunner.Run(async () =>
-        {
-            try
-            {
-                await pendingState.Document.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-                await pendingState.Document.CheckpointAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(
-                    ex,
-                    "Failed to flush and checkpoint document {DocumentId} ({TypeAlias}) prior to fallback shard demotion.",
-                    pendingState.Document.DocumentId,
-                    pendingState.Document.TypeAlias);
-            }
-            finally
-            {
-                await FinalizeScheduledDocumentDemotionAsync(
-                    registry,
-                    pendingState,
-                    activeDocuments,
-                    shardIdCache,
-                    versionVectorManager,
-                    CancellationToken.None).ConfigureAwait(false);
-            }
-        }, CancellationToken.None);
-    }
-
-    [StripeExecutionContext]
-    private async ValueTask FinalizeScheduledDocumentDemotionAsync(
-        IDistributedCrdtDocument<CrdtRegistryState> registry,
-        PendingDocumentDemotionState pendingState,
-        ConcurrentDictionary<string, IDistributedCrdtDocument> activeDocuments,
-        ConcurrentDictionary<string, string> shardIdCache,
-        IShardVersionVectorManager versionVectorManager,
-        CancellationToken cancellationToken)
-    {
-        var doc = pendingState.Document;
-        try
-        {
-            if (Interlocked.CompareExchange(
-                    ref pendingState.State,
-                    PendingDocumentDemotionState.StateCheckpointedAndFinalizing,
-                    PendingDocumentDemotionState.StateInFlight) != PendingDocumentDemotionState.StateInFlight)
-            {
-                return;
-            }
-
-            EnsureServicesResolved();
-            var registryMap = registry.ReadData().Documents;
-            var isTombstoned =
-                (registryMap.TryGetValue(pendingState.CanonicalKey, out var regEntry) && regEntry is { IsDeleted: true }) ||
-                (registryMap.TryGetValue(doc.DocumentId, out regEntry) &&
-                 regEntry is { IsDeleted: true } &&
-                 (string.IsNullOrWhiteSpace(doc.TypeAlias) || string.Equals(regEntry.TypeAlias, doc.TypeAlias, StringComparison.Ordinal)));
-
-            var returnedToLocal = false;
-            if (!isTombstoned)
-            {
-                try
-                {
-                    returnedToLocal = await distributionManager.IsShardLocalAsync(doc.ShardId, cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    returnedToLocal = false;
-                }
-            }
-
-            if (returnedToLocal && activeDocuments.TryAdd(pendingState.CompositeKey, doc))
-            {
-                ReleaseInFlightShardCount(pendingState);
-                cachedShardCatalogIndex?.IndexDocument(doc.ShardId, pendingState.CompositeKey);
-                versionVectorManager.EnsureShardRegistered(doc.ShardId);
-                if (cachedHandoffRegistry != null && cachedHandoffRegistry.TryRemoveHandoffShard(doc.ShardId, out var restoredHandoff))
-                {
-                    versionVectorManager.MergeShardState(
-                        doc.ShardId,
-                        new Ama.CRDT.Models.ShardVersionVectorMap { [doc.ShardId] = restoredHandoff.FinalDvv });
-                }
-
-                logger.LogDebug(
-                    "Restored active CRDT document {DocumentId} ({TypeAlias}) after ring flap returned shard {ShardId} to local ownership.",
-                    doc.DocumentId,
-                    doc.TypeAlias,
-                    doc.ShardId);
-                return;
-            }
-
-            var demotedShardId = pendingState.ShardId;
-            var remainingInFlightForShard = ReleaseInFlightShardCount(pendingState);
-
-            if (isTombstoned)
-            {
-                cachedShardCatalogIndex?.RemoveDocument(pendingState.CompositeKey);
-                cachedShardCatalogIndex?.RemoveDocument(pendingState.CanonicalKey);
-                cachedHandoffRegistry?.RemoveDocumentKey(demotedShardId, pendingState.CompositeKey);
-                cachedHandoffRegistry?.RemoveDocumentKey(demotedShardId, pendingState.CanonicalKey);
-            }
-
-            if (remainingInFlightForShard == 0)
-            {
-                var shardStillActive = IsShardReferencedByActiveDocuments(registry, activeDocuments, demotedShardId);
-                if (!shardStillActive)
-                {
-                    if (cachedHandoffRegistry != null && !isTombstoned)
-                    {
-                        var shardSnapshot = versionVectorManager.GetShardSnapshot(demotedShardId);
-                        if (!shardSnapshot.TryGetValue(demotedShardId, out var finalDvv))
-                        {
-                            var docLocalState = doc.GetLocalState();
-                            if (!docLocalState.TryGetValue(demotedShardId, out finalDvv))
-                            {
-                                finalDvv = new Ama.CRDT.Models.DottedVersionVector();
-                            }
-                        }
-
-                        cachedHandoffRegistry.RecordDemotedShard(demotedShardId, finalDvv, [pendingState.CanonicalKey]);
-                    }
-
-                    if (!HasInFlightDemotionsForShard(demotedShardId))
-                    {
-                        versionVectorManager.RemoveShard(demotedShardId);
-                    }
-                }
-            }
-
-            DisposeDocumentQuietly(doc);
-        }
-        finally
-        {
-            ReleaseInFlightShardCount(pendingState);
-            inFlightDemotions.TryRemove(new KeyValuePair<string, PendingDocumentDemotionState>(pendingState.CompositeKey, pendingState));
-            pendingState.CompletionTcs.TrySetResult();
-        }
-    }
-
-    private static bool IsShardReferencedByActiveDocuments(
-        IDistributedCrdtDocument<CrdtRegistryState> registry,
-        ConcurrentDictionary<string, IDistributedCrdtDocument> activeDocuments,
-        string shardId)
-    {
-        if (string.Equals(registry.ShardId, shardId, StringComparison.Ordinal))
-        {
-            return true;
-        }
-
-        foreach (var remainingDoc in activeDocuments.Values)
-        {
-            if (string.Equals(remainingDoc.ShardId, shardId, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private void IncrementInFlightDemotionCount(string shardId)
-    {
-        inFlightDemotionCountsByShard.AddOrUpdate(
-            shardId,
-            1,
-            static (_, current) => current + 1);
-    }
-
-    private int ReleaseInFlightShardCount(PendingDocumentDemotionState pendingState)
-    {
-        if (!pendingState.TryMarkShardCountReleased())
-        {
-            return inFlightDemotionCountsByShard.TryGetValue(pendingState.ShardId, out var existing)
-                ? Math.Max(0, existing)
-                : 0;
-        }
-
-        var shardId = pendingState.ShardId;
-        while (inFlightDemotionCountsByShard.TryGetValue(shardId, out var current))
-        {
-            if (current <= 1)
-            {
-                if (inFlightDemotionCountsByShard.TryRemove(new KeyValuePair<string, int>(shardId, current)))
-                {
-                    return 0;
-                }
-            }
-            else if (inFlightDemotionCountsByShard.TryUpdate(shardId, current - 1, current))
-            {
-                return current - 1;
-            }
-        }
-
-        return 0;
-    }
-
-    private bool HasInFlightDemotionsForShard(string shardId)
-    {
-        return inFlightDemotionCountsByShard.TryGetValue(shardId, out var count) && count > 0;
-    }
-
-    private static void DisposeDocumentQuietly(IDistributedCrdtDocument doc)
-    {
-        try
-        {
-            if (doc is IDisposable disposable)
-            {
-                disposable.Dispose();
-            }
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-    }
-
     private void NotifyPromotedShardsForPull(IEnumerable<string> shardIds)
     {
         if (!options.EnableSharding)
@@ -1562,25 +1089,18 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
             return;
         }
 
-        EnsureServicesResolved();
-        if (cachedPullCoordinator == null)
-        {
-            return;
-        }
-
-        var orchestrator = serviceProvider.GetService<ICrdtDocumentOrchestrator>();
-        if (orchestrator != null)
-        {
-            cachedPullCoordinator.NotifyLocalShardsPromoted(orchestrator, shardIds);
-        }
+        ResolveDocumentPromoter().NotifyShardsPromoted(
+            ResolveOrchestrator(),
+            shardIds,
+            respectShardingOption: true);
     }
 
     private static void RecordDemotedCatalogKey(
-        ref Dictionary<string, HashSet<string>>? demotedCatalogKeysByShard,
+        ref IDictionary<string, ISet<string>>? demotedCatalogKeysByShard,
         string shardId,
         string compositeKey)
     {
-        demotedCatalogKeysByShard ??= new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        demotedCatalogKeysByShard ??= new Dictionary<string, ISet<string>>(StringComparer.Ordinal);
         if (!demotedCatalogKeysByShard.TryGetValue(shardId, out var keySet))
         {
             keySet = new HashSet<string>(StringComparer.Ordinal);
@@ -1626,7 +1146,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
     private void PruneStaleShardsFromVersionVectorManager(
         IDistributedCrdtDocument<CrdtRegistryState> registry,
         ConcurrentDictionary<string, IDistributedCrdtDocument> activeDocuments,
-        Dictionary<string, HashSet<string>>? demotedCatalogKeysByShard,
+        IDictionary<string, ISet<string>>? demotedCatalogKeysByShard,
         IShardVersionVectorManager versionVectorManager)
     {
         if (!options.EnableSharding || activeDocuments.IsEmpty)
@@ -1646,13 +1166,7 @@ public sealed class CrdtTopologyReconciler : ICrdtTopologyReconciler
             activeShards.Add(remainingDoc.ShardId);
         }
 
-        foreach (var inFlightShardKvp in inFlightDemotionCountsByShard)
-        {
-            if (inFlightShardKvp.Value > 0)
-            {
-                activeShards.Add(inFlightShardKvp.Key);
-            }
-        }
+        ResolveDemotionCoordinator(versionVectorManager).AddInFlightDemotingShards(activeShards);
 
         var currentSnapshot = versionVectorManager.GetFullSnapshot();
 

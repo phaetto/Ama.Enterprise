@@ -7,7 +7,7 @@ using Ama.Enterprise.P2p.Models.Core;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// Evaluates and authorizes peers utilizing mapped dynamic claims bypassing standard mutual TLS natively explicitly.
+/// Authenticates peers using session tokens (such as JWTs) and records validated <see cref="SessionContext"/> entries in <see cref="IPeerSessionRegistry"/>.
 /// </summary>
 public sealed class SessionPeerAuthenticator : IPeerAuthenticator
 {
@@ -47,12 +47,12 @@ public sealed class SessionPeerAuthenticator : IPeerAuthenticator
     {
         if (node.Id.Value == Guid.Empty)
         {
-            throw new ArgumentException("Peer ID bounds map empty explicit limits.", nameof(node));
+            throw new ArgumentException("Peer ID cannot be empty.", nameof(node));
         }
 
         if (handshakeData.IsEmpty)
         {
-            logger.LogWarning("[{MeshId}] Node {PeerId} dropped structurally parsing empty authentication limits.", meshId, node.Id.Value);
+            logger.LogWarning("[{MeshId}] Peer {PeerId} provided empty session handshake data. Authentication failed.", meshId, node.Id.Value);
             return false;
         }
 
@@ -62,16 +62,16 @@ public sealed class SessionPeerAuthenticator : IPeerAuthenticator
             if (session.HasValue)
             {
                 await sessionRegistry.AddOrUpdateSessionAsync(meshId, node.Id, session.Value, cancellationToken).ConfigureAwait(false);
-                logger.LogDebug("[{MeshId}] Authorized dynamic target mapping session explicitly for node {PeerId}.", meshId, node.Id.Value);
+                logger.LogDebug("[{MeshId}] Authenticated peer {PeerId} and registered session successfully.", meshId, node.Id.Value);
                 return true;
             }
 
-            logger.LogWarning("[{MeshId}] Validation constraints mapping explicit bounds dropped generic node {PeerId}.", meshId, node.Id.Value);
+            logger.LogWarning("[{MeshId}] Session token validation failed for peer {PeerId}.", meshId, node.Id.Value);
             return false;
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "[{MeshId}] Native mapping boundaries failed decoding tokens mapping {PeerId}.", meshId, node.Id.Value);
+            logger.LogError(ex, "[{MeshId}] Failed to validate session token for peer {PeerId}.", meshId, node.Id.Value);
             return false;
         }
     }

@@ -58,9 +58,7 @@ internal sealed class CrdtMapReduceExecutor<TState, TInput, TAccumulate, TResult
         var replicaContext = scopedProvider.GetRequiredService<ReplicaContext>();
         var shardIdProvider = scopedProvider.GetRequiredService<IShardIdProvider>();
         var distributionManager = scopedProvider.GetRequiredService<IShardDistributionManager>();
-        var versionVectorManager = scopedProvider.GetService<IShardVersionVectorManager>();
-        var clusterStateTracker = scopedProvider.GetService<IClusterStateTracker>();
-        var pullCoordinator = scopedProvider.GetService<ICrdtSnapshotPullCoordinator>();
+        var shardHydrator = scopedProvider.GetRequiredService<IShardOnDemandHydrator>();
 
         var input = serializer.DeserializeFromBytes<TInput>(serializedInput);
         if (input is null)
@@ -79,12 +77,8 @@ internal sealed class CrdtMapReduceExecutor<TState, TInput, TAccumulate, TResult
         var localAccumulators = new List<TAccumulate>(targetDocumentIds.Count);
         List<string>? missingDocumentIds = null;
         Dictionary<string, bool>? shardLocalityCache = null;
-        var shardHydrator = new ShardOnDemandHydrator(
-            orchestrator,
-            replicaContext.ReplicaId,
-            versionVectorManager,
-            clusterStateTracker,
-            pullCoordinator);
+        var shardHydrationCache = new Dictionary<string, bool>(StringComparer.Ordinal);
+        IReadOnlyList<TrackedClusterPeerStateDto>? trackedPeersSnapshot = null;
 
         async ValueTask<bool> IsShardLocalCachedAsync(string targetShardId)
         {
@@ -114,8 +108,11 @@ internal sealed class CrdtMapReduceExecutor<TState, TInput, TAccumulate, TResult
             var isShardLocal = await IsShardLocalCachedAsync(shardId).ConfigureAwait(false);
             if (isShardLocal)
             {
-                var isHydrated = await shardHydrator.EnsureLocalShardHydratedAsync(shardId, cancellationToken).ConfigureAwait(false);
-                if (!isHydrated)
+                var hydration = await shardHydrator
+                    .EnsureLocalShardHydratedAsync(orchestrator, shardId, shardHydrationCache, trackedPeersSnapshot, cancellationToken)
+                    .ConfigureAwait(false);
+                trackedPeersSnapshot = hydration.TrackedPeersSnapshot;
+                if (!hydration.IsHydrated)
                 {
                     missingDocumentIds ??= new List<string>();
                     missingDocumentIds.Add(docId);

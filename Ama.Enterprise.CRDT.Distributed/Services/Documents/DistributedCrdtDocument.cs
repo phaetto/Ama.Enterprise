@@ -15,10 +15,7 @@ using Ama.CRDT.Services.Pooling;
 using Ama.CRDT.Services.Providers;
 using Ama.CRDT.Services.Serialization;
 using Ama.CRDT.Services.Versioning;
-using Ama.Enterprise.CRDT.Distributed;
-using Ama.Enterprise.CRDT.Distributed.Extensions;
 using Ama.Enterprise.CRDT.Distributed.Models;
-using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 using Ama.Enterprise.CRDT.Distributed.Services.Documents.Buffers;
@@ -46,33 +43,32 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     private readonly ICrdtMetadataManager metadataManager;
     private readonly ICrdtSerializer serializer;
     private readonly IDistributedCrdtStorage storage;
+    private readonly IDocumentIdProvider documentIdProvider;
     private readonly IShardDistributionManager distributionManager;
     private readonly IDocumentCommandPipeline commandPipeline;
     private readonly IDistributedCrdtTelemetry telemetry;
+    private readonly ICrdtMemoryEstimator memoryEstimator;
     private readonly ICrdtStringPool stringPool;
     private readonly ILogger<DistributedCrdtDocument<TState>> logger;
+    private readonly IAsyncCrdtPatcher? defaultPatcher;
     private readonly Ama.CRDT.Services.Journaling.ICrdtOperationJournal? operationJournal;
     private readonly StorageJournalForwarder? journalForwarder;
-    
+    private readonly ReplicaContext? replicaContext;
+    private readonly ICompactionPolicyFactory[] compactionPolicyFactories;
+    private readonly IDocumentPostMutationHook<TState>? postMutationHook;
+    private CrdtAotContext[]? aotContexts;
+
     private readonly IDocumentStateObserver<TState>[] stateObservers;
     private readonly IDocumentPatchObserver[] patchObservers;
 
-    private readonly bool activeSyncEnabled;
-    private readonly int activeSyncDebounceMs;
-    private readonly int activeSyncMaxBatchSize;
     private readonly bool avoidBlindWrites;
-    
+    private readonly ActiveSyncBatchDebouncer activeSyncDebouncer;
     private readonly ICrdtDocumentBuffer<TState> documentBuffer;
     private readonly SemaphoreSlim initializeLock = new(1, 1);
     private readonly TaskCompletionSource initializationGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int hasCompletedInitialStorageLoad;
     private int initializingCount;
     private int initializingOnTargetStripe;
-    
-    private readonly Lock debounceSyncRoot = new();
-    private List<CrdtOperation>? debounceBuffer;
-    private Timer? debounceTimer;
-    private Task? inFlightDebounceBroadcast;
 
     private long stateVersion = 1;
     private long nonDeltaStateVersion = 1;
@@ -86,7 +82,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
 
     /// <summary>
     /// Gets a monotonically increasing version counter incremented whenever the in-memory document buffer stores a full-document hydration,
-    /// snapshot merge, journal replay, reset, eviction, or non-delta registry mutation requiring a full catalog diff.
+    /// snapshot merge, journal replay, reset, eviction, or non-delta mutation requiring a full catalog diff.
     /// </summary>
     public long NonDeltaStateVersion => Volatile.Read(ref nonDeltaStateVersion);
 
@@ -126,6 +122,9 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     /// <inheritdoc />
     public CrdtDocument<TState> CurrentDocument => ReadFullDocument();
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="DistributedCrdtDocument{TState}"/> class.
+    /// </summary>
     public DistributedCrdtDocument(
         TState initialState,
         IServiceProvider serviceProvider,
@@ -143,11 +142,21 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         IShardDistributionManager distributionManager,
         IDocumentCommandPipeline commandPipeline,
         IDistributedCrdtTelemetry telemetry,
+        ICrdtMemoryEstimator memoryEstimator,
+        ICrdtStringPool stringPool,
         IEnumerable<IDocumentStateObserver<TState>> stateObservers,
         IEnumerable<IDocumentPatchObserver> patchObservers,
         string? typeAlias = null,
-        ICrdtStringPool? stringPool = null,
-        CrdtDocumentResidencyMode? residencyMode = null)
+        CrdtDocumentResidencyMode? residencyMode = null,
+        ICrdtPackedBufferLruCache? packedBufferLruCache = null,
+        IAsyncCrdtPatcher? patcher = null,
+        Ama.CRDT.Services.Journaling.ICrdtOperationJournal? operationJournal = null,
+        ReplicaContext? replicaContext = null,
+        CrdtScopeContext? scopeContext = null,
+        IEnumerable<ICompactionPolicyFactory>? compactionPolicyFactories = null,
+        CrdtAotContext[]? aotContexts = null,
+        IDocumentPostMutationHook<TState>? postMutationHook = null,
+        bool postMutationHookResolved = false)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(initialState);
@@ -163,46 +172,63 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         this.metadataManager = metadataManager ?? throw new ArgumentNullException(nameof(metadataManager));
         this.serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
         this.storage = storage ?? throw new ArgumentNullException(nameof(storage));
+        this.documentIdProvider = documentIdProvider as SystemRegistryDocumentIdProviderDecorator
+            ?? new SystemRegistryDocumentIdProviderDecorator(documentIdProvider);
         this.distributionManager = distributionManager;
         this.commandPipeline = commandPipeline ?? throw new ArgumentNullException(nameof(commandPipeline));
         this.telemetry = telemetry ?? throw new ArgumentNullException(nameof(telemetry));
-        this.stringPool = stringPool ?? CrdtStringPool.Shared;
+        this.memoryEstimator = memoryEstimator ?? throw new ArgumentNullException(nameof(memoryEstimator));
+        this.stringPool = stringPool ?? throw new ArgumentNullException(nameof(stringPool));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        this.operationJournal = this.serviceProvider.GetService<Ama.CRDT.Services.Journaling.ICrdtOperationJournal>();
+        this.defaultPatcher = patcher ?? this.serviceProvider.GetService<IAsyncCrdtPatcher>();
+        this.operationJournal = operationJournal ?? this.serviceProvider.GetService<Ama.CRDT.Services.Journaling.ICrdtOperationJournal>();
         this.journalForwarder = this.operationJournal as StorageJournalForwarder;
-        
+        this.replicaContext = replicaContext ?? this.serviceProvider.GetService<ReplicaContext>();
+        this.postMutationHook = postMutationHook ?? (postMutationHookResolved ? null : this.serviceProvider.GetService<IDocumentPostMutationHook<TState>>());
+
+        var resolvedPolicyFactories = compactionPolicyFactories ?? this.serviceProvider.GetServices<ICompactionPolicyFactory>();
+        this.compactionPolicyFactories = resolvedPolicyFactories as ICompactionPolicyFactory[]
+            ?? new List<ICompactionPolicyFactory>(resolvedPolicyFactories).ToArray();
+        this.aotContexts = aotContexts;
+
         ArgumentNullException.ThrowIfNull(stateObservers);
         ArgumentNullException.ThrowIfNull(patchObservers);
 
         this.stateObservers = stateObservers as IDocumentStateObserver<TState>[] ?? new List<IDocumentStateObserver<TState>>(stateObservers).ToArray();
         this.patchObservers = patchObservers as IDocumentPatchObserver[] ?? new List<IDocumentPatchObserver>(patchObservers).ToArray();
 
-        this.activeSyncEnabled = options.Value.ActiveSyncEnabled;
-        this.activeSyncDebounceMs = options.Value.ActiveSyncDebounceMilliseconds;
-        this.activeSyncMaxBatchSize = options.Value.ActiveSyncMaxBatchSize;
         this.avoidBlindWrites = options.Value.AvoidBlindCheckpointWrites;
 
         var metadata = metadataManager.Initialize(initialState);
         var initialDocument = new CrdtDocument<TState>(initialState, metadata);
 
-        var scopeContext = serviceProvider.GetService<CrdtScopeContext>();
-        var replicaContext = serviceProvider.GetService<ReplicaContext>();
-        var resolvedScopeReplicaId = !string.IsNullOrEmpty(scopeContext?.ReplicaId)
-            ? scopeContext.ReplicaId
-            : (replicaContext?.ReplicaId ?? string.Empty);
+        var resolvedScopeContext = scopeContext ?? this.serviceProvider.GetService<CrdtScopeContext>();
+        var resolvedScopeReplicaId = !string.IsNullOrEmpty(resolvedScopeContext?.ReplicaId)
+            ? resolvedScopeContext.ReplicaId
+            : (this.replicaContext?.ReplicaId ?? string.Empty);
 
         ScopeReplicaId = this.stringPool.GetOrAdd(resolvedScopeReplicaId);
-        DocumentId = this.stringPool.GetOrAdd(documentIdProvider.GetDocumentId(initialState).ToString() ?? string.Empty);
-        TypeAlias = this.stringPool.GetOrAdd(ResolveTypeAlias(serviceProvider, typeAlias));
-        ShardId = this.stringPool.GetOrAdd(initialState is CrdtRegistryState
+        DocumentId = this.stringPool.GetOrAdd(this.documentIdProvider.GetDocumentId(initialState).ToString() ?? string.Empty);
+
+        var isSystemRegistryDoc = string.Equals(DocumentId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal);
+        TypeAlias = this.stringPool.GetOrAdd(ResolveTypeAlias(this.serviceProvider, typeAlias, isSystemRegistryDoc));
+        ShardId = this.stringPool.GetOrAdd(isSystemRegistryDoc
             ? DocumentId
             : shardIdProvider.GetShardId(initialDocument) ?? string.Empty);
 
-        var effectiveResidencyMode = typeof(TState) == typeof(CrdtRegistryState)
+        this.activeSyncDebouncer = new ActiveSyncBatchDebouncer(
+            DocumentId,
+            options.Value.ActiveSyncEnabled,
+            options.Value.ActiveSyncDebounceMilliseconds,
+            options.Value.ActiveSyncMaxBatchSize,
+            NotifyPatchGeneratedAsync,
+            this.logger);
+
+        var effectiveResidencyMode = isSystemRegistryDoc
             ? CrdtDocumentResidencyMode.Unpacked
             : (residencyMode ?? options.Value.DefaultDocumentResidencyMode);
 
-        var lruCache = serviceProvider.GetService<ICrdtPackedBufferLruCache>();
+        var lruCache = packedBufferLruCache ?? this.serviceProvider.GetService<ICrdtPackedBufferLruCache>();
         this.documentBuffer = CreateDocumentBuffer(effectiveResidencyMode, initialDocument, metadataManager, serializer, lruCache);
     }
 
@@ -230,7 +256,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         cancellationToken.ThrowIfCancellationRequested();
         return new ValueTask<TState>(ReadData());
     }
-    
+
     /// <inheritdoc />
     public ValueTask<CrdtDocument<TState>> GetDocumentAsync(CancellationToken cancellationToken = default)
     {
@@ -271,7 +297,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     {
         ArgumentNullException.ThrowIfNull(intent);
 
-        var patcher = serviceProvider.GetRequiredService<IAsyncCrdtPatcher>();
+        var patcher = defaultPatcher ?? serviceProvider.GetRequiredService<IAsyncCrdtPatcher>();
         return ApplyRemoteIntentAsync(intent, targetProperty, patcher, deliveryMode, cancellationToken);
     }
 
@@ -307,7 +333,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             return false;
         }
 
-        var localPatcher = serviceProvider.GetService<IAsyncCrdtPatcher>() ?? patcher;
+        var localPatcher = defaultPatcher ?? patcher;
         ArgumentNullException.ThrowIfNull(localPatcher);
 
         if (!string.IsNullOrEmpty(targetProperty))
@@ -536,7 +562,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         RegistryObserverTriggerMode registryTriggerMode,
         CancellationToken cancellationToken = default)
     {
-        if (snapshotData == null || snapshotData.Length == 0 || isDisposed) return;
+        if (snapshotData is null || snapshotData.Length == 0 || isDisposed) return;
         ArgumentNullException.ThrowIfNull(globalState);
 
         if (deliveryMode == IntentDeliveryMode.FireAndForget)
@@ -752,43 +778,9 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     }
 
     /// <inheritdoc />
-    public async Task FlushAsync(CancellationToken cancellationToken = default)
+    public Task FlushAsync(CancellationToken cancellationToken = default)
     {
-        List<CrdtOperation>? opsToBroadcast = null;
-        Task? pendingBroadcast;
-
-        lock (debounceSyncRoot)
-        {
-            if (debounceTimer is not null)
-            {
-                debounceTimer.Dispose();
-                debounceTimer = null;
-            }
-
-            if (debounceBuffer != null && debounceBuffer.Count > 0)
-            {
-                opsToBroadcast = debounceBuffer;
-                debounceBuffer = null;
-            }
-
-            pendingBroadcast = inFlightDebounceBroadcast;
-            if (pendingBroadcast is not null && pendingBroadcast.IsCompleted)
-            {
-                inFlightDebounceBroadcast = null;
-                pendingBroadcast = null;
-            }
-        }
-
-        if (pendingBroadcast is not null)
-        {
-            await pendingBroadcast.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        if (opsToBroadcast != null && opsToBroadcast.Count > 0)
-        {
-            var batchedPatch = new CrdtPatch(opsToBroadcast);
-            await NotifyPatchGeneratedAsync(batchedPatch, cancellationToken).ConfigureAwait(false);
-        }
+        return activeSyncDebouncer.FlushAsync(cancellationToken);
     }
 
     /// <inheritdoc />
@@ -830,29 +822,20 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        var debounceCapacity = -1;
-        lock (debounceSyncRoot)
-        {
-            if (debounceBuffer != null)
-            {
-                debounceCapacity = debounceBuffer.Capacity;
-            }
-        }
-
-        var estimator = serviceProvider.GetService<ICrdtMemoryEstimator>() ?? new CrdtMemoryEstimator();
+        var debounceCapacity = activeSyncDebouncer.GetBufferCapacity();
         var localState = GetLocalState();
-        var aotContexts = GetAotContexts();
+        var resolvedAotContexts = GetAotContexts();
 
         DocumentMemoryFootprintDto footprint;
         using (EnterDocumentLock())
         {
             footprint = documentBuffer.EstimateFootprint(
-                estimator,
+                memoryEstimator,
                 DocumentId,
                 ShardId,
                 debounceCapacity,
                 localState,
-                aotContexts);
+                resolvedAotContexts);
         }
 
         return new ValueTask<DocumentMemoryFootprintDto>(footprint);
@@ -905,20 +888,21 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         }
     }
 
+    /// <summary>
+    /// Marks the document as initialized for a newly created local document without issuing storage lookup queries.
+    /// </summary>
+    internal void MarkAsNewlyCreatedLocalDocument()
+    {
+        Volatile.Write(ref hasCompletedInitialStorageLoad, 1);
+        initializationGate.TrySetResult();
+    }
+
     /// <inheritdoc />
     public void Dispose()
     {
         isDisposed = true;
         initializationGate.TrySetResult();
-
-        lock (debounceSyncRoot)
-        {
-            debounceTimer?.Dispose();
-            debounceTimer = null;
-            debounceBuffer = null;
-            inFlightDebounceBroadcast = null;
-        }
-
+        activeSyncDebouncer.Dispose();
         documentBuffer.Dispose();
         initializeLock.Dispose();
     }
@@ -952,17 +936,28 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         });
     }
 
+    private static DocumentPostMutationMode MapPostMutationMode(RegistryObserverTriggerMode triggerMode)
+    {
+        return triggerMode switch
+        {
+            RegistryObserverTriggerMode.QueueKeysOnly => DocumentPostMutationMode.QueueDeltaOnly,
+            RegistryObserverTriggerMode.SuppressAll => DocumentPostMutationMode.SuppressInternalNotifications,
+            _ => DocumentPostMutationMode.Default
+        };
+    }
+
     [StripeExecutionContext]
-    private async Task NotifyStateChangedAsync(CancellationToken cancellationToken, bool skipOrchestratorRegistryObserver = false)
+    private async Task NotifyStateChangedAsync(CancellationToken cancellationToken, bool skipInternalObservers = false)
     {
         if (stateObservers.Length == 0)
         {
             return;
         }
 
-        if (skipOrchestratorRegistryObserver &&
+        if (skipInternalObservers &&
+            postMutationHook is not null &&
             stateObservers.Length == 1 &&
-            stateObservers[0] is OrchestratorRegistryStateObserver)
+            postMutationHook.ShouldSkipStateObserver(stateObservers[0]))
         {
             return;
         }
@@ -971,7 +966,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         for (int i = 0; i < stateObservers.Length; i++)
         {
             var observer = stateObservers[i];
-            if (skipOrchestratorRegistryObserver && observer is OrchestratorRegistryStateObserver)
+            if (skipInternalObservers && postMutationHook is not null && postMutationHook.ShouldSkipStateObserver(observer))
             {
                 continue;
             }
@@ -1030,176 +1025,56 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             var isLocalShard = await distributionManager.IsShardLocalAsync(ShardId, cancellationToken).ConfigureAwait(false);
             if (!isLocalShard)
             {
-                logger.LogWarning("Document initialized for a remote shard {ShardId}. The Orchestrator should handle remote requests.", this.ShardId);
+                logger.LogWarning("Document initialized for a remote shard {ShardId}. The Orchestrator should handle remote requests.", ShardId);
             }
 
-            var isMemoryStorage = storage.IsPureMemoryStorage();
-
-            var storageDocKey = GetStorageDocumentKey();
-            var loadedResult = await TryLoadFromReadOnlyStorageAsync(storage, storageDocKey, !isMemoryStorage, cancellationToken).ConfigureAwait(false);
-            var loadedFromSeedStorage = false;
-
-            if (!loadedResult.HasPayload && storage.SeedStorage != null)
-            {
-                var seedIsMemory = storage.SeedStorage is MemoryCrdtStorage;
-                loadedResult = await TryLoadFromReadOnlyStorageAsync(storage.SeedStorage, storageDocKey, !seedIsMemory, cancellationToken).ConfigureAwait(false);
-                if (loadedResult.HasPayload)
-                {
-                    loadedFromSeedStorage = true;
-                    logger.LogInformation("Hydrated initial state for document {DocumentId} ({TypeAlias}) from read-only seed storage.", DocumentId, TypeAlias);
-                }
-            }
+            var loadedResult = await DocumentStorageHydrator<TState>.LoadWithSeedFallbackAsync(
+                storage,
+                ShardId,
+                DocumentId,
+                TypeAlias,
+                preferSerializedBytes: ResidencyMode == CrdtDocumentResidencyMode.FullySerialized,
+                logger,
+                cancellationToken).ConfigureAwait(false);
 
             var rawStoredBytes = loadedResult.RawStoredBytes;
             var localStoredDoc = loadedResult.LocalStoredDoc;
             var orphanedDoc = loadedResult.OrphanedDoc;
-            var loadedFromMigratedShard = loadedResult.LoadedFromMigratedShard;
+            var markDirtyOnHydrate = loadedResult.LoadedFromMigratedShard || loadedResult.LoadedFromSeedStorage;
 
-            if (rawStoredBytes is { Length: > 0 } && orphanedDoc == null)
+            if (rawStoredBytes is { Length: > 0 } && orphanedDoc is null)
             {
-                var hasUnpersistedLocalMutations = false;
-                using (EnterDocumentLock())
-                {
-                    if (!isDirty)
-                    {
-                        documentBuffer.StoreSerializedBytes(rawStoredBytes);
-                        Interlocked.Increment(ref stateVersion);
-                        Interlocked.Increment(ref nonDeltaStateVersion);
-                        if (loadedFromMigratedShard || loadedFromSeedStorage)
-                        {
-                            isDirty = true;
-                        }
-                    }
-                    else
-                    {
-                        hasUnpersistedLocalMutations = true;
-                    }
-                }
-
-                if (!hasUnpersistedLocalMutations)
-                {
-                    using (EnterDocumentLock())
-                    {
-                        var unpackedStoredDoc = documentBuffer.UnpackFullDocument();
-                        MergeDocumentMetadataIntoShardVersionVector(unpackedStoredDoc, forceMergeForSingleDocumentShard: true);
-                    }
-                }
-                else
-                {
-                    var storedDocFromRaw = serializer.DeserializeFromBytes<CrdtDocument<TState>>(rawStoredBytes);
-                    CrdtDocument<TState> currentDoc;
-                    using (EnterDocumentLock())
-                    {
-                        currentDoc = documentBuffer.UnpackFullDocument();
-                        documentBuffer.Pin();
-                    }
-
-                    try
-                    {
-                        await merger.MergeStateAsync(currentDoc, storedDocFromRaw, cancellationToken).ConfigureAwait(false);
-
-                        using (EnterDocumentLock())
-                        {
-                            MergeDocumentMetadataIntoShardVersionVector(currentDoc, forceMergeForSingleDocumentShard: true);
-                            documentBuffer.StoreFullDocument(currentDoc);
-                            Interlocked.Increment(ref stateVersion);
-                            Interlocked.Increment(ref nonDeltaStateVersion);
-                            isDirty = true;
-                        }
-                    }
-                    finally
-                    {
-                        documentBuffer.Unpin();
-                    }
-                }
-
-                Volatile.Write(ref hasCompletedInitialStorageLoad, 1);
-                initializationGate.TrySetResult();
-
-                await NotifyStateChangedAsync(cancellationToken).ConfigureAwait(false);
-                logger.LogInformation("Loaded initial serialized state for document {DocumentId} ({TypeAlias}) from storage.", DocumentId, TypeAlias);
+                await ApplyHydratedRawBytesAsync(rawStoredBytes, markDirtyOnHydrate, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
-            if (rawStoredBytes is { Length: > 0 } && localStoredDoc == null)
+            if (rawStoredBytes is { Length: > 0 } && localStoredDoc is null)
             {
                 localStoredDoc = serializer.DeserializeFromBytes<CrdtDocument<TState>>(rawStoredBytes);
             }
 
             CrdtDocument<TState>? storedDoc = null;
-            if (localStoredDoc != null && orphanedDoc != null)
+            if (localStoredDoc is not null && orphanedDoc is not null)
             {
                 var mergedStoredDoc = localStoredDoc.Value;
                 await merger.MergeStateAsync(mergedStoredDoc, orphanedDoc.Value, cancellationToken).ConfigureAwait(false);
                 storedDoc = mergedStoredDoc;
+                markDirtyOnHydrate = true;
                 logger.LogInformation("Merged local and orphaned state for document {DocumentId} ({TypeAlias}) from storage.", DocumentId, TypeAlias);
             }
-            else if (localStoredDoc != null)
+            else if (localStoredDoc is not null)
             {
                 storedDoc = localStoredDoc;
             }
-            else if (orphanedDoc != null)
+            else if (orphanedDoc is not null)
             {
                 storedDoc = orphanedDoc;
                 logger.LogInformation("Loaded orphaned state for document {DocumentId} ({TypeAlias}) from storage.", DocumentId, TypeAlias);
             }
 
-            if (storedDoc != null)
+            if (storedDoc is not null)
             {
-                var hasUnpersistedLocalMutations = false;
-                using (EnterDocumentLock())
-                {
-                    if (!isDirty)
-                    {
-                        documentBuffer.StoreFullDocument(storedDoc.Value);
-                        Interlocked.Increment(ref stateVersion);
-                        Interlocked.Increment(ref nonDeltaStateVersion);
-                        if ((localStoredDoc != null && orphanedDoc != null) || loadedFromMigratedShard || loadedFromSeedStorage)
-                        {
-                            isDirty = true;
-                        }
-
-                        MergeDocumentMetadataIntoShardVersionVector(storedDoc.Value, forceMergeForSingleDocumentShard: true);
-                    }
-                    else
-                    {
-                        hasUnpersistedLocalMutations = true;
-                    }
-                }
-
-                if (hasUnpersistedLocalMutations)
-                {
-                    CrdtDocument<TState> currentDoc;
-                    using (EnterDocumentLock())
-                    {
-                        currentDoc = documentBuffer.UnpackFullDocument();
-                        documentBuffer.Pin();
-                    }
-
-                    try
-                    {
-                        await merger.MergeStateAsync(currentDoc, storedDoc.Value, cancellationToken).ConfigureAwait(false);
-
-                        using (EnterDocumentLock())
-                        {
-                            MergeDocumentMetadataIntoShardVersionVector(currentDoc, forceMergeForSingleDocumentShard: true);
-                            documentBuffer.StoreFullDocument(currentDoc);
-                            Interlocked.Increment(ref stateVersion);
-                            Interlocked.Increment(ref nonDeltaStateVersion);
-                            isDirty = true;
-                        }
-                    }
-                    finally
-                    {
-                        documentBuffer.Unpin();
-                    }
-                }
-
-                Volatile.Write(ref hasCompletedInitialStorageLoad, 1);
-                initializationGate.TrySetResult();
-
-                await NotifyStateChangedAsync(cancellationToken).ConfigureAwait(false);
-                logger.LogInformation("Loaded initial state for document {DocumentId} ({TypeAlias}) from storage.", DocumentId, TypeAlias);
+                await ApplyHydratedDocumentAsync(storedDoc.Value, markDirtyOnHydrate, cancellationToken).ConfigureAwait(false);
             }
             else
             {
@@ -1223,13 +1098,112 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         }
     }
 
-    /// <summary>
-    /// Marks the document as initialized for a newly created local document without issuing storage lookup queries.
-    /// </summary>
-    internal void MarkAsNewlyCreatedLocalDocument()
+    [StripeExecutionContext]
+    private async Task ApplyHydratedRawBytesAsync(byte[] rawStoredBytes, bool markDirtyOnHydrate, CancellationToken cancellationToken)
     {
+        var hasUnpersistedLocalMutations = false;
+        using (EnterDocumentLock())
+        {
+            if (!isDirty)
+            {
+                documentBuffer.StoreSerializedBytes(rawStoredBytes);
+                Interlocked.Increment(ref stateVersion);
+                Interlocked.Increment(ref nonDeltaStateVersion);
+                if (markDirtyOnHydrate)
+                {
+                    isDirty = true;
+                }
+            }
+            else
+            {
+                hasUnpersistedLocalMutations = true;
+            }
+        }
+
+        if (!hasUnpersistedLocalMutations)
+        {
+            using (EnterDocumentLock())
+            {
+                var unpackedStoredDoc = documentBuffer.UnpackFullDocument();
+                MergeDocumentMetadataIntoShardVersionVector(unpackedStoredDoc, forceMergeForSingleDocumentShard: true);
+            }
+        }
+        else
+        {
+            var storedDocFromRaw = serializer.DeserializeFromBytes<CrdtDocument<TState>>(rawStoredBytes);
+            await MergeHydratedWithPendingLocalMutationsAsync(storedDocFromRaw, cancellationToken).ConfigureAwait(false);
+        }
+
         Volatile.Write(ref hasCompletedInitialStorageLoad, 1);
         initializationGate.TrySetResult();
+
+        await NotifyStateChangedAsync(cancellationToken).ConfigureAwait(false);
+        logger.LogInformation("Loaded initial serialized state for document {DocumentId} ({TypeAlias}) from storage.", DocumentId, TypeAlias);
+    }
+
+    [StripeExecutionContext]
+    private async Task ApplyHydratedDocumentAsync(CrdtDocument<TState> storedDoc, bool markDirtyOnHydrate, CancellationToken cancellationToken)
+    {
+        var hasUnpersistedLocalMutations = false;
+        using (EnterDocumentLock())
+        {
+            if (!isDirty)
+            {
+                documentBuffer.StoreFullDocument(storedDoc);
+                Interlocked.Increment(ref stateVersion);
+                Interlocked.Increment(ref nonDeltaStateVersion);
+                if (markDirtyOnHydrate)
+                {
+                    isDirty = true;
+                }
+
+                MergeDocumentMetadataIntoShardVersionVector(storedDoc, forceMergeForSingleDocumentShard: true);
+            }
+            else
+            {
+                hasUnpersistedLocalMutations = true;
+            }
+        }
+
+        if (hasUnpersistedLocalMutations)
+        {
+            await MergeHydratedWithPendingLocalMutationsAsync(storedDoc, cancellationToken).ConfigureAwait(false);
+        }
+
+        Volatile.Write(ref hasCompletedInitialStorageLoad, 1);
+        initializationGate.TrySetResult();
+
+        await NotifyStateChangedAsync(cancellationToken).ConfigureAwait(false);
+        logger.LogInformation("Loaded initial state for document {DocumentId} ({TypeAlias}) from storage.", DocumentId, TypeAlias);
+    }
+
+    [StripeExecutionContext]
+    private async Task MergeHydratedWithPendingLocalMutationsAsync(CrdtDocument<TState> storedDoc, CancellationToken cancellationToken)
+    {
+        CrdtDocument<TState> currentDoc;
+        using (EnterDocumentLock())
+        {
+            currentDoc = documentBuffer.UnpackFullDocument();
+            documentBuffer.Pin();
+        }
+
+        try
+        {
+            await merger.MergeStateAsync(currentDoc, storedDoc, cancellationToken).ConfigureAwait(false);
+
+            using (EnterDocumentLock())
+            {
+                MergeDocumentMetadataIntoShardVersionVector(currentDoc, forceMergeForSingleDocumentShard: true);
+                documentBuffer.StoreFullDocument(currentDoc);
+                Interlocked.Increment(ref stateVersion);
+                Interlocked.Increment(ref nonDeltaStateVersion);
+                isDirty = true;
+            }
+        }
+        finally
+        {
+            documentBuffer.Unpin();
+        }
     }
 
     private ValueTask ApplyExternalJournalBackpressureIfNeededAsync(CancellationToken cancellationToken)
@@ -1313,51 +1287,21 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     private void MergeDocumentMetadataIntoShardVersionVector(CrdtDocument<TState> doc, bool forceMergeForSingleDocumentShard = false)
     {
         var metadata = doc.Metadata;
-        if (metadata?.VersionVector == null || metadata.VersionVector.Count == 0)
+        if (metadata?.VersionVector is null || metadata.VersionVector.Count == 0)
         {
             return;
         }
 
-        // Document-level metadata VersionVector tracks per-document clocks (CrdtOperation.Clock),
-        // whereas ShardVersionVectors track shard-wide clocks (CrdtOperation.ShardClock).
-        // When a shard is re-promoted after demotion (or has a 1:1 document-to-shard mapping where no other
-        // active document shares the shard), restoring the document's VersionVector prevents the shard DVV
-        // from resetting to empty/0 and causing endless anti-entropy resync loops.
-        var isSystemRegistry = typeof(TState) == typeof(CrdtRegistryState) ||
-                               string.Equals(DocumentId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal);
-
-        if (!isSystemRegistry)
+        var isSystemRegistry = string.Equals(DocumentId, Constants.SystemRegistryDocumentId, StringComparison.Ordinal);
+        if (!isSystemRegistry && !forceMergeForSingleDocumentShard)
         {
-            if (!forceMergeForSingleDocumentShard)
-            {
-                versionVectorManager.EnsureShardRegistered(ShardId);
-                return;
-            }
-        }
-
-        var versions = new Dictionary<string, long>(metadata.VersionVector, StringComparer.Ordinal);
-        var dots = new Dictionary<string, ISet<long>>(StringComparer.Ordinal);
-
-        if (metadata.SeenExceptions != null)
-        {
-            foreach (var op in metadata.SeenExceptions)
-            {
-                if (!string.IsNullOrEmpty(op.ReplicaId) && op.Clock > 0)
-                {
-                    if (!dots.TryGetValue(op.ReplicaId, out var dotSet))
-                    {
-                        dotSet = new HashSet<long>();
-                        dots[op.ReplicaId] = dotSet;
-                    }
-
-                    dotSet.Add(op.Clock);
-                }
-            }
+            versionVectorManager.EnsureShardRegistered(ShardId);
+            return;
         }
 
         var map = new ShardVersionVectorMap
         {
-            [ShardId] = new DottedVersionVector(versions, dots)
+            [ShardId] = SnapshotCausalAdvanceEvaluator.CreateDottedVersionVectorFromMetadata(metadata)
         };
 
         versionVectorManager.MergeShardState(ShardId, map);
@@ -1370,7 +1314,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         {
             var propertySelector = GetOrAddPropertySelector(cmd.TargetProperty);
             CrdtPatch generatedPatch;
-            List<string>? registryDeltaKeys = null;
+            IReadOnlyList<string>? deltaKeys = null;
 
             if (cmd.Patcher is ICrdtPatcher syncPatcher)
             {
@@ -1387,10 +1331,14 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     generatedPatch = new CrdtPatch([operation]);
                     cmd.Patch = generatedPatch;
 
-                    if (typeof(TState) == typeof(CrdtRegistryState) &&
-                        !TryExtractRegistryDeltaKeysForIntent(cmd.Intent, cmd.TargetProperty, generatedPatch, out registryDeltaKeys))
+                    if (postMutationHook is not null)
                     {
-                        Interlocked.Increment(ref nonDeltaStateVersion);
+                        var delta = postMutationHook.ExtractIntentDelta(cmd.Intent, cmd.TargetProperty, generatedPatch);
+                        deltaKeys = delta.DeltaKeys;
+                        if (!delta.IsDelta)
+                        {
+                            Interlocked.Increment(ref nonDeltaStateVersion);
+                        }
                     }
 
                     lock (versionVectorManager.SyncRoot)
@@ -1399,19 +1347,11 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                         documentBuffer.StoreFullDocument(result.Document);
                         Interlocked.Increment(ref stateVersion);
                     }
+
                     isDirty = true;
                 }
 
-                var storageDocKey = GetStorageDocumentKey();
-                var syncJournal = operationJournal ?? serviceProvider.GetService<Ama.CRDT.Services.Journaling.ICrdtOperationJournal>();
-                if (syncJournal != null)
-                {
-                    await syncJournal.AppendAsync(storageDocKey, generatedPatch.Operations!, cmd.CancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    await storage.AppendAsync(storageDocKey, generatedPatch.Operations!, cmd.CancellationToken).ConfigureAwait(false);
-                }
+                await AppendOperationsToJournalAsync(generatedPatch.Operations!, cmd.CancellationToken).ConfigureAwait(false);
             }
             else
             {
@@ -1435,10 +1375,14 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
 
                     using (EnterDocumentLock())
                     {
-                        if (typeof(TState) == typeof(CrdtRegistryState) &&
-                            !TryExtractRegistryDeltaKeysForIntent(cmd.Intent, cmd.TargetProperty, generatedPatch, out registryDeltaKeys))
+                        if (postMutationHook is not null)
                         {
-                            Interlocked.Increment(ref nonDeltaStateVersion);
+                            var delta = postMutationHook.ExtractIntentDelta(cmd.Intent, cmd.TargetProperty, generatedPatch);
+                            deltaKeys = delta.DeltaKeys;
+                            if (!delta.IsDelta)
+                            {
+                                Interlocked.Increment(ref nonDeltaStateVersion);
+                            }
                         }
 
                         lock (versionVectorManager.SyncRoot)
@@ -1447,6 +1391,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                             documentBuffer.StoreFullDocument(result.Document);
                             Interlocked.Increment(ref stateVersion);
                         }
+
                         isDirty = true;
                     }
                 }
@@ -1455,28 +1400,19 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     documentBuffer.Unpin();
                 }
 
-                var storageDocKey = GetStorageDocumentKey();
-                var asyncJournal = operationJournal ?? serviceProvider.GetService<Ama.CRDT.Services.Journaling.ICrdtOperationJournal>();
-                if (asyncJournal != null)
-                {
-                    await asyncJournal.AppendAsync(storageDocKey, generatedPatch.Operations!, cmd.CancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    await storage.AppendAsync(storageDocKey, generatedPatch.Operations!, cmd.CancellationToken).ConfigureAwait(false);
-                }
+                await AppendOperationsToJournalAsync(generatedPatch.Operations!, cmd.CancellationToken).ConfigureAwait(false);
             }
 
             telemetry.RecordDocumentPatchApplied(DocumentId);
             telemetry.RecordDocumentIntentApplied(DocumentId);
 
             await HandlePostMutationNotificationsAsync(
-                registryDeltaKeys,
+                deltaKeys,
                 cmd.RegistryTriggerMode,
                 cmd.IsFireAndForget,
                 cmd.CancellationToken).ConfigureAwait(false);
 
-            await TriggerActiveSyncBroadcastAsync(generatedPatch, cmd.CancellationToken).ConfigureAwait(false);
+            await activeSyncDebouncer.RecordOrBroadcastAsync(generatedPatch, cmd.CancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1492,7 +1428,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         try
         {
             CrdtPatch patchToApply;
-            List<string>? registryDeltaKeys = null;
+            IReadOnlyList<string>? deltaKeys = null;
             using (EnterDocumentLock())
             {
                 var currentDoc = documentBuffer.UnpackFullDocument();
@@ -1501,40 +1437,36 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     patchToApply = NormalizePatchShardId(cmd.Patch!.Value);
                     cmd.Patch = patchToApply;
 
-                    if (typeof(TState) == typeof(CrdtRegistryState) &&
-                        !TryExtractRegistryDeltaKeysFromPatch(patchToApply, out registryDeltaKeys))
+                    if (postMutationHook is not null)
                     {
-                        Interlocked.Increment(ref nonDeltaStateVersion);
+                        var delta = postMutationHook.ExtractPatchDelta(patchToApply);
+                        deltaKeys = delta.DeltaKeys;
+                        if (!delta.IsDelta)
+                        {
+                            Interlocked.Increment(ref nonDeltaStateVersion);
+                        }
                     }
 
                     var result = syncApplicator.ApplyPatch(currentDoc, patchToApply);
                     documentBuffer.StoreFullDocument(result.Document);
                     Interlocked.Increment(ref stateVersion);
                 }
+
                 isDirty = true;
             }
 
-            if (patchToApply.Operations != null && patchToApply.Operations.Count > 0)
+            if (patchToApply.Operations is { Count: > 0 })
             {
-                var storageDocKey = GetStorageDocumentKey();
-                var journal = operationJournal ?? serviceProvider.GetService<Ama.CRDT.Services.Journaling.ICrdtOperationJournal>();
-                if (journal != null)
-                {
-                    await journal.AppendAsync(storageDocKey, patchToApply.Operations, cmd.CancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    await storage.AppendAsync(storageDocKey, patchToApply.Operations, cmd.CancellationToken).ConfigureAwait(false);
-                }
+                await AppendOperationsToJournalAsync(patchToApply.Operations, cmd.CancellationToken).ConfigureAwait(false);
             }
 
             telemetry.RecordDocumentPatchApplied(DocumentId);
             await HandlePostMutationNotificationsAsync(
-                registryDeltaKeys,
+                deltaKeys,
                 cmd.RegistryTriggerMode,
                 cmd.IsFireAndForget,
                 cmd.CancellationToken).ConfigureAwait(false);
-            await TriggerActiveSyncBroadcastAsync(patchToApply, cmd.CancellationToken).ConfigureAwait(false);
+            await activeSyncDebouncer.RecordOrBroadcastAsync(patchToApply, cmd.CancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1544,145 +1476,16 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     }
 
     [StripeExecutionContext]
-    private async Task TriggerActiveSyncBroadcastAsync(CrdtPatch patch, CancellationToken cancellationToken)
-    {
-        if (!activeSyncEnabled || patch.Operations == null || patch.Operations.Count == 0)
-        {
-            return;
-        }
-
-        if (activeSyncDebounceMs <= 0)
-        {
-            await NotifyPatchGeneratedAsync(patch, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        List<CrdtOperation>? opsToBroadcast = null;
-
-        lock (debounceSyncRoot)
-        {
-            if (isDisposed)
-            {
-                return;
-            }
-
-            if (inFlightDebounceBroadcast is not null && inFlightDebounceBroadcast.IsCompleted)
-            {
-                inFlightDebounceBroadcast = null;
-            }
-
-            if (debounceBuffer is null)
-            {
-                if (activeSyncMaxBatchSize > 0 && patch.Operations.Count >= activeSyncMaxBatchSize)
-                {
-                    // Single patch already meets the batch threshold; broadcast directly outside the lock.
-                }
-                else
-                {
-                    debounceBuffer = new List<CrdtOperation>(patch.Operations.Count);
-                    debounceBuffer.AddRange(patch.Operations);
-                    ArmDebounceTimerLocked(debounceBuffer);
-                    return;
-                }
-            }
-            else
-            {
-                debounceBuffer.AddRange(patch.Operations);
-
-                if (activeSyncMaxBatchSize > 0 && debounceBuffer.Count >= activeSyncMaxBatchSize)
-                {
-                    opsToBroadcast = debounceBuffer;
-                    debounceBuffer = null;
-
-                    if (debounceTimer is not null)
-                    {
-                        debounceTimer.Dispose();
-                        debounceTimer = null;
-                    }
-                }
-                else
-                {
-                    // Fixed-window throttle: keep the existing timer deadline so sustained writes
-                    // flush at least once every activeSyncDebounceMs without starvation.
-                    return;
-                }
-            }
-        }
-
-        var patchToBroadcast = opsToBroadcast is not null
-            ? new CrdtPatch(opsToBroadcast)
-            : patch;
-
-        await NotifyPatchGeneratedAsync(patchToBroadcast, cancellationToken).ConfigureAwait(false);
-    }
-
-    private void ArmDebounceTimerLocked(List<CrdtOperation> windowBuffer)
-    {
-        debounceTimer = DetachedTaskRunner.RunWithSuppressedFlow(
-            () => new Timer(OnDebounceTimerFired, windowBuffer, activeSyncDebounceMs, Timeout.Infinite));
-    }
-
-    private void OnDebounceTimerFired(object? state)
-    {
-        lock (debounceSyncRoot)
-        {
-            if (isDisposed || !ReferenceEquals(state, debounceBuffer))
-            {
-                return;
-            }
-
-            if (debounceTimer is not null)
-            {
-                debounceTimer.Dispose();
-                debounceTimer = null;
-            }
-
-            if (debounceBuffer == null || debounceBuffer.Count == 0)
-            {
-                debounceBuffer = null;
-                return;
-            }
-
-            var batchedPatch = new CrdtPatch(debounceBuffer);
-            debounceBuffer = null;
-
-            var previousBroadcast = inFlightDebounceBroadcast;
-            var currentBroadcast = Task.Run(() => BroadcastDebouncedPatchAsync(batchedPatch));
-            inFlightDebounceBroadcast = previousBroadcast is null || previousBroadcast.IsCompleted
-                ? currentBroadcast
-                : Task.WhenAll(previousBroadcast, currentBroadcast);
-        }
-    }
-
-    private async Task BroadcastDebouncedPatchAsync(CrdtPatch batchedPatch)
-    {
-        if (isDisposed)
-        {
-            return;
-        }
-
-        try
-        {
-            await NotifyPatchGeneratedAsync(batchedPatch, CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Unhandled exception while broadcasting debounced patch for document {DocumentId}.", DocumentId);
-        }
-    }
-
-    [StripeExecutionContext]
     private async Task ProcessApplyRemotePatchInternalAsync(PooledDocumentCommand cmd)
     {
         try
         {
             var incomingOps = cmd.Patch!.Value.Operations;
-            if (incomingOps == null || incomingOps.Count == 0)
+            if (incomingOps is null || incomingOps.Count == 0)
             {
                 return;
             }
 
-            var replicaContext = serviceProvider.GetService<ReplicaContext>();
             var localReplicaId = replicaContext?.ReplicaId;
             var patchToApply = cmd.Patch.Value;
 
@@ -1714,7 +1517,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
 
                 if (droppedOwnOps)
                 {
-                    if (filteredOps == null || filteredOps.Count == 0)
+                    if (filteredOps is null || filteredOps.Count == 0)
                     {
                         return;
                     }
@@ -1723,7 +1526,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 }
             }
 
-            List<string>? registryDeltaKeys = null;
+            IReadOnlyList<string>? deltaKeys = null;
             using (EnterDocumentLock())
             {
                 var currentDoc = documentBuffer.UnpackFullDocument();
@@ -1731,33 +1534,29 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 {
                     patchToApply = NormalizePatchShardId(patchToApply);
 
-                    if (typeof(TState) == typeof(CrdtRegistryState) &&
-                        !TryExtractRegistryDeltaKeysFromPatch(patchToApply, out registryDeltaKeys))
+                    if (postMutationHook is not null)
                     {
-                        Interlocked.Increment(ref nonDeltaStateVersion);
+                        var delta = postMutationHook.ExtractPatchDelta(patchToApply);
+                        deltaKeys = delta.DeltaKeys;
+                        if (!delta.IsDelta)
+                        {
+                            Interlocked.Increment(ref nonDeltaStateVersion);
+                        }
                     }
 
                     var result = syncApplicator.ApplyPatch(currentDoc, patchToApply);
                     documentBuffer.StoreFullDocument(result.Document);
                     Interlocked.Increment(ref stateVersion);
                 }
+
                 isDirty = true;
             }
 
-            var storageDocKey = GetStorageDocumentKey();
-            var journal = operationJournal ?? serviceProvider.GetService<Ama.CRDT.Services.Journaling.ICrdtOperationJournal>();
-            if (journal != null)
-            {
-                await journal.AppendAsync(storageDocKey, patchToApply.Operations!, cmd.CancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                await storage.AppendAsync(storageDocKey, patchToApply.Operations!, cmd.CancellationToken).ConfigureAwait(false);
-            }
+            await AppendOperationsToJournalAsync(patchToApply.Operations!, cmd.CancellationToken).ConfigureAwait(false);
 
             telemetry.RecordDocumentPatchApplied(DocumentId);
             await HandlePostMutationNotificationsAsync(
-                registryDeltaKeys,
+                deltaKeys,
                 cmd.RegistryTriggerMode,
                 cmd.IsFireAndForget,
                 cmd.CancellationToken).ConfigureAwait(false);
@@ -1769,141 +1568,28 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         }
     }
 
+    private Task AppendOperationsToJournalAsync(IReadOnlyList<CrdtOperation> operations, CancellationToken cancellationToken)
+    {
+        var storageDocKey = GetStorageDocumentKey();
+        if (operationJournal is not null)
+        {
+            return operationJournal.AppendAsync(storageDocKey, operations, cancellationToken);
+        }
+
+        return storage.AppendAsync(storageDocKey, operations, cancellationToken);
+    }
+
     [StripeExecutionContext]
-    private async Task HandlePostMutationNotificationsAsync(
-        IReadOnlyList<string>? registryDeltaKeys,
+    private Task HandlePostMutationNotificationsAsync(
+        IReadOnlyList<string>? deltaKeys,
         RegistryObserverTriggerMode triggerMode,
         bool isFireAndForgetCommand,
         CancellationToken cancellationToken)
     {
-        if (typeof(TState) != typeof(CrdtRegistryState))
-        {
-            await NotifyStateChangedAsync(cancellationToken, skipOrchestratorRegistryObserver: false).ConfigureAwait(false);
-            return;
-        }
+        var skipInternalObservers = postMutationHook is not null &&
+            postMutationHook.OnPostMutation(deltaKeys, MapPostMutationMode(triggerMode), isFireAndForgetCommand);
 
-        var concreteOrchestrator = serviceProvider.GetService<ICrdtDocumentOrchestrator>() as CrdtDocumentOrchestrator;
-
-        switch (triggerMode)
-        {
-            case RegistryObserverTriggerMode.SuppressAll:
-                if (isFireAndForgetCommand && registryDeltaKeys is { Count: > 0 } && concreteOrchestrator is not null)
-                {
-                    concreteOrchestrator.TryMarkCatalogSynchronized();
-                }
-
-                await NotifyStateChangedAsync(cancellationToken, skipOrchestratorRegistryObserver: true).ConfigureAwait(false);
-                return;
-
-            case RegistryObserverTriggerMode.QueueKeysOnly:
-                if (registryDeltaKeys is { Count: > 0 } && concreteOrchestrator is not null)
-                {
-                    concreteOrchestrator.QueueRegistryDeltaKeys(registryDeltaKeys);
-                }
-
-                await NotifyStateChangedAsync(cancellationToken, skipOrchestratorRegistryObserver: true).ConfigureAwait(false);
-                return;
-
-            default:
-                if (registryDeltaKeys is { Count: > 0 } && concreteOrchestrator is not null)
-                {
-                    concreteOrchestrator.EnqueueRegistryEntriesEvaluationFromStripe(registryDeltaKeys);
-                    await NotifyStateChangedAsync(cancellationToken, skipOrchestratorRegistryObserver: true).ConfigureAwait(false);
-                }
-                else
-                {
-                    await NotifyStateChangedAsync(cancellationToken, skipOrchestratorRegistryObserver: false).ConfigureAwait(false);
-                }
-
-                return;
-        }
-    }
-
-    private static bool TryExtractRegistryDeltaKeysForIntent(
-        IOperationIntent? intent,
-        string? targetProperty,
-        CrdtPatch generatedPatch,
-        out List<string>? deltaKeys)
-    {
-        if (string.Equals(targetProperty, nameof(CrdtRegistryState.Documents), StringComparison.Ordinal) &&
-            intent is MapSetIntent { Key: string registryKey } mapSet &&
-            !string.IsNullOrWhiteSpace(registryKey))
-        {
-            deltaKeys = new List<string>(2) { registryKey };
-            if (mapSet.Value is CrdtRegistryEntry entry)
-            {
-                var compositeKey = CrdtRegistryEntry.GetRegistryKey(entry.TypeAlias, entry.DocumentId);
-                if (!string.Equals(compositeKey, registryKey, StringComparison.Ordinal))
-                {
-                    deltaKeys.Add(compositeKey);
-                }
-            }
-
-            return true;
-        }
-
-        return TryExtractRegistryDeltaKeysFromPatch(generatedPatch, out deltaKeys);
-    }
-
-    private static bool TryExtractRegistryDeltaKeysFromPatch(CrdtPatch patch, out List<string>? deltaKeys)
-    {
-        deltaKeys = null;
-        var ops = patch.Operations;
-        if (ops == null || ops.Count == 0)
-        {
-            return false;
-        }
-
-        for (int i = 0; i < ops.Count; i++)
-        {
-            var val = ops[i].Value;
-            if (val is KeyValuePair<object, object?> kvpObj && kvpObj.Value is CrdtRegistryEntry entryFromObj)
-            {
-                deltaKeys ??= new List<string>(ops.Count);
-                var compositeKey = CrdtRegistryEntry.GetRegistryKey(entryFromObj.TypeAlias, entryFromObj.DocumentId);
-                if (kvpObj.Key is string keyStr && !string.IsNullOrWhiteSpace(keyStr))
-                {
-                    deltaKeys.Add(keyStr);
-                    if (!string.Equals(compositeKey, keyStr, StringComparison.Ordinal))
-                    {
-                        deltaKeys.Add(compositeKey);
-                    }
-                }
-                else
-                {
-                    deltaKeys.Add(compositeKey);
-                }
-            }
-            else if (val is KeyValuePair<string, CrdtRegistryEntry> kvpTyped && kvpTyped.Value != null)
-            {
-                deltaKeys ??= new List<string>(ops.Count);
-                var compositeKey = CrdtRegistryEntry.GetRegistryKey(kvpTyped.Value.TypeAlias, kvpTyped.Value.DocumentId);
-                if (!string.IsNullOrWhiteSpace(kvpTyped.Key))
-                {
-                    deltaKeys.Add(kvpTyped.Key);
-                    if (!string.Equals(compositeKey, kvpTyped.Key, StringComparison.Ordinal))
-                    {
-                        deltaKeys.Add(compositeKey);
-                    }
-                }
-                else
-                {
-                    deltaKeys.Add(compositeKey);
-                }
-            }
-            else if (val is CrdtRegistryEntry directEntry)
-            {
-                deltaKeys ??= new List<string>(ops.Count);
-                deltaKeys.Add(CrdtRegistryEntry.GetRegistryKey(directEntry.TypeAlias, directEntry.DocumentId));
-            }
-            else
-            {
-                deltaKeys = null;
-                return false;
-            }
-        }
-
-        return deltaKeys is { Count: > 0 };
+        return NotifyStateChangedAsync(cancellationToken, skipInternalObservers);
     }
 
     private CrdtOperation NormalizeGeneratedOperationShardAndClock(CrdtOperation operation)
@@ -1942,64 +1628,64 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     private CrdtPatch NormalizePatchShardId(CrdtPatch patch)
     {
         var ops = patch.Operations;
-        if (ops == null || ops.Count == 0 || string.IsNullOrEmpty(ShardId))
+        if (ops is null || ops.Count == 0 || string.IsNullOrEmpty(ShardId))
         {
             return patch;
         }
 
         List<CrdtOperation>? normalized = null;
-        var replicaContext = serviceProvider.GetService<ReplicaContext>();
-        DottedVersionVector? shardDvv = null;
 
-        if (replicaContext != null)
+        lock (versionVectorManager.SyncRoot)
         {
-            if (!replicaContext.ShardVersionVectors.TryGetValue(ShardId, out shardDvv))
-            {
-                shardDvv = new DottedVersionVector();
-                replicaContext.ShardVersionVectors[ShardId] = shardDvv;
-            }
-        }
+            DottedVersionVector? shardDvv = null;
 
-        for (int i = 0; i < ops.Count; i++)
-        {
-            var op = ops[i];
-            var effectiveClock = op.ShardClock > 0 ? op.ShardClock : op.Clock;
-            var needsShardIdNormalization = !string.Equals(op.ShardId, ShardId, StringComparison.Ordinal);
-            var needsClockNormalization = op.ShardClock <= 0 && effectiveClock > 0;
-
-            if (needsShardIdNormalization || needsClockNormalization)
+            if (replicaContext is not null)
             {
-                if (normalized == null)
+                if (!replicaContext.ShardVersionVectors.TryGetValue(ShardId, out shardDvv))
                 {
-                    normalized = new List<CrdtOperation>(ops.Count);
-                    for (int j = 0; j < i; j++)
+                    shardDvv = new DottedVersionVector();
+                    replicaContext.ShardVersionVectors[ShardId] = shardDvv;
+                }
+            }
+
+            for (int i = 0; i < ops.Count; i++)
+            {
+                var op = ops[i];
+                var effectiveClock = op.ShardClock > 0 ? op.ShardClock : op.Clock;
+                var needsShardIdNormalization = !string.Equals(op.ShardId, ShardId, StringComparison.Ordinal);
+                var needsClockNormalization = op.ShardClock <= 0 && effectiveClock > 0;
+
+                if (needsShardIdNormalization || needsClockNormalization)
+                {
+                    if (normalized is null)
                     {
-                        normalized.Add(ops[j]);
+                        normalized = new List<CrdtOperation>(ops.Count);
+                        for (int j = 0; j < i; j++)
+                        {
+                            normalized.Add(ops[j]);
+                        }
                     }
+
+                    op = op with
+                    {
+                        ShardId = ShardId,
+                        ShardClock = effectiveClock > 0 ? effectiveClock : op.ShardClock
+                    };
+                    normalized.Add(op);
+                }
+                else if (normalized is not null)
+                {
+                    normalized.Add(op);
                 }
 
-                op = op with
-                {
-                    ShardId = ShardId,
-                    ShardClock = effectiveClock > 0 ? effectiveClock : op.ShardClock
-                };
-                normalized.Add(op);
-            }
-            else if (normalized != null)
-            {
-                normalized.Add(op);
-            }
-
-            if (shardDvv != null && effectiveClock > 0 && !string.IsNullOrEmpty(op.ReplicaId))
-            {
-                lock (shardDvv)
+                if (shardDvv is not null && effectiveClock > 0 && !string.IsNullOrEmpty(op.ReplicaId))
                 {
                     shardDvv.Add(stringPool.GetOrAdd(op.ReplicaId), effectiveClock);
                 }
             }
         }
 
-        return normalized != null ? new CrdtPatch(normalized) : patch;
+        return normalized is not null ? new CrdtPatch(normalized) : patch;
     }
 
     [StripeExecutionContext]
@@ -2018,6 +1704,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     Interlocked.Increment(ref stateVersion);
                     Interlocked.Increment(ref nonDeltaStateVersion);
                 }
+
                 isDirty = true;
             }
 
@@ -2042,10 +1729,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 snapshotBytes = documentBuffer.GetSerializedBytes();
             }
 
-            var globalState = GetLocalState();
-
             cmd.ResultSnapshotData = snapshotBytes;
-            cmd.ResultGlobalState = globalState;
+            cmd.ResultGlobalState = GetLocalState();
             return Task.CompletedTask;
         }
         catch (Exception ex)
@@ -2067,7 +1752,13 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             using (EnterDocumentLock())
             {
                 currentDoc = documentBuffer.UnpackFullDocument();
-                stateChanged = HasIncomingSnapshotAdvance(currentDoc.Metadata, snapshotDoc.Metadata, cmd.GlobalState);
+                stateChanged = SnapshotCausalAdvanceEvaluator.HasIncomingSnapshotAdvance(
+                    currentDoc.Metadata,
+                    snapshotDoc.Metadata,
+                    cmd.GlobalState,
+                    ShardId,
+                    ScopeReplicaId,
+                    versionVectorManager);
 
                 if (stateChanged)
                 {
@@ -2095,7 +1786,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                 }
             }
 
-            if (cmd.GlobalState != null && cmd.GlobalState.Count > 0)
+            if (cmd.GlobalState is not null && cmd.GlobalState.Count > 0)
             {
                 var compositeDocId = GetStorageDocumentKey();
                 IReadOnlyList<string> requiredShardDocIds;
@@ -2113,15 +1804,13 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                         {
                             copy.Add(cmd.ExpectedShardDocumentIds[i]);
                         }
+
                         copy.Add(compositeDocId);
                         requiredShardDocIds = copy;
                     }
                 }
                 else
                 {
-                    // When a snapshot is received without an explicit multi-document batch list (e.g., single-document
-                    // ProvideSnapshotAsync or demotion push), advance the shard DVV immediately for this document
-                    // rather than blocking indefinitely waiting for other active documents in the shard.
                     requiredShardDocIds = [compositeDocId];
                 }
 
@@ -2138,8 +1827,8 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             telemetry.RecordDocumentSnapshotMerged(DocumentId);
             if (stateChanged)
             {
-                var skipOrchestratorRegistryObserver = cmd.RegistryTriggerMode != RegistryObserverTriggerMode.Default;
-                await NotifyStateChangedAsync(cmd.CancellationToken, skipOrchestratorRegistryObserver).ConfigureAwait(false);
+                var skipInternalObservers = postMutationHook is not null && cmd.RegistryTriggerMode != RegistryObserverTriggerMode.Default;
+                await NotifyStateChangedAsync(cmd.CancellationToken, skipInternalObservers).ConfigureAwait(false);
                 logger.LogInformation("Merged full state snapshot for document {DocumentId}.", DocumentId);
             }
             else
@@ -2152,197 +1841,6 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
             logger.LogError(ex, "Failed to merge snapshot for document {DocumentId}.", DocumentId);
             throw;
         }
-    }
-
-    private bool HasIncomingSnapshotAdvance(CrdtMetadata? localMeta, CrdtMetadata? incomingMeta, ShardVersionVectorMap? incomingGlobalState)
-    {
-        if (incomingMeta == null)
-        {
-            return false;
-        }
-
-        if (localMeta == null)
-        {
-            return true;
-        }
-
-        var localVector = CreateDottedVersionVectorFromMetadata(localMeta);
-        var incomingVector = CreateDottedVersionVectorFromMetadata(incomingMeta);
-
-        if (!incomingVector.IsEmpty() && DoesVectorAdvanceOver(localVector, incomingVector, sanitizeLiveLocalReplica: false))
-        {
-            return true;
-        }
-
-        if (incomingGlobalState != null)
-        {
-            if (incomingGlobalState.TryGetValue(ShardId, out var incomingShardDvv) && !incomingShardDvv.IsEmpty())
-            {
-                var localShardState = GetLocalState();
-                var effectiveLocalVector = localShardState.TryGetValue(ShardId, out var localShardDvv)
-                    ? CombineVersionVectors(localShardDvv, localVector)
-                    : localVector;
-
-                if (DoesVectorAdvanceOver(effectiveLocalVector, incomingShardDvv, sanitizeLiveLocalReplica: true))
-                {
-                    return true;
-                }
-            }
-            else if (incomingVector.IsEmpty() && localVector.IsEmpty())
-            {
-                foreach (var dvv in incomingGlobalState.Values)
-                {
-                    if (!dvv.IsEmpty())
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private bool DoesVectorAdvanceOver(DottedVersionVector baselineVector, DottedVersionVector candidateVector, bool sanitizeLiveLocalReplica)
-    {
-        foreach (var kvp in candidateVector.Versions)
-        {
-            if (kvp.Value <= 0)
-            {
-                continue;
-            }
-
-            var localVer = baselineVector.Versions.TryGetValue(kvp.Key, out var lv) ? lv : 0L;
-            if (sanitizeLiveLocalReplica &&
-                localVer > 0 &&
-                !string.IsNullOrEmpty(ScopeReplicaId) &&
-                string.Equals(kvp.Key, ScopeReplicaId, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (kvp.Value > localVer)
-            {
-                return true;
-            }
-        }
-
-        foreach (var kvp in candidateVector.Dots)
-        {
-            var localVer = baselineVector.Versions.TryGetValue(kvp.Key, out var lv) ? lv : 0L;
-            if (sanitizeLiveLocalReplica &&
-                localVer > 0 &&
-                !string.IsNullOrEmpty(ScopeReplicaId) &&
-                string.Equals(kvp.Key, ScopeReplicaId, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            baselineVector.Dots.TryGetValue(kvp.Key, out var localDots);
-
-            foreach (var dot in kvp.Value)
-            {
-                if (dot > localVer && (localDots == null || !localDots.Contains(dot)))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private static DottedVersionVector CombineVersionVectors(DottedVersionVector primary, DottedVersionVector secondary)
-    {
-        var versions = new Dictionary<string, long>(StringComparer.Ordinal);
-        if (primary.Versions != null)
-        {
-            foreach (var kvp in primary.Versions)
-            {
-                if (kvp.Value > 0)
-                {
-                    versions[kvp.Key] = kvp.Value;
-                }
-            }
-        }
-
-        if (secondary.Versions != null)
-        {
-            foreach (var kvp in secondary.Versions)
-            {
-                if (kvp.Value > 0 && (!versions.TryGetValue(kvp.Key, out var cur) || kvp.Value > cur))
-                {
-                    versions[kvp.Key] = kvp.Value;
-                }
-            }
-        }
-
-        var dots = new Dictionary<string, ISet<long>>(StringComparer.Ordinal);
-        MergeDotsAboveVersion(primary.Dots, versions, dots);
-        MergeDotsAboveVersion(secondary.Dots, versions, dots);
-
-        return new DottedVersionVector(versions, dots);
-    }
-
-    private static void MergeDotsAboveVersion(
-        IDictionary<string, ISet<long>>? sourceDots,
-        Dictionary<string, long> maxVersions,
-        Dictionary<string, ISet<long>> targetDots)
-    {
-        if (sourceDots == null)
-        {
-            return;
-        }
-
-        foreach (var kvp in sourceDots)
-        {
-            if (kvp.Value == null || kvp.Value.Count == 0)
-            {
-                continue;
-            }
-
-            var maxVer = maxVersions.TryGetValue(kvp.Key, out var v) ? v : 0L;
-            foreach (var dot in kvp.Value)
-            {
-                if (dot > maxVer)
-                {
-                    if (!targetDots.TryGetValue(kvp.Key, out var set))
-                    {
-                        set = new HashSet<long>();
-                        targetDots[kvp.Key] = set;
-                    }
-
-                    set.Add(dot);
-                }
-            }
-        }
-    }
-
-    private static DottedVersionVector CreateDottedVersionVectorFromMetadata(CrdtMetadata metadata)
-    {
-        var versions = metadata.VersionVector != null && metadata.VersionVector.Count > 0
-            ? new Dictionary<string, long>(metadata.VersionVector, StringComparer.Ordinal)
-            : new Dictionary<string, long>(StringComparer.Ordinal);
-
-        var dots = new Dictionary<string, ISet<long>>(StringComparer.Ordinal);
-        if (metadata.SeenExceptions != null && metadata.SeenExceptions.Count > 0)
-        {
-            foreach (var op in metadata.SeenExceptions)
-            {
-                if (!string.IsNullOrEmpty(op.ReplicaId) && op.Clock > 0)
-                {
-                    if (!dots.TryGetValue(op.ReplicaId, out var dotSet))
-                    {
-                        dotSet = new HashSet<long>();
-                        dots[op.ReplicaId] = dotSet;
-                    }
-
-                    dotSet.Add(op.Clock);
-                }
-            }
-        }
-
-        return new DottedVersionVector(versions, dots);
     }
 
     private static bool ContainsOrdinal(IReadOnlyList<string> list, string value)
@@ -2379,9 +1877,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
                     return;
                 }
 
-                // Obtain serialized document bytes inside the document lock (O(1) buffer copy in FullySerialized mode).
                 snapshotBytes = documentBuffer.GetSerializedBytes();
-
                 isDirty = false;
                 shouldSave = true;
             }
@@ -2454,10 +1950,7 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         {
             using (EnterDocumentLock())
             {
-                var documentIdProvider = serviceProvider.GetService<IDocumentIdProvider>();
-                var freshInitialState = documentIdProvider != null
-                    ? documentIdProvider.CreateDocumentWithId<TState>(DocumentId)
-                    : new TState();
+                var freshInitialState = documentIdProvider.CreateDocumentWithId<TState>(DocumentId) ?? new TState();
                 var metadata = metadataManager.Initialize(freshInitialState);
                 var resetDoc = new CrdtDocument<TState>(freshInitialState, metadata);
                 documentBuffer.StoreFullDocument(resetDoc);
@@ -2482,16 +1975,14 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
     {
         try
         {
-            var policyFactories = serviceProvider.GetServices<ICompactionPolicyFactory>();
-
             using (EnterDocumentLock())
             {
                 CrdtDocument<TState>? currentDoc = null;
                 var compactedAny = false;
-                foreach (var factory in policyFactories)
+                for (int i = 0; i < compactionPolicyFactories.Length; i++)
                 {
                     currentDoc ??= documentBuffer.UnpackFullDocument();
-                    var policy = factory.CreatePolicy();
+                    var policy = compactionPolicyFactories[i].CreatePolicy();
                     metadataManager.Compact(currentDoc.Value, policy);
                     compactedAny = true;
                 }
@@ -2520,24 +2011,15 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
         return new DocumentBufferLockScope(documentBuffer);
     }
 
-    private readonly struct DocumentBufferLockScope : IDisposable
-    {
-        private readonly ICrdtDocumentBuffer<TState> buffer;
-
-        public DocumentBufferLockScope(ICrdtDocumentBuffer<TState> buffer)
-        {
-            this.buffer = buffer;
-        }
-
-        public void Dispose()
-        {
-            buffer.ExitLock();
-        }
-    }
-
     private CrdtAotContext[] GetAotContexts()
     {
-        return AotContextsCache.GetValue(serviceProvider, static sp =>
+        var cached = Volatile.Read(ref aotContexts);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var resolvedArray = AotContextsCache.GetValue(serviceProvider, static sp =>
         {
             var resolved = sp.GetServices<CrdtAotContext>();
             var list = new List<CrdtAotContext>();
@@ -2548,22 +2030,25 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
 
             return list.ToArray();
         });
+
+        Volatile.Write(ref aotContexts, resolvedArray);
+        return resolvedArray;
     }
 
-    private static string ResolveTypeAlias(IServiceProvider sp, string? explicitTypeAlias)
+    private static string ResolveTypeAlias(IServiceProvider sp, string? explicitTypeAlias, bool isSystemRegistryDoc)
     {
         if (!string.IsNullOrWhiteSpace(explicitTypeAlias))
         {
             return explicitTypeAlias;
         }
 
-        if (typeof(TState) == typeof(CrdtRegistryState))
+        if (isSystemRegistryDoc)
         {
             return Constants.SystemRegistryDocumentId;
         }
 
         var registry = sp.GetService<IDocumentFactoryRegistry>();
-        if (registry != null && registry.TryGetPrimaryAlias(typeof(TState), out var registeredAlias))
+        if (registry is not null && registry.TryGetPrimaryAlias(typeof(TState), out var registeredAlias))
         {
             return registeredAlias;
         }
@@ -2581,94 +2066,21 @@ public sealed class DistributedCrdtDocument<TState> : IDistributedCrdtDocument<T
 
     private string GetStorageDocumentKey()
     {
-        if (typeof(TState) == typeof(CrdtRegistryState) || string.IsNullOrWhiteSpace(TypeAlias))
-        {
-            return DocumentId;
-        }
-
-        return CrdtRegistryEntry.GetRegistryKey(TypeAlias, DocumentId);
+        return DocumentStorageHydrator<TState>.ResolveStorageDocumentKey(DocumentId, TypeAlias);
     }
 
-    private readonly record struct StorageLoadResultDto(
-        byte[]? RawStoredBytes,
-        CrdtDocument<TState>? LocalStoredDoc,
-        CrdtDocument<TState>? OrphanedDoc,
-        bool LoadedFromMigratedShard)
+    private readonly struct DocumentBufferLockScope : IDisposable
     {
-        public bool HasPayload =>
-            RawStoredBytes is { Length: > 0 } ||
-            LocalStoredDoc != null ||
-            OrphanedDoc != null;
-    }
+        private readonly ICrdtDocumentBuffer<TState> buffer;
 
-    private async Task<StorageLoadResultDto> TryLoadFromReadOnlyStorageAsync(
-        IDistributedCrdtReadOnlyStorage sourceStorage,
-        string storageDocKey,
-        bool allowOrphanedLookup,
-        CancellationToken cancellationToken)
-    {
-        byte[]? rawStoredBytes = null;
-        CrdtDocument<TState>? localStoredDoc = null;
-        CrdtDocument<TState>? orphanedDoc = null;
-        var loadedFromMigratedShard = false;
-
-        if (ResidencyMode == CrdtDocumentResidencyMode.FullySerialized)
+        public DocumentBufferLockScope(ICrdtDocumentBuffer<TState> buffer)
         {
-            rawStoredBytes = await sourceStorage.LoadSerializedDocumentAsync(ShardId, storageDocKey, cancellationToken).ConfigureAwait(false);
-            if ((rawStoredBytes == null || rawStoredBytes.Length == 0) && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
-            {
-                rawStoredBytes = await sourceStorage.LoadSerializedDocumentAsync(ShardId, DocumentId, cancellationToken).ConfigureAwait(false);
-            }
-
-            if (rawStoredBytes == null || rawStoredBytes.Length == 0)
-            {
-                rawStoredBytes = await sourceStorage.LoadSerializedDocumentFromAnyShardAsync(storageDocKey, cancellationToken).ConfigureAwait(false);
-                if ((rawStoredBytes == null || rawStoredBytes.Length == 0) && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
-                {
-                    rawStoredBytes = await sourceStorage.LoadSerializedDocumentFromAnyShardAsync(DocumentId, cancellationToken).ConfigureAwait(false);
-                }
-
-                if (rawStoredBytes is { Length: > 0 })
-                {
-                    loadedFromMigratedShard = true;
-                    logger.LogInformation("Loaded serialized state for document {DocumentId} ({TypeAlias}) from a previous shard mapping into current shard {ShardId}.", DocumentId, TypeAlias, ShardId);
-                }
-            }
+            this.buffer = buffer;
         }
 
-        if (rawStoredBytes == null || rawStoredBytes.Length == 0)
+        public void Dispose()
         {
-            localStoredDoc = await sourceStorage.LoadDocumentAsync<TState>(ShardId, storageDocKey, cancellationToken).ConfigureAwait(false);
-            if (localStoredDoc == null && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
-            {
-                localStoredDoc = await sourceStorage.LoadDocumentAsync<TState>(ShardId, DocumentId, cancellationToken).ConfigureAwait(false);
-            }
-
-            if (localStoredDoc == null)
-            {
-                localStoredDoc = await sourceStorage.LoadDocumentFromAnyShardAsync<TState>(storageDocKey, cancellationToken).ConfigureAwait(false);
-                if (localStoredDoc == null && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
-                {
-                    localStoredDoc = await sourceStorage.LoadDocumentFromAnyShardAsync<TState>(DocumentId, cancellationToken).ConfigureAwait(false);
-                }
-
-                if (localStoredDoc != null)
-                {
-                    loadedFromMigratedShard = true;
-                    logger.LogInformation("Loaded state for document {DocumentId} ({TypeAlias}) from a previous shard mapping into current shard {ShardId}.", DocumentId, TypeAlias, ShardId);
-                }
-            }
+            buffer.ExitLock();
         }
-
-        if (allowOrphanedLookup)
-        {
-            orphanedDoc = await sourceStorage.LoadOrphanedDocumentAsync<TState>(ShardId, storageDocKey, cancellationToken).ConfigureAwait(false);
-            if (orphanedDoc == null && !string.Equals(storageDocKey, DocumentId, StringComparison.Ordinal))
-            {
-                orphanedDoc = await sourceStorage.LoadOrphanedDocumentAsync<TState>(ShardId, DocumentId, cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        return new StorageLoadResultDto(rawStoredBytes, localStoredDoc, orphanedDoc, loadedFromMigratedShard);
     }
 }

@@ -127,14 +127,14 @@ public sealed class CertificatePeerAuthenticator : IPeerAuthenticator, IDisposab
         }
     }
 
-    private void RecordRejection()
-    {
-        rejectionsCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", meshId));
-    }
-
     /// <inheritdoc />
     public void Dispose()
     {
         meter.Dispose();
+    }
+
+    private void RecordRejection()
+    {
+        rejectionsCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", meshId));
     }
 }

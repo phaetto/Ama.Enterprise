@@ -1,6 +1,7 @@
 namespace Ama.Enterprise.CRDT.Distributed.Models;
 
 /// <summary>
-/// Configuration payload to natively map and pre-initialize isolated local CRDT replicas on startup natively avoiding explicit generic boundaries.
+/// Registers a local CRDT replica identifier to be initialized at startup.
 /// </summary>
+/// <param name="ReplicaId">The local CRDT replica identifier.</param>
 public sealed record DistributedCrdtReplicaRegistration(string ReplicaId);

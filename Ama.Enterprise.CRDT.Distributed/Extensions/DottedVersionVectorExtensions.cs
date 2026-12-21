@@ -52,12 +52,10 @@ public static class DottedVersionVectorExtensions
     /// </summary>
     /// <param name="dvv">The version vector to clone.</param>
     /// <param name="stringPool">Optional string pool used to intern replica identifier keys.</param>
-    /// <param name="lockSource">When <see langword="true"/>, acquires a lock on <paramref name="dvv"/> while copying its collections.</param>
     /// <returns>A deep copy of <paramref name="dvv"/>, or an empty vector when <paramref name="dvv"/> is null.</returns>
     public static DottedVersionVector Clone(
         this DottedVersionVector? dvv,
-        ICrdtStringPool? stringPool = null,
-        bool lockSource = false)
+        ICrdtStringPool? stringPool = null)
     {
         if (dvv is null)
         {
@@ -65,14 +63,6 @@ public static class DottedVersionVectorExtensions
         }
 
         var pool = stringPool ?? CrdtStringPool.Shared;
-        if (lockSource)
-        {
-            lock (dvv)
-            {
-                return CloneCore(dvv, pool);
-            }
-        }
-
         return CloneCore(dvv, pool);
     }
 
@@ -81,12 +71,10 @@ public static class DottedVersionVectorExtensions
     /// </summary>
     /// <param name="source">The shard version vector map to clone.</param>
     /// <param name="stringPool">Optional string pool used to intern shard and replica identifier keys.</param>
-    /// <param name="lockVectors">When <see langword="true"/>, acquires a lock on each source <see cref="DottedVersionVector"/> while copying.</param>
     /// <returns>A deep copy of <paramref name="source"/>.</returns>
     public static ShardVersionVectorMap Clone(
         this ShardVersionVectorMap? source,
-        ICrdtStringPool? stringPool = null,
-        bool lockVectors = false)
+        ICrdtStringPool? stringPool = null)
     {
         var copy = new ShardVersionVectorMap();
         if (source is null || source.Count == 0)
@@ -97,7 +85,7 @@ public static class DottedVersionVectorExtensions
         var pool = stringPool ?? CrdtStringPool.Shared;
         foreach (var kvp in source)
         {
-            copy[pool.GetOrAdd(kvp.Key)] = kvp.Value.Clone(pool, lockVectors);
+            copy[pool.GetOrAdd(kvp.Key)] = kvp.Value.Clone(pool);
         }
 
         return copy;
@@ -128,9 +116,81 @@ public static class DottedVersionVectorExtensions
 
         foreach (var kvp in left)
         {
-            if (!right.TryGetValue(kvp.Key, out var rightValue) || !Equals(kvp.Value, rightValue))
+            if (!right.TryGetValue(kvp.Key, out var rightValue) || !AreEqual(kvp.Value, rightValue))
             {
                 return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Determines whether two <see cref="DottedVersionVector"/> instances contain identical versions and dots.
+    /// </summary>
+    /// <param name="left">The first version vector.</param>
+    /// <param name="right">The second version vector.</param>
+    /// <returns><see langword="true"/> if both version vectors are equal; otherwise, <see langword="false"/>.</returns>
+    public static bool AreEqual(DottedVersionVector? left, DottedVersionVector? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left is null || right is null)
+        {
+            return false;
+        }
+
+        if (left.Equals(right))
+        {
+            return true;
+        }
+
+        var leftVersionsCount = left.Versions?.Count ?? 0;
+        var rightVersionsCount = right.Versions?.Count ?? 0;
+        if (leftVersionsCount != rightVersionsCount)
+        {
+            return false;
+        }
+
+        if (leftVersionsCount > 0)
+        {
+            foreach (var kvp in left.Versions!)
+            {
+                if (!right.Versions!.TryGetValue(kvp.Key, out var rightVersion) || kvp.Value != rightVersion)
+                {
+                    return false;
+                }
+            }
+        }
+
+        var leftDotsCount = left.Dots?.Count ?? 0;
+        var rightDotsCount = right.Dots?.Count ?? 0;
+        if (leftDotsCount != rightDotsCount)
+        {
+            return false;
+        }
+
+        if (leftDotsCount > 0)
+        {
+            foreach (var kvp in left.Dots!)
+            {
+                if (!right.Dots!.TryGetValue(kvp.Key, out var rightDots))
+                {
+                    return false;
+                }
+
+                if (ReferenceEquals(kvp.Value, rightDots))
+                {
+                    continue;
+                }
+
+                if (kvp.Value is null || rightDots is null || kvp.Value.Count != rightDots.Count || !kvp.Value.SetEquals(rightDots))
+                {
+                    return false;
+                }
             }
         }
 

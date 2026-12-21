@@ -9,6 +9,7 @@ using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 /// <summary>
 /// Provides dependency injection extension methods to configure token-based session authentication in the P2P mesh.
@@ -40,22 +41,25 @@ public static class SessionAuthenticationServiceCollectionExtensions
 
         var meshId = CrdtStringPool.Shared.GetOrAdd(builder.MeshId);
         var tracker = P2pMeshRegistrationTracker.GetOrCreate(builder.Services);
-        
-        if (configureOptions is not null)
+        if (!tracker.TryRegister(meshId, configureOptions))
+        {
+            return builder;
+        }
+
+        if (configureOptions is null)
+        {
+            builder.Services.Configure<SessionAuthenticatorOptions>(meshId, _ => { });
+        }
+        else
         {
             builder.Services.Configure(meshId, configureOptions);
         }
 
-        builder.Services.TryAddSingleton<IPeerSessionRegistry, InMemoryPeerSessionRegistry>();
+        builder.Services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<SessionAuthenticatorOptions>, SessionAuthenticatorOptionsValidator>());
+        TryAddDefaultPeerSessionRegistry(builder.Services);
         builder.Services.TryAddKeyedSingleton<ISessionTokenValidator, TValidator>(meshId);
 
-        var existingAuth = builder.Services.FirstOrDefault(s => s.ServiceType == typeof(IPeerAuthenticator) && Equals(s.ServiceKey, meshId));
-        if (existingAuth is not null)
-        {
-            builder.Services.Remove(existingAuth);
-        }
-
-        builder.Services.AddKeyedSingleton<IPeerAuthenticator>(meshId, (sp, key) =>
+        builder.Services.ReplaceKeyedSingleton<IPeerAuthenticator>(meshId, (sp, key) =>
             new SessionPeerAuthenticator(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredKeyedService<ISessionTokenValidator>(key),
@@ -63,5 +67,19 @@ public static class SessionAuthenticationServiceCollectionExtensions
                 sp.GetRequiredService<ILogger<SessionPeerAuthenticator>>()));
 
         return builder;
+    }
+
+    internal static void TryAddDefaultPeerSessionRegistry(IServiceCollection services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        if (services.Any(s => s.ServiceType == typeof(IPeerSessionRegistry)))
+        {
+            return;
+        }
+
+        services.TryAddSingleton<InMemoryPeerSessionRegistry>();
+        services.AddSingleton<IPeerSessionRegistry>(sp => sp.GetRequiredService<InMemoryPeerSessionRegistry>());
+        services.AddSingleton<IPeerTopologyObserver>(sp => sp.GetRequiredService<InMemoryPeerSessionRegistry>());
     }
 }

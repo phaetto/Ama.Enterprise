@@ -2,7 +2,7 @@ namespace Ama.Enterprise.P2p.Models.Discovery;
 
 using System;
 using System.Globalization;
-using System.Net;
+using Ama.Enterprise.P2p.Models.Core;
 
 /// <summary>
 /// Represents a DNS hostname or URL and port combination used for peer discovery.
@@ -109,9 +109,7 @@ public readonly record struct DnsDiscoveryTarget : IEquatable<DnsDiscoveryTarget
             return $"{Hostname} (SRV)";
         }
 
-        return Hostname.Contains(':', StringComparison.Ordinal)
-            ? $"[{Hostname}]:{Port}"
-            : $"{Hostname}:{Port}";
+        return $"{HandshakeAddressParser.FormatHost(Hostname)}:{Port.ToString(CultureInfo.InvariantCulture)}";
     }
 
     private static void ParseCore(
@@ -127,97 +125,84 @@ public readonly record struct DnsDiscoveryTarget : IEquatable<DnsDiscoveryTarget
             throw new ArgumentException("Hostname or URL cannot be null or whitespace.", nameof(urlOrHostPort));
         }
 
-        var trimmed = urlOrHostPort.Trim();
-
-        if (trimmed.Contains("://", StringComparison.Ordinal))
+        var trimmed = urlOrHostPort.AsSpan().Trim();
+        if (HandshakeAddressParser.ContainsWhitespaceOrControl(trimmed))
         {
-            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) || string.IsNullOrWhiteSpace(uri.DnsSafeHost))
+            throw new ArgumentException($"Invalid DNS discovery target: '{urlOrHostPort}'.", nameof(urlOrHostPort));
+        }
+
+        var minPort = useSrvRecords ? 0 : 1;
+        var authorityMinPort = explicitPort.HasValue ? 0 : minPort;
+        var schemeIndex = trimmed.IndexOf("://", StringComparison.Ordinal);
+
+        if (schemeIndex >= 0)
+        {
+            var schemeSpan = trimmed[..schemeIndex];
+            if (!HandshakeAddressParser.IsValidScheme(schemeSpan))
             {
                 throw new ArgumentException($"Invalid DNS discovery URL: '{urlOrHostPort}'.", nameof(urlOrHostPort));
             }
 
-            host = uri.DnsSafeHost;
-            port = explicitPort ?? (uri.Port >= 0 ? uri.Port : defaultPort);
+            var remainder = trimmed[(schemeIndex + 3)..];
+            var suffixIndex = remainder.IndexOfAny('/', '?', '#');
+            var authoritySpan = suffixIndex >= 0 ? remainder[..suffixIndex] : remainder;
+
+            if (!HandshakeAddressParser.TryParseAuthority(
+                authoritySpan,
+                requirePort: false,
+                out host,
+                out var parsedUrlPort,
+                out var isUrlPortRangeError,
+                minPort: authorityMinPort,
+                normalizeHostToLower: true,
+                allowWildcardHost: false))
+            {
+                if (isUrlPortRangeError && explicitPort is null)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(port),
+                        $"Port in DNS discovery target '{urlOrHostPort}' must be between {minPort} and 65535.");
+                }
+
+                throw new ArgumentException($"Invalid DNS discovery URL: '{urlOrHostPort}'.", nameof(urlOrHostPort));
+            }
+
+            var schemeDefaultPort = HandshakeAddressParser.GetDefaultPortForScheme(schemeSpan);
+            port = explicitPort ?? parsedUrlPort ?? schemeDefaultPort ?? defaultPort;
         }
-        else if (!trimmed.StartsWith('[') && IPAddress.TryParse(trimmed, out _))
+        else if (HandshakeAddressParser.TryParseUnbracketedIpv6Literal(trimmed, out var ipv6Literal))
         {
-            host = trimmed;
+            host = ipv6Literal;
             port = explicitPort ?? defaultPort;
         }
         else
         {
-            var slashIndex = trimmed.IndexOf('/');
-            var authority = slashIndex >= 0 ? trimmed[..slashIndex] : trimmed;
+            var suffixIndex = trimmed.IndexOfAny('/', '?', '#');
+            var authoritySpan = suffixIndex >= 0 ? trimmed[..suffixIndex] : trimmed;
 
-            if (string.IsNullOrWhiteSpace(authority))
+            if (!HandshakeAddressParser.TryParseAuthority(
+                authoritySpan,
+                requirePort: false,
+                out host,
+                out var parsedPort,
+                out var isPortRangeError,
+                minPort: authorityMinPort,
+                normalizeHostToLower: false,
+                allowWildcardHost: false))
             {
+                if (isPortRangeError && explicitPort is null)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(port),
+                        $"Port in DNS discovery target '{urlOrHostPort}' must be between {minPort} and 65535.");
+                }
+
                 throw new ArgumentException($"Invalid DNS discovery target: '{urlOrHostPort}'.", nameof(urlOrHostPort));
             }
 
-            if (authority.StartsWith('['))
-            {
-                var closingBracket = authority.IndexOf(']');
-                if (closingBracket <= 1)
-                {
-                    throw new ArgumentException($"Invalid bracketed host in DNS discovery target: '{urlOrHostPort}'.", nameof(urlOrHostPort));
-                }
-
-                host = authority[1..closingBracket];
-                var remainder = authority[(closingBracket + 1)..];
-
-                if (remainder.Length == 0)
-                {
-                    port = explicitPort ?? defaultPort;
-                }
-                else if (remainder[0] == ':' && int.TryParse(remainder[1..], NumberStyles.None, CultureInfo.InvariantCulture, out var parsedBracketedPort))
-                {
-                    port = explicitPort ?? parsedBracketedPort;
-                }
-                else
-                {
-                    throw new ArgumentException($"Invalid port in DNS discovery target: '{urlOrHostPort}'.", nameof(urlOrHostPort));
-                }
-            }
-            else
-            {
-                var firstColon = authority.IndexOf(':');
-                var lastColon = authority.LastIndexOf(':');
-
-                if (firstColon < 0)
-                {
-                    host = authority;
-                    port = explicitPort ?? defaultPort;
-                }
-                else if (firstColon == lastColon && firstColon > 0)
-                {
-                    host = authority[..firstColon];
-                    var portSegment = authority[(firstColon + 1)..];
-
-                    if (string.IsNullOrWhiteSpace(host))
-                    {
-                        throw new ArgumentException($"Invalid hostname in DNS discovery target: '{urlOrHostPort}'.", nameof(urlOrHostPort));
-                    }
-
-                    if (!int.TryParse(portSegment, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedPort))
-                    {
-                        throw new ArgumentException($"Invalid port in DNS discovery target: '{urlOrHostPort}'.", nameof(urlOrHostPort));
-                    }
-
-                    port = explicitPort ?? parsedPort;
-                }
-                else
-                {
-                    throw new ArgumentException($"Invalid DNS discovery target: '{urlOrHostPort}'.", nameof(urlOrHostPort));
-                }
-            }
+            port = explicitPort ?? parsedPort ?? defaultPort;
         }
 
-        if (string.IsNullOrWhiteSpace(host))
-        {
-            throw new ArgumentException($"Invalid hostname in DNS discovery target: '{urlOrHostPort}'.", nameof(urlOrHostPort));
-        }
-
-        var minPort = useSrvRecords ? 0 : 1;
         if (port < minPort || port > 65535)
         {
             throw new ArgumentOutOfRangeException(

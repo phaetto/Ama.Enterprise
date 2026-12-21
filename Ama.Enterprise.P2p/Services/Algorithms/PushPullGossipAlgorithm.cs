@@ -1,8 +1,8 @@
 namespace Ama.Enterprise.P2p.Services.Algorithms;
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Linq;
 using System.Threading;
@@ -16,314 +16,179 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Orchestrates the Push-Pull Gossip protocol algorithm across multiple meshes.
-/// Supports deterministic anti-entropy through explicitly targeted push digest and pull request mechanics.
+/// Orchestrates the Push-Pull Gossip protocol algorithm across one or more configured meshes.
+/// Supports deterministic anti-entropy through targeted push digest and pull request mechanics.
 /// </summary>
-/// <remarks>
-/// Initializes a new instance of the <see cref="PushPullGossipAlgorithm"/> class.
-/// </remarks>
-public sealed class PushPullGossipAlgorithm : IP2pAlgorithm, IDisposable
+public sealed class PushPullGossipAlgorithm : GossipAlgorithmBase<PushPullMeshState, GossipMessage>
 {
-    private readonly IServiceProvider serviceProvider;
-    private readonly IEnumerable<P2pMeshMetadata> meshes;
     private readonly IOptionsMonitor<PushPullGossipOptions> pushPullOptionsMonitor;
-    private readonly IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor;
-    private readonly ILogger<PushPullGossipAlgorithm> logger;
-
-    private readonly ConcurrentDictionary<string, ProtocolState> activeMeshes = new();
-
-    private readonly Meter meter;
-    private readonly Counter<long> messagesSentCounter;
-    private readonly Counter<long> messagesReceivedCounter;
     private readonly Counter<long> digestsSentCounter;
     private readonly Counter<long> pullRequestsSentCounter;
     private readonly Counter<long> directFulfillmentsCounter;
-    private readonly Histogram<long> payloadBytesHistogram;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="PushPullGossipAlgorithm"/> class scoped to a single mesh identifier.
+    /// </summary>
+    public PushPullGossipAlgorithm(
+        string meshId,
+        IServiceProvider serviceProvider,
+        IOptionsMonitor<PushPullGossipOptions> pushPullOptionsMonitor,
+        IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor,
+        ILogger<PushPullGossipAlgorithm> logger)
+        : this(
+            serviceProvider,
+            [new P2pMeshMetadata(ValidateMeshId(meshId))],
+            pushPullOptionsMonitor,
+            nodeOptionsMonitor,
+            logger)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="PushPullGossipAlgorithm"/> class.
+    /// </summary>
     public PushPullGossipAlgorithm(
         IServiceProvider serviceProvider,
         IEnumerable<P2pMeshMetadata> meshes,
         IOptionsMonitor<PushPullGossipOptions> pushPullOptionsMonitor,
         IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor,
         ILogger<PushPullGossipAlgorithm> logger)
+        : base(
+            serviceProvider,
+            meshes,
+            nodeOptionsMonitor,
+            logger,
+            meterName: "Ama.Enterprise.P2p.PushPullGossip",
+            metricPrefix: "p2p.pushpull",
+            protocolDisplayName: "Push-Pull Gossip Protocol")
     {
-        this.serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
-        this.meshes = meshes ?? throw new ArgumentNullException(nameof(meshes));
         this.pushPullOptionsMonitor = pushPullOptionsMonitor ?? throw new ArgumentNullException(nameof(pushPullOptionsMonitor));
-        this.nodeOptionsMonitor = nodeOptionsMonitor ?? throw new ArgumentNullException(nameof(nodeOptionsMonitor));
-        this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
-        var meterFactory = serviceProvider.GetService<IMeterFactory>();
-        this.meter = meterFactory?.Create("Ama.Enterprise.P2p.PushPullGossip") 
-            ?? new Meter("Ama.Enterprise.P2p.PushPullGossip");
-
-        this.messagesSentCounter = this.meter.CreateCounter<long>(
-            "p2p.pushpull.messages_sent", 
-            "messages", 
-            "Total messages dispatched through push-pull gossip");
-            
-        this.messagesReceivedCounter = this.meter.CreateCounter<long>(
-            "p2p.pushpull.messages_received", 
-            "messages", 
-            "Total inbound messages received by push-pull gossip");
-            
-        this.digestsSentCounter = this.meter.CreateCounter<long>(
-            "p2p.pushpull.digests_sent", 
-            "digests", 
+        digestsSentCounter = Meter.CreateCounter<long>(
+            "p2p.pushpull.digests_sent",
+            "digests",
             "Total periodic digest structures explicitly dispatched");
-            
-        this.pullRequestsSentCounter = this.meter.CreateCounter<long>(
-            "p2p.pushpull.pull_requests_sent", 
-            "requests", 
+
+        pullRequestsSentCounter = Meter.CreateCounter<long>(
+            "p2p.pushpull.pull_requests_sent",
+            "requests",
             "Total explicit pull requests targeting missing payloads");
-            
-        this.directFulfillmentsCounter = this.meter.CreateCounter<long>(
-            "p2p.pushpull.direct_fulfillments", 
-            "messages", 
+
+        directFulfillmentsCounter = Meter.CreateCounter<long>(
+            "p2p.pushpull.direct_fulfillments",
+            "messages",
             "Total missing explicit payloads fulfilled point-to-point");
-            
-        this.payloadBytesHistogram = this.meter.CreateHistogram<long>(
-            "p2p.pushpull.payload_bytes", 
-            "bytes", 
-            "Size of outbound payload in bytes");
 
-        this.meter.CreateObservableGauge(
-            "p2p.pushpull.queue_size", 
-            () => activeMeshes.Select(kvp => new Measurement<int>(
-                kvp.Value.MessageQueue.Count, 
-                new KeyValuePair<string, object?>("mesh_id", kvp.Key))), 
-            "messages", 
-            "Current depth of the outbound network queue");
-
-        this.meter.CreateObservableGauge(
-            "p2p.pushpull.cache_size", 
-            () => activeMeshes.Select(kvp => new Measurement<int>(
-                kvp.Value.MessageCache.Count, 
-                new KeyValuePair<string, object?>("mesh_id", kvp.Key))), 
-            "messages", 
+        Meter.CreateObservableGauge(
+            "p2p.pushpull.cache_size",
+            () => ActiveMeshes.Select(kvp => new Measurement<int>(
+                kvp.Value.MessageCache.Count,
+                new KeyValuePair<string, object?>("mesh_id", kvp.Key))),
+            "messages",
             "Current count of temporarily cached messages available for fulfillment");
     }
 
     /// <inheritdoc />
-    public Task StartAsync(CancellationToken cancellationToken)
+    protected override PushPullMeshState CreateMeshState(string meshId)
     {
-        foreach (var mesh in meshes)
-        {
-            var meshId = mesh.MeshId;
-            if (activeMeshes.ContainsKey(meshId))
-            {
-                continue;
-            }
+        ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
 
-            var nodeOptions = nodeOptionsMonitor.Get(meshId);
-            logger.LogInformation("[{MeshId}] Starting Push-Pull Gossip Protocol for node {NodeId}...", meshId, nodeOptions.LocalPeerId);
-
-            var state = new ProtocolState(
-                serviceProvider.GetRequiredKeyedService<ITransportRouter>(meshId),
-                serviceProvider.GetRequiredKeyedService<IPeerSelector>(meshId),
-                serviceProvider.GetRequiredKeyedService<IApplicationPayloadDispatcher>(meshId),
-                serviceProvider.GetRequiredService<IPeerRegistry>(),
-                serviceProvider.GetKeyedService<IFailureDetector>(meshId)
-            );
-
-            state.LoopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            state.BackgroundLoopTask = Task.Run(() => GossipLoopAsync(meshId, state, state.LoopCts.Token), state.LoopCts.Token);
-            state.PushPullLoopTask = Task.Run(() => PushPullLoopAsync(meshId, state, state.LoopCts.Token), state.LoopCts.Token);
-
-            activeMeshes.TryAdd(meshId, state);
-
-            logger.LogInformation("[{MeshId}] Push-Pull Gossip Protocol algorithm orchestrator started.", meshId);
-        }
-        
-        return Task.CompletedTask;
+        return new PushPullMeshState(
+            ServiceProvider.GetRequiredKeyedService<ITransportRouter>(meshId),
+            ServiceProvider.GetRequiredKeyedService<IPeerSelector>(meshId),
+            ServiceProvider.GetRequiredKeyedService<IApplicationPayloadDispatcher>(meshId),
+            ServiceProvider.GetRequiredService<IPeerRegistry>(),
+            ServiceProvider.GetKeyedService<IPeerHealthReporter>(meshId),
+            ServiceProvider.GetService<TimeProvider>());
     }
 
     /// <inheritdoc />
-    public async Task StopAsync(CancellationToken cancellationToken)
+    protected override GossipRuntimeOptions GetRuntimeOptions(string meshId)
     {
-        var stopTasks = new List<Task>();
-        var meshIds = activeMeshes.Keys.ToList();
+        ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
 
-        foreach (var meshId in meshIds)
-        {
-            if (activeMeshes.TryRemove(meshId, out var state))
-            {
-                logger.LogInformation("[{MeshId}] Stopping Push-Pull Gossip Protocol algorithm orchestrator...", meshId);
-
-                stopTasks.Add(Task.Run(async () =>
-                {
-                    if (state.LoopCts is not null)
-                    {
-                        await state.LoopCts.CancelAsync().ConfigureAwait(false);
-                    }
-
-                    if (state.BackgroundLoopTask is not null)
-                    {
-                        try
-                        {
-                            await state.BackgroundLoopTask.ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException) { }
-                    }
-
-                    if (state.PushPullLoopTask is not null)
-                    {
-                        try
-                        {
-                            await state.PushPullLoopTask.ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException) { }
-                    }
-
-                    state.Dispose();
-
-                    logger.LogInformation("[{MeshId}] Push-Pull Gossip Protocol orchestrator stopped.", meshId);
-                }, cancellationToken));
-            }
-        }
-
-        await Task.WhenAll(stopTasks).ConfigureAwait(false);
+        var options = pushPullOptionsMonitor.Get(meshId);
+        return new GossipRuntimeOptions(
+            options.GossipInterval,
+            options.Fanout,
+            options.DefaultTimeToLive,
+            options.MessageCacheRetention,
+            options.MaxCachedMessages,
+            options.MaxOutboundQueueSize);
     }
 
     /// <inheritdoc />
-    public Task BroadcastAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
-    {
-        if (payload.IsEmpty)
-        {
-            throw new ArgumentException("Payload cannot be empty.", nameof(payload));
-        }
-
-        if (activeMeshes.IsEmpty)
-        {
-            return Task.CompletedTask;
-        }
-
-        var dispatchTasks = new List<Task>();
-
-        foreach (var kvp in activeMeshes)
-        {
-            var meshId = kvp.Key;
-            var state = kvp.Value;
-            var options = pushPullOptionsMonitor.Get(meshId);
-            var nodeOptions = nodeOptionsMonitor.Get(meshId);
-
-            var message = new GossipMessage(
-                meshId,
-                Constants.ProtocolVersion,
-                Guid.NewGuid(),
-                new PeerId(nodeOptions.LocalPeerId),
-                options.DefaultTimeToLive,
-                GossipMessageType.Broadcast,
-                null,
-                payload);
-
-            var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId), new("message_type", "broadcast") };
-            messagesSentCounter.Add(1, tags);
-            payloadBytesHistogram.Record(payload.Length, tags);
-
-            logger.LogDebug("[{MeshId}] Wrapping payload and broadcasting newly mapped envelope {MessageId} locally from {NodeId}.", meshId, message.MessageId, nodeOptions.LocalPeerId);
-
-            TryCacheMessage(state, message, options);
-            EnqueueOutboundMessage(state, message, options.MaxOutboundQueueSize);
-
-            dispatchTasks.Add(state.Dispatcher.DispatchAsync(message.MeshId, message.SenderId, message.Payload, cancellationToken));
-        }
-
-        return Task.WhenAll(dispatchTasks);
-    }
-
-    /// <inheritdoc />
-    public async Task ProcessMessageAsync(IMeshMessage message, CancellationToken cancellationToken)
+    protected override GossipMessage CreateCacheValue(GossipMessage message)
     {
         ArgumentNullException.ThrowIfNull(message);
-
-        if (activeMeshes.TryGetValue(message.MeshId, out var state) && message is GossipMessage gossipMsg)
-        {
-            if (gossipMsg.MessageType is GossipMessageType.Heartbeat or GossipMessageType.Goodbye)
-            {
-                return;
-            }
-
-            var tags = new KeyValuePair<string, object?>[] { new("mesh_id", gossipMsg.MeshId), new("message_type", gossipMsg.MessageType.ToString()) };
-            messagesReceivedCounter.Add(1, tags);
-
-            if (gossipMsg.MessageType == GossipMessageType.Digest)
-            {
-                await HandleDigestAsync(gossipMsg.MeshId, state, gossipMsg).ConfigureAwait(false);
-                return;
-            }
-
-            if (gossipMsg.MessageType == GossipMessageType.PullRequest)
-            {
-                await HandlePullRequestAsync(gossipMsg.MeshId, state, gossipMsg).ConfigureAwait(false);
-                return;
-            }
-
-            logger.LogDebug("[{MeshId}] Analyzing mapped P2P algorithm payload {MessageId} from {SenderId}. TTL: {Ttl}", gossipMsg.MeshId, gossipMsg.MessageId, gossipMsg.SenderId.Value, gossipMsg.TimeToLive);
-
-            var options = pushPullOptionsMonitor.Get(gossipMsg.MeshId);
-            if (!TryCacheMessage(state, gossipMsg, options))
-            {
-                return;
-            }
-
-            try
-            {
-                if (state.LoopCts is not null)
-                {
-                    await state.Dispatcher.DispatchAsync(gossipMsg.MeshId, gossipMsg.SenderId, gossipMsg.Payload, state.LoopCts.Token).ConfigureAwait(false);
-                }
-            }
-            catch (Exception ex)
-            {
-                logger.LogError(ex, "[{MeshId}] Error pushing generic unwrapped payload into localized domain {MessageId}.", gossipMsg.MeshId, gossipMsg.MessageId);
-            }
-
-            if (gossipMsg.TimeToLive > 1)
-            {
-                var forwardedMessage = gossipMsg with { TimeToLive = gossipMsg.TimeToLive - 1 };
-                EnqueueOutboundMessage(state, forwardedMessage, options.MaxOutboundQueueSize);
-            }
-        }
+        return message;
     }
 
     /// <inheritdoc />
-    public void Dispose()
+    protected override void OnMeshStarted(string meshId, PushPullMeshState state, CancellationToken loopToken)
     {
-        foreach (var state in activeMeshes.Values)
-        {
-            state.Dispose();
-        }
+        ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
+        ArgumentNullException.ThrowIfNull(state);
 
-        activeMeshes.Clear();
-        meter.Dispose();
+        state.PushPullLoopTask = Task.Run(() => PushPullLoopAsync(meshId, state, loopToken), loopToken);
     }
 
-    private async Task GossipLoopAsync(string meshId, ProtocolState state, CancellationToken cancellationToken)
+    /// <inheritdoc />
+    protected override async Task OnMeshStoppingAsync(string meshId, PushPullMeshState state)
     {
-        while (!cancellationToken.IsCancellationRequested)
+        ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
+        ArgumentNullException.ThrowIfNull(state);
+
+        if (state.PushPullLoopTask is not null)
         {
             try
             {
-                var options = pushPullOptionsMonitor.Get(meshId);
-                await Task.Delay(options.GossipInterval, cancellationToken).ConfigureAwait(false);
-
-                await PerformGossipTickAsync(meshId, state, options, cancellationToken).ConfigureAwait(false);
-                
-                CleanupMessageCache(state, options);
+                await state.PushPullLoopTask.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                break;
-            }
-            catch (Exception ex)
-            {
-                logger.LogError(ex, "[{MeshId}] An error occurred during the algorithm network gossip tick.", meshId);
             }
         }
     }
 
-    private async Task PushPullLoopAsync(string meshId, ProtocolState state, CancellationToken cancellationToken)
+    /// <inheritdoc />
+    protected override void RecordInboundMessageReceived(GossipMessage message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+
+        TagList tags = default;
+        tags.Add("mesh_id", message.MeshId);
+        tags.Add("message_type", GetMessageTypeTagValue(message.MessageType));
+        MessagesReceivedCounter.Add(1, in tags);
+    }
+
+    /// <inheritdoc />
+    protected override async ValueTask<bool> TryHandleControlMessageAsync(
+        string meshId,
+        PushPullMeshState state,
+        GossipMessage message,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(meshId);
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(message);
+
+        if (message.MessageType == GossipMessageType.Digest)
+        {
+            await HandleDigestAsync(meshId, state, message).ConfigureAwait(false);
+            return true;
+        }
+
+        if (message.MessageType == GossipMessageType.PullRequest)
+        {
+            await HandlePullRequestAsync(meshId, state, message).ConfigureAwait(false);
+            return true;
+        }
+
+        return false;
+    }
+
+    private async Task PushPullLoopAsync(string meshId, PushPullMeshState state, CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -346,86 +211,27 @@ public sealed class PushPullGossipAlgorithm : IP2pAlgorithm, IDisposable
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "[{MeshId}] An error occurred during the push-pull digest tick.", meshId);
+                Logger.LogError(ex, "[{MeshId}] An error occurred during the push-pull digest tick.", meshId);
             }
         }
     }
 
-    private async Task PerformGossipTickAsync(string meshId, ProtocolState state, PushPullGossipOptions options, CancellationToken cancellationToken)
+    private async Task PerformPushPullTickAsync(string meshId, PushPullMeshState state, CancellationToken cancellationToken)
     {
-        if (state.MessageQueue.IsEmpty) return;
-
-        var peers = (await state.PeerSelector.GetPeersAsync(options.Fanout, cancellationToken).ConfigureAwait(false)).ToList();
-        
-        if (peers.Count == 0)
+        var options = pushPullOptionsMonitor.Get(meshId);
+        var selectedPeers = await state.PeerSelector.GetPeersAsync(1, cancellationToken).ConfigureAwait(false);
+        if (!TryGetFirstPeer(selectedPeers, out var targetPeer))
         {
-            while (state.MessageQueue.TryDequeue(out _))
-            {
-            }
             return;
         }
 
-        var messagesToForward = new List<GossipMessage>();
-        while (state.MessageQueue.TryDequeue(out var msg))
+        var recentIds = state.MessageCache.TakeKeys(options.MaxDigestSize);
+        if (recentIds.Length == 0)
         {
-            messagesToForward.Add(msg);
+            return;
         }
 
-        if (messagesToForward.Count == 0) return;
-
-        var sendTasks = new List<Task>(peers.Count);
-        var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId), new("message_type", "forward") };
-
-        foreach (var peer in peers)
-        {
-            var currentPeer = peer;
-
-            sendTasks.Add(Task.Run(async () =>
-            {
-                foreach (var currentMessage in messagesToForward)
-                {
-                    if (cancellationToken.IsCancellationRequested) break;
-
-                    try
-                    {
-                        messagesSentCounter.Add(1, tags);
-                        await state.TransportRouter.SendAsync(currentPeer.Endpoint, currentMessage, cancellationToken).ConfigureAwait(false);
-                        if (state.FailureDetector is not null)
-                        {
-                            await state.FailureDetector.RecordSendSuccessAsync(currentPeer.Id, CancellationToken.None).ConfigureAwait(false);
-                        }
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.LogWarning(ex, "[{MeshId}] Failed to send algorithm envelope {MessageId} to peer {PeerId}.", meshId, currentMessage.MessageId, currentPeer.Id.Value);
-                        await ReportPeerSendFailureAsync(meshId, state, currentPeer).ConfigureAwait(false);
-                        break;
-                    }
-                }
-            }, cancellationToken));
-        }
-
-        await Task.WhenAll(sendTasks).ConfigureAwait(false);
-    }
-
-    private async Task PerformPushPullTickAsync(string meshId, ProtocolState state, CancellationToken cancellationToken)
-    {
-        var options = pushPullOptionsMonitor.Get(meshId);
-        var peers = (await state.PeerSelector.GetPeersAsync(1, cancellationToken).ConfigureAwait(false)).ToList();
-        
-        if (peers.Count == 0) return;
-
-        var targetPeer = peers[0];
-        var recentIds = state.MessageCache.Keys.Take(options.MaxDigestSize).ToArray();
-        
-        if (recentIds.Length == 0) return;
-
-        var nodeOptions = nodeOptionsMonitor.Get(meshId);
-
+        var nodeOptions = NodeOptionsMonitor.Get(meshId);
         var digestMessage = new GossipMessage(
             meshId,
             Constants.ProtocolVersion,
@@ -434,32 +240,18 @@ public sealed class PushPullGossipAlgorithm : IP2pAlgorithm, IDisposable
             1,
             GossipMessageType.Digest,
             recentIds,
-            ReadOnlyMemory<byte>.Empty
-        );
+            ReadOnlyMemory<byte>.Empty);
 
-        try
-        {
-            var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
-            digestsSentCounter.Add(1, tags);
-            await state.TransportRouter.SendAsync(targetPeer.Endpoint, digestMessage, cancellationToken).ConfigureAwait(false);
-            if (state.FailureDetector is not null)
-            {
-                await state.FailureDetector.RecordSendSuccessAsync(targetPeer.Id, CancellationToken.None).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "[{MeshId}] Failed to send push-pull digest to peer {PeerId}.", meshId, targetPeer.Id.Value);
-            await ReportPeerSendFailureAsync(meshId, state, targetPeer).ConfigureAwait(false);
-        }
+        digestsSentCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", meshId));
+        await TrySendToPeerAsync(meshId, state, targetPeer, digestMessage, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task HandleDigestAsync(string meshId, ProtocolState state, GossipMessage message)
+    private async Task HandleDigestAsync(string meshId, PushPullMeshState state, GossipMessage message)
     {
-        if (message.DigestIds is null || message.DigestIds.Length == 0) return;
+        if (message.DigestIds is null || message.DigestIds.Length == 0)
+        {
+            return;
+        }
 
         var missingIds = new List<Guid>();
         foreach (var id in message.DigestIds)
@@ -470,239 +262,120 @@ public sealed class PushPullGossipAlgorithm : IP2pAlgorithm, IDisposable
             }
         }
 
-        if (missingIds.Count > 0)
+        if (missingIds.Count == 0)
         {
-            var nodeOptions = nodeOptionsMonitor.Get(meshId);
-            var pullRequest = new GossipMessage(
-                meshId,
-                Constants.ProtocolVersion,
-                Guid.NewGuid(),
-                new PeerId(nodeOptions.LocalPeerId),
-                1,
-                GossipMessageType.PullRequest,
-                missingIds.ToArray(),
-                ReadOnlyMemory<byte>.Empty
-            );
-
-            var peers = await state.PeerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
-            var peerMatches = peers.Where(p => p.Id.Equals(message.SenderId)).ToList();
-            
-            if (peerMatches.Count == 0 || peerMatches[0].Endpoint is null)
-            {
-                logger.LogWarning("[{MeshId}] Received digest from unknown peer {PeerId}. Cannot send pull request.", meshId, message.SenderId.Value);
-                return;
-            }
-
-            var peer = peerMatches[0];
-            logger.LogDebug("[{MeshId}] Requesting {Count} missing payloads via PullRequest from {PeerId}.", meshId, missingIds.Count, message.SenderId.Value);
-            
-            var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
-            pullRequestsSentCounter.Add(1, tags);
-
-            try
-            {
-                await state.TransportRouter.SendAsync(peer.Endpoint, pullRequest, CancellationToken.None).ConfigureAwait(false);
-                if (state.FailureDetector is not null)
-                {
-                    await state.FailureDetector.RecordSendSuccessAsync(peer.Id, CancellationToken.None).ConfigureAwait(false);
-                }
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "[{MeshId}] Failed to send PullRequest to peer {PeerId}.", meshId, peer.Id.Value);
-                await ReportPeerSendFailureAsync(meshId, state, peer).ConfigureAwait(false);
-            }
-        }
-    }
-
-    private async Task HandlePullRequestAsync(string meshId, ProtocolState state, GossipMessage message)
-    {
-        if (message.DigestIds is null || message.DigestIds.Length == 0) return;
-
-        var peers = await state.PeerRegistry.GetAllPeersAsync(meshId, CancellationToken.None).ConfigureAwait(false);
-        var peerMatches = peers.Where(p => p.Id.Equals(message.SenderId)).ToList();
-
-        if (peerMatches.Count == 0 || peerMatches[0].Endpoint is null)
-        {
-            logger.LogWarning("[{MeshId}] Received pull request from unknown peer {PeerId}.", meshId, message.SenderId.Value);
             return;
         }
 
-        var peer = peerMatches[0];
-        var tags = new KeyValuePair<string, object?>[] { new("mesh_id", meshId) };
+        var senderPeer = await TryFindPeerWithEndpointAsync(meshId, state, message.SenderId).ConfigureAwait(false);
+        if (senderPeer is null)
+        {
+            Logger.LogWarning("[{MeshId}] Received digest from unknown peer {PeerId}. Cannot send pull request.", meshId, message.SenderId.Value);
+            return;
+        }
+
+        var nodeOptions = NodeOptionsMonitor.Get(meshId);
+        var pullRequest = new GossipMessage(
+            meshId,
+            Constants.ProtocolVersion,
+            Guid.NewGuid(),
+            new PeerId(nodeOptions.LocalPeerId),
+            1,
+            GossipMessageType.PullRequest,
+            missingIds.ToArray(),
+            ReadOnlyMemory<byte>.Empty);
+
+        Logger.LogDebug("[{MeshId}] Requesting {Count} missing payloads via PullRequest from {PeerId}.", meshId, missingIds.Count, message.SenderId.Value);
+        pullRequestsSentCounter.Add(1, new KeyValuePair<string, object?>("mesh_id", meshId));
+
+        await TrySendToPeerAsync(meshId, state, senderPeer.Value, pullRequest, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private async Task HandlePullRequestAsync(string meshId, PushPullMeshState state, GossipMessage message)
+    {
+        if (message.DigestIds is null || message.DigestIds.Length == 0)
+        {
+            return;
+        }
+
+        var senderPeer = await TryFindPeerWithEndpointAsync(meshId, state, message.SenderId).ConfigureAwait(false);
+        if (senderPeer is null)
+        {
+            Logger.LogWarning("[{MeshId}] Received pull request from unknown peer {PeerId}.", meshId, message.SenderId.Value);
+            return;
+        }
+
+        var peer = senderPeer.Value;
+        var meshTag = new KeyValuePair<string, object?>("mesh_id", meshId);
 
         foreach (var requestedId in message.DigestIds)
         {
-            if (state.MessageCache.TryGetValue(requestedId, out var cached))
+            if (state.MessageCache.TryGetValue(requestedId, out var cachedMessage) && cachedMessage is not null)
             {
-                try
+                Logger.LogDebug("[{MeshId}] Fulfilling PullRequest by sending payload {MessageId} directly to {PeerId}.", meshId, cachedMessage.MessageId, message.SenderId.Value);
+
+                var directMessage = cachedMessage with { TimeToLive = 1 };
+                directFulfillmentsCounter.Add(1, meshTag);
+
+                var sent = await TrySendToPeerAsync(meshId, state, peer, directMessage, CancellationToken.None).ConfigureAwait(false);
+                if (!sent)
                 {
-                    logger.LogDebug("[{MeshId}] Fulfilling PullRequest by sending payload {MessageId} directly to {PeerId}.", meshId, cached.Message.MessageId, message.SenderId.Value);
-                    
-                    var directMessage = cached.Message with { TimeToLive = 1 };
-                    directFulfillmentsCounter.Add(1, tags);
-                    
-                    await state.TransportRouter.SendAsync(peer.Endpoint, directMessage, CancellationToken.None).ConfigureAwait(false);
-                    if (state.FailureDetector is not null)
-                    {
-                        await state.FailureDetector.RecordSendSuccessAsync(peer.Id, CancellationToken.None).ConfigureAwait(false);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(ex, "[{MeshId}] Failed to fulfill pull request for message {MessageId} to peer {PeerId}.", meshId, cached.Message.MessageId, message.SenderId.Value);
-                    await ReportPeerSendFailureAsync(meshId, state, peer).ConfigureAwait(false);
                     break;
                 }
             }
         }
     }
 
-    private async Task ReportPeerSendFailureAsync(string meshId, ProtocolState state, PeerNode peer)
+    private static async ValueTask<PeerNode?> TryFindPeerWithEndpointAsync(
+        string meshId,
+        PushPullMeshState state,
+        PeerId senderId)
     {
-        if (state.FailureDetector is null)
+        if (senderId.Value == Guid.Empty)
         {
-            return;
+            return null;
         }
 
-        try
+        var entry = await state.PeerRegistry.TryGetPeerAsync(meshId, senderId, CancellationToken.None).ConfigureAwait(false);
+        if (entry is { Node: var candidate } && candidate.Id.Value != Guid.Empty && candidate.Endpoint is not null)
         {
-            var status = await state.FailureDetector.RecordSendFailureAsync(peer.Id, CancellationToken.None).ConfigureAwait(false);
-            if (status == PeerStatus.Dead)
-            {
-                if (state.FailureDetector is TimeBasedFailureDetector timeBasedDetector)
-                {
-                    timeBasedDetector.ForgetPeer(peer.Id);
-                }
+            return candidate;
+        }
 
-                logger.LogInformation("[{MeshId}] Peer {PeerId} confirmed Dead by failure detector after push-pull send failures. Removing from registry.", meshId, peer.Id.Value);
-                await state.PeerRegistry.RemovePeerAsync(meshId, peer.Id, CancellationToken.None).ConfigureAwait(false);
-            }
-            else if (status == PeerStatus.Suspect)
-            {
-                if (state.PeerRegistry is InMemoryPeerRegistry inMemoryRegistry)
-                {
-                    await inMemoryRegistry.TryUpdatePeerStatusAsync(meshId, peer.Id, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
-                }
-                else
-                {
-                    await state.PeerRegistry.AddOrUpdatePeerAsync(meshId, peer, PeerStatus.Suspect, CancellationToken.None).ConfigureAwait(false);
-                }
-            }
-        }
-        catch (Exception reportEx)
-        {
-            logger.LogDebug(reportEx, "[{MeshId}] Failed to report push-pull send failure for peer {PeerId}.", meshId, peer.Id.Value);
-        }
+        return null;
     }
 
-    private static void EnqueueOutboundMessage(ProtocolState state, GossipMessage message, int maxQueueSize)
+    private static bool TryGetFirstPeer(IEnumerable<PeerNode> peers, out PeerNode firstPeer)
     {
-        if (maxQueueSize > 0)
+        if (peers is IReadOnlyList<PeerNode> peerList)
         {
-            while (state.MessageQueue.Count >= maxQueueSize && state.MessageQueue.TryDequeue(out _))
+            if (peerList.Count > 0)
             {
+                firstPeer = peerList[0];
+                return true;
             }
-        }
 
-        state.MessageQueue.Enqueue(message);
-    }
-
-    private static bool TryCacheMessage(ProtocolState state, GossipMessage message, PushPullGossipOptions options)
-    {
-        if (state.MessageCache.ContainsKey(message.MessageId))
-        {
+            firstPeer = default;
             return false;
         }
 
-        var maxCached = options.MaxCachedMessages;
-        if (maxCached > 0)
+        foreach (var candidate in peers)
         {
-            while (state.MessageCache.Count >= maxCached && state.CachedMessageOrder.TryDequeue(out var oldestId))
-            {
-                state.MessageCache.TryRemove(oldestId, out _);
-            }
-        }
-
-        if (state.MessageCache.TryAdd(message.MessageId, new CachedGossipMessage(message, DateTimeOffset.UtcNow)))
-        {
-            state.CachedMessageOrder.Enqueue(message.MessageId);
+            firstPeer = candidate;
             return true;
         }
 
+        firstPeer = default;
         return false;
     }
 
-    private static void CleanupMessageCache(ProtocolState state, PushPullGossipOptions options)
+    private static string GetMessageTypeTagValue(GossipMessageType messageType) => messageType switch
     {
-        var retention = options.MessageCacheRetention > TimeSpan.Zero
-            ? options.MessageCacheRetention
-            : TimeSpan.FromSeconds(30);
-        var threshold = DateTimeOffset.UtcNow - retention;
-
-        while (state.CachedMessageOrder.TryPeek(out var oldestId))
-        {
-            if (!state.MessageCache.TryGetValue(oldestId, out var cached))
-            {
-                state.CachedMessageOrder.TryDequeue(out _);
-                continue;
-            }
-
-            if (cached.ReceivedAt < threshold)
-            {
-                state.CachedMessageOrder.TryDequeue(out _);
-                state.MessageCache.TryRemove(oldestId, out _);
-            }
-            else
-            {
-                break;
-            }
-        }
-    }
-
-    private readonly record struct CachedGossipMessage(GossipMessage Message, DateTimeOffset ReceivedAt);
-
-    private sealed class ProtocolState : IDisposable
-    {
-        public ITransportRouter TransportRouter { get; }
-        public IPeerSelector PeerSelector { get; }
-        public IApplicationPayloadDispatcher Dispatcher { get; }
-        public IPeerRegistry PeerRegistry { get; }
-        public IFailureDetector? FailureDetector { get; }
-
-        public ConcurrentDictionary<Guid, CachedGossipMessage> MessageCache { get; } = new();
-        public ConcurrentQueue<Guid> CachedMessageOrder { get; } = new();
-        public ConcurrentQueue<GossipMessage> MessageQueue { get; } = new();
-
-        public CancellationTokenSource? LoopCts { get; set; }
-        public Task? BackgroundLoopTask { get; set; }
-        public Task? PushPullLoopTask { get; set; }
-
-        public ProtocolState(
-            ITransportRouter transportRouter,
-            IPeerSelector peerSelector,
-            IApplicationPayloadDispatcher dispatcher,
-            IPeerRegistry peerRegistry,
-            IFailureDetector? failureDetector)
-        {
-            TransportRouter = transportRouter;
-            PeerSelector = peerSelector;
-            Dispatcher = dispatcher;
-            PeerRegistry = peerRegistry;
-            FailureDetector = failureDetector;
-        }
-
-        public void Dispose()
-        {
-            if (LoopCts is not null)
-            {
-                if (!LoopCts.IsCancellationRequested)
-                {
-                    LoopCts.Cancel();
-                }
-
-                LoopCts.Dispose();
-            }
-        }
-    }
+        GossipMessageType.Broadcast => nameof(GossipMessageType.Broadcast),
+        GossipMessageType.Digest => nameof(GossipMessageType.Digest),
+        GossipMessageType.PullRequest => nameof(GossipMessageType.PullRequest),
+        GossipMessageType.Heartbeat => nameof(GossipMessageType.Heartbeat),
+        GossipMessageType.Goodbye => nameof(GossipMessageType.Goodbye),
+        _ => "Unknown"
+    };
 }
