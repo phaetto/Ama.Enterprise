@@ -15,24 +15,25 @@ using System.Threading;
 using Ama.Enterprise.Project.Tests.Common.Models;
 
 /// <summary>
-/// A thread-safe and cross-process synchronized resource manager for reserving unique network ports during testing.
+/// A lock-free in-process and per-port cross-process synchronized resource manager for reserving unique network ports during parallel testing.
 /// </summary>
 public sealed class NetworkResourceManager : IDisposable
 {
     /// <summary>
-    /// The inclusive base port of the managed test port pool.
+    /// The inclusive base port of the managed test port pool, chosen above privileged and common local development ports.
     /// </summary>
-    public const int BasePort = 15000;
+    public const int BasePort = 12000;
 
     /// <summary>
-    /// The number of deterministic per-process partitions in the managed port pool.
+    /// The prime number of deterministic per-process partitions in the managed port pool.
+    /// Using a prime count prevents modulo clustering on operating systems where process IDs are multiples of 4.
     /// </summary>
-    public const int PartitionCount = 30;
+    public const int PartitionCount = 31;
 
     /// <summary>
     /// The number of ports within each deterministic process partition.
     /// </summary>
-    public const int PartitionSize = 1000;
+    public const int PartitionSize = 600;
 
     /// <summary>
     /// The total number of ports across all partitions in the managed port pool.
@@ -40,28 +41,28 @@ public sealed class NetworkResourceManager : IDisposable
     public const int TotalPortPoolSize = PartitionCount * PartitionSize;
 
     /// <summary>
-    /// The exclusive upper bound port of the managed test port pool.
+    /// The exclusive upper bound port of the managed test port pool, kept strictly below Linux (32768..60999)
+    /// and Windows/macOS (49152..65535) ephemeral outbound port ranges.
     /// </summary>
     public const int MaxPortExclusive = BasePort + TotalPortPoolSize;
 
-    private const string DefaultScopePrefix = "Ama.Enterprise.Tests.NetworkResourceManager.v1";
-    private const uint LeaseFileMagic = 0x414D4150U;
-    private const int LeaseFileVersion = 1;
-    private const int LeaseFileHeaderBytes = 12;
-    private const int LeaseFileEntryBytes = 12;
-    private const int MaxLeaseFileBytes = LeaseFileHeaderBytes + (TotalPortPoolSize * LeaseFileEntryBytes);
+    private const string DefaultScopePrefix = "Ama.Enterprise.Tests.NetworkResourceManager.v3";
+    private const uint PortLockMagic = 0x414D504CU;
+    private const int PortLockRecordBytes = 16;
 
-    private static readonly TimeSpan DefaultReservationLeaseTtl = TimeSpan.FromMinutes(2);
-    private static readonly TimeSpan LockAcquireTimeout = TimeSpan.FromSeconds(30);
-    private static readonly Lock InProcessLock = new();
-    private static readonly ConcurrentDictionary<string, int> NextOffsetByScopeAndProcess = new(StringComparer.Ordinal);
+    private static readonly TimeSpan DefaultReservationLeaseTtl = TimeSpan.FromMinutes(15);
+    private static readonly ConcurrentDictionary<string, ProcessPortReservationState> StateByScopeAndProcess = new(StringComparer.Ordinal);
 
     private readonly int processId;
     private readonly string scopeToken;
-    private readonly string mutexName;
-    private readonly string leaseFilePath;
+    private readonly string lockDirectoryPath;
     private readonly TimeSpan reservationLeaseTtl;
     private readonly TimeProvider timeProvider;
+
+    /// <summary>
+    /// Gets the cross-process directory path containing per-port lock files for this synchronization scope.
+    /// </summary>
+    public string LockDirectoryPath => this.lockDirectoryPath;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="NetworkResourceManager"/> class bound to the current OS process.
@@ -87,8 +88,7 @@ public sealed class NetworkResourceManager : IDisposable
 
         this.processId = processId;
         this.scopeToken = BuildScopeToken(scopeName);
-        this.mutexName = string.Concat("AmaEnterpriseNetPort_", this.scopeToken);
-        this.leaseFilePath = Path.Combine(Path.GetTempPath(), string.Concat("ama-netports-", this.scopeToken, ".bin"));
+        this.lockDirectoryPath = Path.Combine(Path.GetTempPath(), string.Concat("ama-netport-locks-", this.scopeToken));
         this.reservationLeaseTtl = reservationLeaseTtl;
         this.timeProvider = timeProvider ?? TimeProvider.System;
     }
@@ -98,8 +98,8 @@ public sealed class NetworkResourceManager : IDisposable
     /// </summary>
     /// <param name="processId">The positive OS process identifier used for deterministic port range partitioning.</param>
     /// <param name="scopeName">The cross-process synchronization scope name.</param>
-    /// <param name="reservationLeaseTtl">The duration for which a reserved port remains leased across processes to prevent TOCTOU races before binding.</param>
-    /// <param name="timeProvider">An optional <see cref="TimeProvider"/> used to evaluate lease expirations.</param>
+    /// <param name="reservationLeaseTtl">The duration for which a claimed port lock remains active across processes.</param>
+    /// <param name="timeProvider">An optional <see cref="TimeProvider"/> used to evaluate port lock expirations.</param>
     /// <returns>A configured <see cref="NetworkResourceManager"/> instance.</returns>
     public static NetworkResourceManager Create(
         int processId,
@@ -123,139 +123,327 @@ public sealed class NetworkResourceManager : IDisposable
     }
 
     /// <summary>
-    /// Reserves and returns the next available unique network port, guarded by in-process and cross-process locks.
+    /// Gets the cross-process lock file path corresponding to a specific managed port number.
     /// </summary>
-    /// <returns>A unique port number that is currently unbound and leased to the caller.</returns>
-    public int GetNextPort()
+    /// <param name="port">The port number within <c>[BasePort, MaxPortExclusive)</c>.</param>
+    /// <returns>The full path to the per-port lock file.</returns>
+    public string GetPortLockFilePath(int port)
     {
-        var partition = GetPartitionForProcess(this.processId);
-        var cursorKey = BuildCursorKey(this.scopeToken, this.processId);
+        ArgumentOutOfRangeException.ThrowIfLessThan(port, BasePort);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(port, MaxPortExclusive);
 
-        lock (InProcessLock)
+        return Path.Combine(
+            this.lockDirectoryPath,
+            string.Concat("port-", port.ToString(CultureInfo.InvariantCulture), ".lock"));
+    }
+
+    /// <summary>
+    /// Determines whether the specified port is currently locked by an active test reservation in this synchronization scope.
+    /// </summary>
+    /// <param name="port">The port number within <c>[BasePort, MaxPortExclusive)</c>.</param>
+    /// <returns><see langword="true"/> if the port is actively locked; otherwise, <see langword="false"/>.</returns>
+    public bool IsPortLocked(int port)
+    {
+        var lockFilePath = this.GetPortLockFilePath(port);
+        if (!File.Exists(lockFilePath))
         {
-            using var mutex = new Mutex(initiallyOwned: false, this.mutexName);
-            var acquired = false;
-            try
+            return false;
+        }
+
+        try
+        {
+            using var stream = new FileStream(
+                lockFilePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.None,
+                bufferSize: PortLockRecordBytes,
+                FileOptions.None);
+
+            if (stream.Length < PortLockRecordBytes)
             {
-                acquired = AcquireMutex(mutex);
-
-                var nowUtcTicks = this.timeProvider.GetUtcNow().UtcTicks;
-                var activeLeases = LoadActiveLeases(this.leaseFilePath, nowUtcTicks);
-                var startOffset = NextOffsetByScopeAndProcess.GetOrAdd(cursorKey, 0);
-
-                for (var i = 0; i < PartitionSize; i++)
-                {
-                    var offset = (startOffset + i) % PartitionSize;
-                    var candidatePort = partition.StartPort + offset;
-
-                    if (activeLeases.ContainsKey(candidatePort) || !IsPortAvailable(candidatePort))
-                    {
-                        continue;
-                    }
-
-                    NextOffsetByScopeAndProcess[cursorKey] = (offset + 1) % PartitionSize;
-                    activeLeases[candidatePort] = nowUtcTicks + this.reservationLeaseTtl.Ticks;
-                    SaveActiveLeases(this.leaseFilePath, activeLeases);
-                    return candidatePort;
-                }
-
-                var remainingPoolCount = TotalPortPoolSize - PartitionSize;
-                var spilloverStartIndex = partition.EndPortExclusive - BasePort;
-
-                for (var j = 0; j < remainingPoolCount; j++)
-                {
-                    var poolOffset = (spilloverStartIndex + j) % TotalPortPoolSize;
-                    var candidatePort = BasePort + poolOffset;
-
-                    if (activeLeases.ContainsKey(candidatePort) || !IsPortAvailable(candidatePort))
-                    {
-                        continue;
-                    }
-
-                    activeLeases[candidatePort] = nowUtcTicks + this.reservationLeaseTtl.Ticks;
-                    SaveActiveLeases(this.leaseFilePath, activeLeases);
-                    return candidatePort;
-                }
-
-                throw new InvalidOperationException(
-                    $"Unable to allocate an available network port in range [{BasePort}, {MaxPortExclusive}) for process {this.processId}.");
+                return false;
             }
-            finally
-            {
-                if (acquired)
-                {
-                    mutex.ReleaseMutex();
-                }
-            }
+
+            Span<byte> buffer = stackalloc byte[PortLockRecordBytes];
+            stream.ReadExactly(buffer);
+
+            var magic = BinaryPrimitives.ReadUInt32LittleEndian(buffer[..4]);
+            var expiresUtcTicks = BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(8, 8));
+            return magic == PortLockMagic && expiresUtcTicks > this.timeProvider.GetUtcNow().UtcTicks;
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Another process currently holds an exclusive FileShare.None handle on this port's lock file.
+            return true;
         }
     }
 
     /// <summary>
-    /// Clears persisted cross-process port leases and in-process cursors for this instance's synchronization scope.
+    /// Atomically locks and returns a unique available network port without blocking parallel callers on other candidate ports.
+    /// </summary>
+    /// <returns>A guaranteed unique port number locked for the caller.</returns>
+    public int GetNextPort()
+    {
+        var partition = GetPartitionForProcess(this.processId);
+        var stateKey = BuildStateKey(this.scopeToken, this.processId);
+        var processState = StateByScopeAndProcess.GetOrAdd(
+            stateKey,
+            static (_, part) => new ProcessPortReservationState(part.EndPortExclusive - BasePort),
+            partition);
+
+        var nowUtcTicks = this.timeProvider.GetUtcNow().UtcTicks;
+        var expiresUtcTicks = nowUtcTicks + this.reservationLeaseTtl.Ticks;
+
+        for (var i = 0; i < PartitionSize; i++)
+        {
+            var offset = processState.NextPrimaryOffset();
+            var candidatePort = partition.StartPort + offset;
+
+            if (this.TryLockAndVerifyPort(processState, candidatePort, nowUtcTicks, expiresUtcTicks))
+            {
+                return candidatePort;
+            }
+        }
+
+        for (var j = 0; j < TotalPortPoolSize; j++)
+        {
+            var poolOffset = processState.NextSpilloverOffset();
+            var candidatePort = BasePort + poolOffset;
+
+            if (partition.Contains(candidatePort))
+            {
+                continue;
+            }
+
+            if (this.TryLockAndVerifyPort(processState, candidatePort, nowUtcTicks, expiresUtcTicks))
+            {
+                return candidatePort;
+            }
+        }
+
+        throw new InvalidOperationException(
+            $"Unable to allocate an available network port in range [{BasePort}, {MaxPortExclusive}) for process {this.processId}.");
+    }
+
+    /// <summary>
+    /// Clears persisted cross-process per-port locks and in-process cursors for this synchronization scope.
     /// </summary>
     public void ResetScopeLeases()
     {
-        lock (InProcessLock)
+        var scopePrefix = string.Concat(this.scopeToken, ":");
+        foreach (var key in StateByScopeAndProcess.Keys)
         {
-            using var mutex = new Mutex(initiallyOwned: false, this.mutexName);
-            var acquired = false;
-            try
+            if (key.StartsWith(scopePrefix, StringComparison.Ordinal))
             {
-                acquired = AcquireMutex(mutex);
+                StateByScopeAndProcess.TryRemove(key, out _);
+            }
+        }
 
-                if (File.Exists(this.leaseFilePath))
-                {
-                    File.Delete(this.leaseFilePath);
-                }
+        if (!Directory.Exists(this.lockDirectoryPath))
+        {
+            return;
+        }
 
-                var scopePrefix = string.Concat(this.scopeToken, ":");
-                foreach (var key in NextOffsetByScopeAndProcess.Keys)
+        try
+        {
+            foreach (var lockFile in Directory.EnumerateFiles(this.lockDirectoryPath, "port-*.lock"))
+            {
+                try
                 {
-                    if (key.StartsWith(scopePrefix, StringComparison.Ordinal))
+                    using (var stream = new FileStream(
+                        lockFile,
+                        FileMode.Open,
+                        FileAccess.ReadWrite,
+                        FileShare.None,
+                        bufferSize: PortLockRecordBytes,
+                        FileOptions.None))
                     {
-                        NextOffsetByScopeAndProcess.TryRemove(key, out _);
+                        WritePortLockRecord(stream, 0, 0L);
                     }
+
+                    File.Delete(lockFile);
                 }
-            }
-            finally
-            {
-                if (acquired)
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    mutex.ReleaseMutex();
+                    // Another process currently owns an active handle on this specific port lock file.
                 }
             }
+
+            Directory.Delete(this.lockDirectoryPath, recursive: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Ignore cleanup contention if another process is actively creating port locks in the same scope.
         }
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
-        // Lease state intentionally outlives individual manager instances to guard against TOCTOU races until sockets bind.
+        // Per-port locks intentionally outlive individual fixture instances so sockets stay protected from parallel tests and TIME_WAIT reuse.
     }
 
-    private static bool AcquireMutex(Mutex mutex)
+    private bool TryLockAndVerifyPort(
+        ProcessPortReservationState processState,
+        int candidatePort,
+        long nowUtcTicks,
+        long expiresUtcTicks)
     {
-        bool acquired;
+        if (!TryClaimInProcessPort(processState.ClaimedPorts, candidatePort, nowUtcTicks, expiresUtcTicks))
+        {
+            return false;
+        }
+
+        if (!this.TryAcquireCrossProcessPortLock(
+            candidatePort,
+            nowUtcTicks,
+            expiresUtcTicks,
+            out var remoteExpiresUtcTicks,
+            out var heldPortLockStream))
+        {
+            if (remoteExpiresUtcTicks > nowUtcTicks)
+            {
+                // Cache the remote owner's lease expiration locally so threads in this process skip disk I/O until it expires.
+                processState.ClaimedPorts.TryUpdate(candidatePort, remoteExpiresUtcTicks, expiresUtcTicks);
+            }
+            else
+            {
+                processState.ClaimedPorts.TryRemove(KeyValuePair.Create(candidatePort, expiresUtcTicks));
+            }
+
+            return false;
+        }
+
+        // Hold the exclusive FileShare.None handle on this port's lock file while verifying OS availability
+        // so no other parallel test process can touch or probe the same port number simultaneously.
+        using (heldPortLockStream)
+        {
+            if (IsPortAvailable(candidatePort))
+            {
+                return true;
+            }
+
+            if (heldPortLockStream is not null)
+            {
+                WritePortLockRecord(heldPortLockStream, 0, 0L);
+            }
+        }
+
+        processState.ClaimedPorts.TryRemove(KeyValuePair.Create(candidatePort, expiresUtcTicks));
+        return false;
+    }
+
+    private bool TryAcquireCrossProcessPortLock(
+        int port,
+        long nowUtcTicks,
+        long expiresUtcTicks,
+        out long observedRemoteExpiresUtcTicks,
+        out FileStream? heldLockStream)
+    {
+        observedRemoteExpiresUtcTicks = 0L;
+        heldLockStream = null;
+        var lockFilePath = this.GetPortLockFilePath(port);
+        FileStream? stream = null;
+
         try
         {
-            acquired = mutex.WaitOne(LockAcquireTimeout);
-        }
-        catch (AbandonedMutexException)
-        {
-            // Another process exited abruptly while owning the mutex; WaitOne transfers ownership to the current thread.
-            acquired = true;
-        }
+            Directory.CreateDirectory(this.lockDirectoryPath);
 
-        if (!acquired)
-        {
-            throw new TimeoutException(
-                $"Timed out after {LockAcquireTimeout.TotalSeconds}s waiting for cross-process port reservation lock.");
-        }
+            // Non-blocking per-port kernel lock: if another process is currently claiming or probing this exact port,
+            // FileShare.None immediately throws IOException and the caller moves to the next port without waiting.
+            stream = new FileStream(
+                lockFilePath,
+                FileMode.OpenOrCreate,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                bufferSize: PortLockRecordBytes,
+                FileOptions.None);
 
-        return true;
+            if (stream.Length >= PortLockRecordBytes)
+            {
+                Span<byte> buffer = stackalloc byte[PortLockRecordBytes];
+                stream.Position = 0;
+                stream.ReadExactly(buffer);
+
+                var magic = BinaryPrimitives.ReadUInt32LittleEndian(buffer[..4]);
+                var existingExpiresUtcTicks = BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(8, 8));
+
+                if (magic == PortLockMagic && existingExpiresUtcTicks > nowUtcTicks)
+                {
+                    observedRemoteExpiresUtcTicks = existingExpiresUtcTicks;
+                    stream.Dispose();
+                    return false;
+                }
+            }
+
+            WritePortLockRecord(stream, this.processId, expiresUtcTicks);
+            heldLockStream = stream;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            stream?.Dispose();
+            return false;
+        }
     }
 
-    private static string BuildCursorKey(string scopeToken, int processId) =>
+    private static void WritePortLockRecord(FileStream stream, int ownerProcessId, long expiresUtcTicks)
+    {
+        Span<byte> buffer = stackalloc byte[PortLockRecordBytes];
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer[..4], PortLockMagic);
+        BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(4, 4), ownerProcessId);
+        BinaryPrimitives.WriteInt64LittleEndian(buffer.Slice(8, 8), expiresUtcTicks);
+
+        stream.Position = 0;
+        stream.Write(buffer);
+        if (stream.Length != PortLockRecordBytes)
+        {
+            stream.SetLength(PortLockRecordBytes);
+        }
+
+        stream.Flush();
+    }
+
+    private static bool TryClaimInProcessPort(
+        ConcurrentDictionary<int, long> claimedPorts,
+        int port,
+        long nowUtcTicks,
+        long expiresUtcTicks)
+    {
+        while (true)
+        {
+            if (claimedPorts.TryAdd(port, expiresUtcTicks))
+            {
+                return true;
+            }
+
+            if (!claimedPorts.TryGetValue(port, out var existingExpiresUtcTicks))
+            {
+                continue;
+            }
+
+            if (existingExpiresUtcTicks > nowUtcTicks)
+            {
+                return false;
+            }
+
+            if (claimedPorts.TryUpdate(port, expiresUtcTicks, existingExpiresUtcTicks))
+            {
+                return true;
+            }
+        }
+    }
+
+    private static string BuildStateKey(string scopeToken, int processId) =>
         string.Concat(scopeToken, ":", processId.ToString(CultureInfo.InvariantCulture));
 
     private static string BuildScopeToken(string scopeName)
@@ -278,105 +466,6 @@ public sealed class NetworkResourceManager : IDisposable
         return string.Concat(
             high.ToString("x16", CultureInfo.InvariantCulture),
             low.ToString("x16", CultureInfo.InvariantCulture));
-    }
-
-    private static IDictionary<int, long> LoadActiveLeases(string filePath, long nowUtcTicks)
-    {
-        var leases = new Dictionary<int, long>();
-        if (!File.Exists(filePath))
-        {
-            return leases;
-        }
-
-        byte[]? rentedBuffer = null;
-        try
-        {
-            using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            var length = stream.Length;
-            if (length < LeaseFileHeaderBytes || length > MaxLeaseFileBytes)
-            {
-                return leases;
-            }
-
-            var byteLength = (int)length;
-            rentedBuffer = ArrayPool<byte>.Shared.Rent(byteLength);
-            var span = rentedBuffer.AsSpan(0, byteLength);
-            stream.ReadExactly(span);
-
-            var magic = BinaryPrimitives.ReadUInt32LittleEndian(span[..4]);
-            var version = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(4, 4));
-            var entryCount = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(8, 4));
-
-            if (magic != LeaseFileMagic ||
-                version != LeaseFileVersion ||
-                entryCount < 0 ||
-                LeaseFileHeaderBytes + ((long)entryCount * LeaseFileEntryBytes) > byteLength)
-            {
-                return leases;
-            }
-
-            var offset = LeaseFileHeaderBytes;
-            for (var i = 0; i < entryCount; i++)
-            {
-                var port = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset, 4));
-                var expiresUtcTicks = BinaryPrimitives.ReadInt64LittleEndian(span.Slice(offset + 4, 8));
-                offset += LeaseFileEntryBytes;
-
-                if (port >= BasePort && port < MaxPortExclusive && expiresUtcTicks > nowUtcTicks)
-                {
-                    leases[port] = expiresUtcTicks;
-                }
-            }
-        }
-        catch (IOException)
-        {
-            return leases;
-        }
-        finally
-        {
-            if (rentedBuffer is not null)
-            {
-                ArrayPool<byte>.Shared.Return(rentedBuffer);
-            }
-        }
-
-        return leases;
-    }
-
-    private static void SaveActiveLeases(string filePath, IDictionary<int, long> activeLeases)
-    {
-        var totalBytes = LeaseFileHeaderBytes + (activeLeases.Count * LeaseFileEntryBytes);
-        var rentedBuffer = ArrayPool<byte>.Shared.Rent(totalBytes);
-        try
-        {
-            var span = rentedBuffer.AsSpan(0, totalBytes);
-            BinaryPrimitives.WriteUInt32LittleEndian(span[..4], LeaseFileMagic);
-            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(4, 4), LeaseFileVersion);
-            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(8, 4), activeLeases.Count);
-
-            var offset = LeaseFileHeaderBytes;
-            foreach (var entry in activeLeases)
-            {
-                BinaryPrimitives.WriteInt32LittleEndian(span.Slice(offset, 4), entry.Key);
-                BinaryPrimitives.WriteInt64LittleEndian(span.Slice(offset + 4, 8), entry.Value);
-                offset += LeaseFileEntryBytes;
-            }
-
-            var directory = Path.GetDirectoryName(filePath);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            using var stream = new FileStream(filePath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
-            stream.SetLength(0);
-            stream.Write(span);
-            stream.Flush();
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(rentedBuffer);
-        }
     }
 
     private static bool IsPortAvailable(int port)
@@ -408,11 +497,7 @@ public sealed class NetworkResourceManager : IDisposable
         try
         {
             using var socket = new Socket(AddressFamily.InterNetwork, socketType, protocolType);
-            if (OperatingSystem.IsWindows())
-            {
-                socket.ExclusiveAddressUse = true;
-            }
-
+            ConfigureExclusiveSocketProbeOptions(socket);
             socket.Bind(new IPEndPoint(address, port));
             return true;
         }
@@ -428,11 +513,7 @@ public sealed class NetworkResourceManager : IDisposable
         {
             using var socket = new Socket(AddressFamily.InterNetworkV6, socketType, protocolType);
             socket.DualMode = false;
-            if (OperatingSystem.IsWindows())
-            {
-                socket.ExclusiveAddressUse = true;
-            }
-
+            ConfigureExclusiveSocketProbeOptions(socket);
             socket.Bind(new IPEndPoint(address, port));
             return true;
         }
@@ -444,6 +525,67 @@ public sealed class NetworkResourceManager : IDisposable
         {
             // IPv6 interface may not be configured inside minimal container environments; do not reject the port.
             return true;
+        }
+    }
+
+    private static void ConfigureExclusiveSocketProbeOptions(Socket socket)
+    {
+        socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, false);
+
+        try
+        {
+            // Required on both Windows (SO_EXCLUSIVEADDRUSE) and Unix/Linux (prevents .NET's SocketPal.Bind
+            // from implicitly enabling SO_REUSEADDR = 1 on TCP sockets right before the OS bind syscall).
+            socket.ExclusiveAddressUse = true;
+        }
+        catch (PlatformNotSupportedException)
+        {
+            // Ignore on platforms where ExclusiveAddressUse is unsupported.
+        }
+        catch (SocketException)
+        {
+            // Ignore on platforms where exclusive address use cannot be toggled for this socket type.
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            try
+            {
+                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseUnicastPort, false);
+            }
+            catch (SocketException)
+            {
+                // Ignore on platforms where SO_REUSEPORT is unsupported.
+            }
+            catch (PlatformNotSupportedException)
+            {
+                // Ignore on platforms where ReuseUnicastPort is unsupported.
+            }
+        }
+    }
+
+    private sealed class ProcessPortReservationState
+    {
+        private int primaryCounter = -1;
+        private int spilloverCounter;
+
+        public ConcurrentDictionary<int, long> ClaimedPorts { get; } = new();
+
+        public ProcessPortReservationState(int initialSpilloverOffset)
+        {
+            this.spilloverCounter = initialSpilloverOffset - 1;
+        }
+
+        public int NextPrimaryOffset()
+        {
+            var next = unchecked((uint)Interlocked.Increment(ref this.primaryCounter));
+            return (int)(next % PartitionSize);
+        }
+
+        public int NextSpilloverOffset()
+        {
+            var next = unchecked((uint)Interlocked.Increment(ref this.spilloverCounter));
+            return (int)(next % TotalPortPoolSize);
         }
     }
 }
