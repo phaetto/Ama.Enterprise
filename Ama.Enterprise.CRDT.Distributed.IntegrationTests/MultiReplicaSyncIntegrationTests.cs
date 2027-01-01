@@ -41,20 +41,52 @@ public sealed partial class MultiReplicaTestJsonContext : JsonSerializerContext
 
 public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
 {
-    public sealed class SharedTestState
+    public sealed class SharedTestState : IEquatable<SharedTestState>
     {
         public string Id { get; set; } = "shared-doc";
         public Dictionary<string, string> DataMap { get; set; } = new(StringComparer.Ordinal);
+
+        public bool Equals(SharedTestState? other)
+        {
+            if (other is null)
+            {
+                return false;
+            }
+
+            if (ReferenceEquals(this, other))
+            {
+                return true;
+            }
+
+            if (!string.Equals(Id, other.Id, StringComparison.Ordinal) || DataMap.Count != other.DataMap.Count)
+            {
+                return false;
+            }
+
+            foreach (var kvp in DataMap)
+            {
+                if (!other.DataMap.TryGetValue(kvp.Key, out var otherValue) || !string.Equals(kvp.Value, otherValue, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public override bool Equals(object? obj) => Equals(obj as SharedTestState);
+
+        public override int GetHashCode() => HashCode.Combine(Id, DataMap.Count);
     }
 
-    private readonly List<TestNode> _nodes = new();
+    private readonly IList<TestNode> nodes = new List<TestNode>();
 
     [IntegrationFact]
     public async Task TwoReplicas_ShouldSynchronizeOperations_WhenBridged()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA");
-        var nodeB = BuildNode("ReplicaB");
+        var nodeA = await BuildNodeAsync("ReplicaA");
+        var nodeB = await BuildNodeAsync("ReplicaB");
 
         WireMesh(nodeA, nodeB);
 
@@ -66,10 +98,12 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         var orchB = scopeB.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
         await orchB.InitializeAsync(CancellationToken.None);
 
-        // Act - Node A dynamically creates a document
+        // Act - Node A dynamically creates a document and gossips the registry update to Node B
         await orchA.CreateDocumentAsync("doc-1", "shared-doc", CancellationToken.None);
-        
-        await Task.Delay(1000); // Allow Gossip of the registry update to propagate natively
+
+        await WaitUntilAsync(
+            () => Task.FromResult(orchB.TryGetLocalDocument<SharedTestState>("doc-1") is not null),
+            TimeSpan.FromSeconds(10));
 
         // Concurrently modify both documents
         var intentA = new MapSetIntent("KeyA", "ValueA");
@@ -79,13 +113,22 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         var taskB = orchB.ApplyIntentAsync<SharedTestState>("doc-1", intentB, "DataMap", CancellationToken.None);
 
         await Task.WhenAll(taskA, taskB);
-        
-        await Task.Delay(1500); // Allow CRDT lock-free channel queues to naturally process the inbound payloads
+
+        await WaitUntilAsync(async () =>
+        {
+            var docA = await orchA.GetDocumentStateAsync<SharedTestState>("doc-1", CancellationToken.None);
+            var docB = await orchB.GetDocumentStateAsync<SharedTestState>("doc-1", CancellationToken.None);
+
+            return docA.Data.DataMap.TryGetValue("KeyA", out var aValA) && aValA == "ValueA" &&
+                   docA.Data.DataMap.TryGetValue("KeyB", out var aValB) && aValB == "ValueB" &&
+                   docB.Data.DataMap.TryGetValue("KeyA", out var bValA) && bValA == "ValueA" &&
+                   docB.Data.DataMap.TryGetValue("KeyB", out var bValB) && bValB == "ValueB";
+        }, TimeSpan.FromSeconds(10));
 
         // Assert
         var crdtDocAAfter = await orchA.GetDocumentStateAsync<SharedTestState>("doc-1", CancellationToken.None);
         var crdtDocBAfter = await orchB.GetDocumentStateAsync<SharedTestState>("doc-1", CancellationToken.None);
-        
+
         crdtDocAAfter.Data.DataMap.ShouldContainKeyAndValue("KeyA", "ValueA");
         crdtDocAAfter.Data.DataMap.ShouldContainKeyAndValue("KeyB", "ValueB");
 
@@ -97,8 +140,8 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
     public async Task AntiEntropy_WithMultipleShards_ShouldSynchronizeCorrectlyWithoutMixing()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA");
-        var nodeB = BuildNode("ReplicaB");
+        var nodeA = await BuildNodeAsync("ReplicaA");
+        var nodeB = await BuildNodeAsync("ReplicaB");
 
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
@@ -109,11 +152,13 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         await orchB.InitializeAsync(CancellationToken.None);
 
         var contextB = scopeB.ServiceProvider.GetRequiredService<ReplicaContext>();
-        
-        // Inject multiple distinct shards in Node B explicitly executing correctly mapping bounds successfully natively
-        var dvv1 = new DottedVersionVector(); dvv1.Versions["ReplicaB"] = 15;
-        var dvv2 = new DottedVersionVector(); dvv2.Versions["ReplicaB"] = 25;
-        
+
+        // Inject multiple distinct shards in Node B
+        var dvv1 = new DottedVersionVector();
+        dvv1.Versions["ReplicaB"] = 15;
+        var dvv2 = new DottedVersionVector();
+        dvv2.Versions["ReplicaB"] = 25;
+
         contextB.ShardVersionVectors["shard-X"] = dvv1;
         contextB.ShardVersionVectors["shard-Y"] = dvv2;
 
@@ -128,10 +173,14 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         // Act - Node A receives Node B's multi-shard context
         await handlerA.HandlePayloadAsync("TestMesh", nodeB.PeerId, wrapperBytesB, CancellationToken.None);
 
-        // Assert - Node A tracks Node B's state distinctively mapping shards
         var trackerA = scopeA.ServiceProvider.GetRequiredService<IClusterStateTracker>();
+        await WaitUntilAsync(
+            () => Task.FromResult(trackerA.GetClusterStates().Count == 1),
+            TimeSpan.FromSeconds(5));
+
+        // Assert - Node A tracks Node B's state distinctively mapping shards
         var states = trackerA.GetClusterStates();
-        
+
         states.Count.ShouldBe(1);
         states[0].ShouldContainKey("shard-X");
         states[0].ShouldContainKey("shard-Y");
@@ -143,10 +192,10 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
     public async Task TwoReplicas_AntiEntropy_ShouldRecoverMissingOperations_WhenOffline()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA");
-        var nodeB = BuildNode("ReplicaB");
+        var nodeA = await BuildNodeAsync("ReplicaA");
+        var nodeB = await BuildNodeAsync("ReplicaB");
 
-        // Do NOT wire mesh initially to simulate disconnected topologies natively
+        // Do NOT wire mesh initially to simulate disconnected topologies
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
         await orchA.InitializeAsync(CancellationToken.None);
@@ -164,15 +213,29 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         var intentB = new MapSetIntent("OfflineKeyB", "ValueB");
         await orchB.ApplyIntentAsync<SharedTestState>("doc-ae", intentB, "DataMap", CancellationToken.None);
 
-        await Task.Delay(500);
+        // Deterministically flush active-sync debouncers and pipelines while still offline so reconnection exercises pure anti-entropy
+        await orchA.Registry.FlushAsync(CancellationToken.None);
+        await orchA.TryGetLocalDocument<SharedTestState>("doc-ae")!.FlushAsync(CancellationToken.None);
+        await orchA.FlushAsync(CancellationToken.None);
+
+        await orchB.Registry.FlushAsync(CancellationToken.None);
+        await orchB.TryGetLocalDocument<SharedTestState>("doc-ae")!.FlushAsync(CancellationToken.None);
+        await orchB.FlushAsync(CancellationToken.None);
+
+        await WaitUntilAsync(async () =>
+        {
+            var opsA = await scopeA.Storage.GetAllJournaledOperationsAsync(CancellationToken.None).ToListAsync();
+            var opsB = await scopeB.Storage.GetAllJournaledOperationsAsync(CancellationToken.None).ToListAsync();
+            return opsA.Any(o => o.DocumentId == "doc-ae") && opsB.Any(o => o.DocumentId == "doc-ae");
+        }, TimeSpan.FromSeconds(10));
 
         // Act - Reconnect network
         WireMesh(nodeA, nodeB);
 
-        // Manually trigger Anti-Entropy synchronization from A -> B natively
+        // Manually trigger Anti-Entropy synchronization from A -> B
         var serializerA = nodeA.Sp.GetRequiredService<ICrdtSerializer>();
         var replicaContextA = scopeA.ServiceProvider.GetRequiredService<ReplicaContext>();
-        
+
         var syncMsgA = new CrdtStateSyncMessage(nodeA.ReplicaId, replicaContextA.ShardVersionVectors);
         var syncBytesA = serializerA.SerializeToBytes(syncMsgA);
         var wrapperA = new CrdtMessageWrapper("Cluster", "CrdtSync", syncBytesA, nodeA.ReplicaId);
@@ -181,10 +244,10 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         var handlerB = nodeB.Sp.GetRequiredKeyedService<IApplicationPayloadHandler>("TestMesh");
         await handlerB.HandlePayloadAsync("TestMesh", nodeA.PeerId, wrapperBytesA, CancellationToken.None);
 
-        // Manually trigger Anti-Entropy synchronization from B -> A natively to explicitly exchange full missing bounds
+        // Manually trigger Anti-Entropy synchronization from B -> A
         var serializerB = nodeB.Sp.GetRequiredService<ICrdtSerializer>();
         var replicaContextB = scopeB.ServiceProvider.GetRequiredService<ReplicaContext>();
-        
+
         var syncMsgB = new CrdtStateSyncMessage(nodeB.ReplicaId, replicaContextB.ShardVersionVectors);
         var syncBytesB = serializerB.SerializeToBytes(syncMsgB);
         var wrapperB = new CrdtMessageWrapper("Cluster", "CrdtSync", syncBytesB, nodeB.ReplicaId);
@@ -193,12 +256,21 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         var handlerA = nodeA.Sp.GetRequiredKeyedService<IApplicationPayloadHandler>("TestMesh");
         await handlerA.HandlePayloadAsync("TestMesh", nodeB.PeerId, wrapperBytesB, CancellationToken.None);
 
-        await Task.Delay(1500); // Allow bidirectional DVV evaluation and Missing Operations transfers over direct channels
+        await WaitUntilAsync(async () =>
+        {
+            var docA = await orchA.GetDocumentStateAsync<SharedTestState>("doc-ae", CancellationToken.None);
+            var docB = await orchB.GetDocumentStateAsync<SharedTestState>("doc-ae", CancellationToken.None);
+
+            return docA.Data.DataMap.ContainsKey("OfflineKeyA") &&
+                   docA.Data.DataMap.ContainsKey("OfflineKeyB") &&
+                   docB.Data.DataMap.ContainsKey("OfflineKeyA") &&
+                   docB.Data.DataMap.ContainsKey("OfflineKeyB");
+        }, TimeSpan.FromSeconds(10));
 
         // Assert - Both nodes converged explicitly handling missing boundaries correctly
         var crdtDocAAfter = await orchA.GetDocumentStateAsync<SharedTestState>("doc-ae", CancellationToken.None);
         var crdtDocBAfter = await orchB.GetDocumentStateAsync<SharedTestState>("doc-ae", CancellationToken.None);
-        
+
         crdtDocAAfter.Data.DataMap.ShouldContainKeyAndValue("OfflineKeyA", "ValueA");
         crdtDocAAfter.Data.DataMap.ShouldContainKeyAndValue("OfflineKeyB", "ValueB");
 
@@ -210,9 +282,9 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
     public async Task ThreeReplicas_FullMesh_ShouldConverge_Deterministically()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA");
-        var nodeB = BuildNode("ReplicaB");
-        var nodeC = BuildNode("ReplicaC");
+        var nodeA = await BuildNodeAsync("ReplicaA");
+        var nodeB = await BuildNodeAsync("ReplicaB");
+        var nodeC = await BuildNodeAsync("ReplicaC");
 
         WireMesh(nodeA, nodeB, nodeC);
 
@@ -228,25 +300,43 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         var orchC = scopeC.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
         await orchC.InitializeAsync(CancellationToken.None);
 
-        // Node A creates the generic shared root, which propagates via dynamic topologies implicitly to B and C
+        // Node A creates the generic shared root, which propagates via gossip to B and C
         await orchA.CreateDocumentAsync("doc-3", "shared-doc", CancellationToken.None);
-        
-        await Task.Delay(1500); // Propagation boundary explicitly allowing standard background gossip delays
 
-        // Act - Concurrently patch from all three distinct replica matrices
+        await WaitUntilAsync(
+            () => Task.FromResult(
+                orchB.TryGetLocalDocument<SharedTestState>("doc-3") is not null &&
+                orchC.TryGetLocalDocument<SharedTestState>("doc-3") is not null),
+            TimeSpan.FromSeconds(10));
+
+        // Act - Concurrently patch from all three distinct replicas
         var t1 = orchA.ApplyIntentAsync<SharedTestState>("doc-3", new MapSetIntent("KeyA", "ValA"), "DataMap", CancellationToken.None);
         var t2 = orchB.ApplyIntentAsync<SharedTestState>("doc-3", new MapSetIntent("KeyB", "ValB"), "DataMap", CancellationToken.None);
         var t3 = orchC.ApplyIntentAsync<SharedTestState>("doc-3", new MapSetIntent("KeyC", "ValC"), "DataMap", CancellationToken.None);
 
         await Task.WhenAll(t1, t2, t3);
-        
-        await Task.Delay(2000); // Full multi-mesh synchronization traversal limits bounds explicitly
 
-        // Assert - Convergence ensures identical deterministic bounds organically globally
+        await WaitUntilAsync(async () =>
+        {
+            foreach (var orch in new[] { orchA, orchB, orchC })
+            {
+                var doc = await orch.GetDocumentStateAsync<SharedTestState>("doc-3", CancellationToken.None);
+                if (!doc.Data.DataMap.ContainsKey("KeyA") ||
+                    !doc.Data.DataMap.ContainsKey("KeyB") ||
+                    !doc.Data.DataMap.ContainsKey("KeyC"))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }, TimeSpan.FromSeconds(10));
+
+        // Assert - Convergence ensures identical deterministic bounds across all replicas
         var crdtDocAAfter = await orchA.GetDocumentStateAsync<SharedTestState>("doc-3", CancellationToken.None);
         var crdtDocBAfter = await orchB.GetDocumentStateAsync<SharedTestState>("doc-3", CancellationToken.None);
         var crdtDocCAfter = await orchC.GetDocumentStateAsync<SharedTestState>("doc-3", CancellationToken.None);
-        
+
         foreach (var doc in new[] { crdtDocAAfter, crdtDocBAfter, crdtDocCAfter })
         {
             doc.Data.DataMap.ShouldContainKeyAndValue("KeyA", "ValA");
@@ -259,15 +349,15 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
     public async Task TwoReplicas_EvictionAndCooldown_ShouldCompletelyPurgeOfflinePeer()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA", opt => 
+        var nodeA = await BuildNodeAsync("ReplicaA", opt =>
         {
             opt.AntiEntropyIntervalSeconds = 1;
             opt.MaintenanceIntervalSeconds = 1;
             opt.PeerEvictionTtlSeconds = 3;
             opt.PeerTombstoneCooldownSeconds = 1;
         });
-        
-        var nodeB = BuildNode("ReplicaB");
+
+        var nodeB = await BuildNodeAsync("ReplicaB");
 
         WireMesh(nodeA, nodeB);
 
@@ -282,12 +372,14 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
 
         // Node A creates the document explicitly
         await orchA.CreateDocumentAsync("doc-evict", "shared-doc", CancellationToken.None);
-        await Task.Delay(1000); // Allow Gossip of the registry update to propagate natively
+        await WaitUntilAsync(
+            () => Task.FromResult(orchB.TryGetLocalDocument<SharedTestState>("doc-evict") is not null),
+            TimeSpan.FromSeconds(10));
 
         // Act - Manually trigger Anti-Entropy from B to A so A tracks B seamlessly
         var serializerB = nodeB.Sp.GetRequiredService<ICrdtSerializer>();
         var replicaContextB = scopeB.ServiceProvider.GetRequiredService<ReplicaContext>();
-        
+
         var syncMsgB = new CrdtStateSyncMessage(nodeB.ReplicaId, replicaContextB.ShardVersionVectors);
         var syncBytesB = serializerB.SerializeToBytes(syncMsgB);
         var wrapperB = new CrdtMessageWrapper("Cluster", "CrdtSync", syncBytesB, nodeB.ReplicaId);
@@ -296,18 +388,21 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         var handlerA = nodeA.Sp.GetRequiredKeyedService<IApplicationPayloadHandler>("TestMesh");
         await handlerA.HandlePayloadAsync("TestMesh", nodeB.PeerId, wrapperBytesB, CancellationToken.None);
 
-        // Verify tracker A now explicitly knows about Node B
-        trackerA.GetClusterStates().Count.ShouldBeGreaterThan(0);
+        await WaitUntilAsync(
+            () => Task.FromResult(trackerA.GetClusterStates().Count > 0),
+            TimeSpan.FromSeconds(5));
 
-        // Disconnect Node B natively simply by waiting and preventing further syncs.
-        // Node A's background maintenance service will tick every 1s inherently.
-        // After 3s -> TTL Eviction occurs, marking B as tombstoned safely.
-        // After 1s more -> Cooldown Cleanup executes dropping B entirely natively.
-        
-        // Wait 6 seconds total allowing all TTL timers + Background Cooldown ticks to execute reliably
-        await Task.Delay(6000);
+        // Disconnect Node B so no background syncs refresh its LastSeen timestamp on Node A
+        DisconnectNodeOutbound(nodeB);
 
-        // Assert - Node B should have been evicted AND completely forgotten from memory maps inherently
+        // Poll until Node A's maintenance loop evicts B (after 3s TTL) AND purges B's tombstone (after 1s cooldown)
+        await WaitUntilAsync(
+            () => Task.FromResult(
+                !trackerA.IsReplicaTombstoned(nodeB.ReplicaId) &&
+                trackerA.GetClusterStates().Count == 0),
+            TimeSpan.FromSeconds(15));
+
+        // Assert - Node B should have been evicted AND completely forgotten from memory maps
         trackerA.IsReplicaTombstoned(nodeB.ReplicaId).ShouldBeFalse();
         trackerA.GetClusterStates().ShouldBeEmpty();
     }
@@ -316,10 +411,10 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
     public async Task TwoReplicas_TtlExpiration_ShouldPreserveOriginReplicaDvvHistory_AndNotCauseBounceBack()
     {
         // Arrange - Node A creates data and syncs it to Node B.
-        // Node B has a short PeerEvictionTtlSeconds (1s). When Node A goes quiet for 2s, Node B expires A from ClusterTracker
-        // so A no longer blocks GMVV journal trimming, but Node B MUST NOT wipe "ReplicaA" from its ShardVersionVectors!
-        var nodeA = BuildNode("ReplicaA");
-        var nodeB = BuildNode("ReplicaB", opt =>
+        // When Node A goes quiet, Node B expires A from ClusterTracker so A no longer blocks GMVV journal trimming,
+        // but Node B MUST NOT wipe "ReplicaA" from its ShardVersionVectors.
+        var nodeA = await BuildNodeAsync("ReplicaA");
+        var nodeB = await BuildNodeAsync("ReplicaB", opt =>
         {
             opt.AntiEntropyIntervalSeconds = 1;
             opt.MaintenanceIntervalSeconds = 1;
@@ -337,21 +432,36 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         var orchB = scopeB.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
         await orchB.InitializeAsync(CancellationToken.None);
 
+        var vvmA = scopeA.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
+        var vvmB = scopeB.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
+
         // Node A creates 2 documents in the same shard and applies operations
         await orchA.CreateDocumentAsync("doc-ttl-1", "shared-doc", CancellationToken.None);
         await orchA.CreateDocumentAsync("doc-ttl-2", "shared-doc", CancellationToken.None);
         await orchA.ApplyIntentAsync<SharedTestState>("doc-ttl-1", new MapSetIntent("K1", "V1"), nameof(SharedTestState.DataMap), CancellationToken.None);
         await orchA.ApplyIntentAsync<SharedTestState>("doc-ttl-2", new MapSetIntent("K2", "V2"), nameof(SharedTestState.DataMap), CancellationToken.None);
 
-        await Task.Delay(1000);
+        await WaitUntilAsync(() =>
+        {
+            var snap = vvmB.GetFullSnapshot();
+            return Task.FromResult(
+                snap.TryGetValue("default", out var dvv) &&
+                dvv.Versions.TryGetValue("ReplicaA", out var ver) &&
+                ver == 2L);
+        }, TimeSpan.FromSeconds(10));
 
-        // Register Node A in Node B's cluster tracker, then wait for TTL expiration + maintenance cycle
-        var vvmA = scopeA.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
-        var vvmB = scopeB.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
+        // Disconnect Node A so it stays quiet while Node B expires ReplicaA and clears its tombstone cooldown
+        DisconnectNodeOutbound(nodeA);
+
+        // Register Node A in Node B's cluster tracker, then wait for TTL expiration + maintenance cooldown cleanup
         scopeB.ClusterTracker.UpdatePeerState("ReplicaA", nodeA.PeerId.Value.ToString(), vvmA.GetFullSnapshot());
+        scopeB.ClusterTracker.GetClusterStates().Count.ShouldBeGreaterThan(0);
 
-        // Wait 3.5s for Node B's CrdtMaintenanceService to expire ReplicaA and clean up the tombstone cooldown
-        await Task.Delay(3500);
+        await WaitUntilAsync(
+            () => Task.FromResult(
+                !scopeB.ClusterTracker.IsReplicaTombstoned("ReplicaA") &&
+                scopeB.ClusterTracker.GetClusterStates().Count == 0),
+            TimeSpan.FromSeconds(15));
 
         // Assert - Node B's shard DVV MUST still remember ReplicaA's version (2)
         var snapshotB = vvmB.GetFullSnapshot();
@@ -372,7 +482,7 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
     public async Task NodeRestart_ShouldImmediatelyPurgeExpiredTombstones_DuringStateImport()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA", opt => 
+        var nodeA = await BuildNodeAsync("ReplicaA", opt =>
         {
             opt.PeerTombstoneCooldownSeconds = 5;
         });
@@ -388,17 +498,17 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         var storage = scope.Storage;
         var tracker = scope.ClusterTracker;
 
-        // Forcefully inject mapped tracker histories into the persistence layer containing mixed expiration offsets natively.
+        // Forcefully inject mapped tracker histories into the persistence layer containing mixed expiration offsets.
         var snapshot = new ClusterStateSnapshotDto();
         var expiredTimestamp = DateTime.UtcNow.Subtract(TimeSpan.FromSeconds(10)); // Exceeds 5s cooldown
-        var activeTimestamp = DateTime.UtcNow; // Within 5s cooldown limits explicitly
-        
+        var activeTimestamp = DateTime.UtcNow; // Within 5s cooldown limits
+
         snapshot.TombstonedReplicas.Add("ReplicaExpired", expiredTimestamp);
         snapshot.TombstonedReplicas.Add("ReplicaActive", activeTimestamp);
 
         await storage.SaveClusterStateAsync(nodeA.ReplicaId, snapshot, CancellationToken.None);
 
-        // Act - Start initialization service explicitly simulating the standard node restart boot routines loading mapped tracking limits.
+        // Act - Start initialization service explicitly simulating node restart boot routines.
         var initService = nodeA.HostedServices.OfType<CrdtInitializationService>().First();
         await initService.StartAsync(CancellationToken.None);
 
@@ -411,8 +521,8 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
     public async Task TwoReplicas_ShardedRemoteReadAndIntentForwarding_ShouldLazilyPromoteOnOwnerAndExecuteViaRpc()
     {
         // Arrange - NodeA owns none of the data shards, NodeB owns "default" shard
-        var nodeA = BuildNodeWithCustomSharding("ReplicaA", isDataShardLocal: false);
-        var nodeB = BuildNodeWithCustomSharding("ReplicaB", isDataShardLocal: true);
+        var nodeA = await BuildNodeWithCustomShardingAsync("ReplicaA", isDataShardLocal: false);
+        var nodeB = await BuildNodeWithCustomShardingAsync("ReplicaB", isDataShardLocal: true);
 
         WireMesh(nodeA, nodeB);
 
@@ -448,7 +558,7 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
     public async Task TwoReplicas_ShardedRpcFailover_WhenFirstTargetReplicaTimesOut_RetriesAndSucceedsOnHealthyReplica()
     {
         // Arrange - Target list for shard has an unresponsive replica ("UnresponsiveReplica") first, followed by healthy "ReplicaB"
-        var nodeA = BuildNodeWithCustomSharding(
+        var nodeA = await BuildNodeWithCustomShardingAsync(
             "ReplicaA",
             isDataShardLocal: false,
             targetReplicas: ["UnresponsiveReplica", "ReplicaB"],
@@ -458,7 +568,7 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
                 opt.RpcMaxRetries = 3;
                 opt.RpcRetryDelayMilliseconds = 20;
             });
-        var nodeB = BuildNodeWithCustomSharding("ReplicaB", isDataShardLocal: true, targetReplicas: ["UnresponsiveReplica", "ReplicaB"]);
+        var nodeB = await BuildNodeWithCustomShardingAsync("ReplicaB", isDataShardLocal: true, targetReplicas: ["UnresponsiveReplica", "ReplicaB"]);
 
         WireMesh(nodeA, nodeB);
 
@@ -494,8 +604,8 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
     public async Task TwoReplicas_ShardedFireAndForgetIntentForwarding_RoutesDirectWithoutWaitingForRpcAck()
     {
         // Arrange
-        var nodeA = BuildNodeWithCustomSharding("ReplicaA", isDataShardLocal: false);
-        var nodeB = BuildNodeWithCustomSharding("ReplicaB", isDataShardLocal: true);
+        var nodeA = await BuildNodeWithCustomShardingAsync("ReplicaA", isDataShardLocal: false);
+        var nodeB = await BuildNodeWithCustomShardingAsync("ReplicaB", isDataShardLocal: true);
 
         WireMesh(nodeA, nodeB);
 
@@ -516,20 +626,17 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         // Assert - Returns true immediately and converges asynchronously on Node B without Node B sending any CrdtIntentRes back
         dispatched.ShouldBeTrue();
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        while (!cts.Token.IsCancellationRequested)
+        await WaitUntilAsync(async () =>
         {
             var localDocB = orchB.TryGetLocalDocument<SharedTestState>("ff-remote-doc");
-            if (localDocB != null)
+            if (localDocB is null)
             {
-                var docStateB = await localDocB.GetDocumentAsync(CancellationToken.None);
-                if (docStateB.Data.DataMap.ContainsKey("FFRemoteKey"))
-                {
-                    break;
-                }
+                return false;
             }
-            await Task.Delay(50);
-        }
+
+            var docStateB = await localDocB.GetDocumentAsync(CancellationToken.None);
+            return docStateB.Data.DataMap.ContainsKey("FFRemoteKey");
+        }, TimeSpan.FromSeconds(10));
 
         var finalDocB = await orchB.GetDocumentStateAsync<SharedTestState>("ff-remote-doc", CancellationToken.None);
         finalDocB.Data.DataMap.ShouldContainKeyAndValue("FFRemoteKey", "FFRemoteVal");
@@ -540,7 +647,7 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
     public async Task ShardedNode_WhenAllTargetReplicasAreUnreachableOrUnmapped_ThrowsTimeoutExceptionOnReadAndReturnsFalseOnIntent()
     {
         // Arrange - Node A does not own data shards and targets "OfflineReplica" which has no peer mapping
-        var nodeA = BuildNodeWithCustomSharding(
+        var nodeA = await BuildNodeWithCustomShardingAsync(
             "ReplicaA",
             isDataShardLocal: false,
             targetReplicas: ["OfflineReplica"],
@@ -575,7 +682,7 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         // Arrange - Shard targets ["RejectingReplica", "ReplicaB"].
         // "RejectingReplica" is reachable and immediately replies with CrdtIntentForwardResponseDto { IsSuccess = false }.
         // Node A must not abort on the negative ACK; it must fail over to "ReplicaB" in the same attempt.
-        var nodeA = BuildNodeWithCustomSharding(
+        var nodeA = await BuildNodeWithCustomShardingAsync(
             "ReplicaA",
             isDataShardLocal: false,
             targetReplicas: ["RejectingReplica", "ReplicaB"],
@@ -584,7 +691,7 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
                 opt.RpcTimeoutMilliseconds = 1000;
                 opt.RpcMaxRetries = 1;
             });
-        var nodeB = BuildNodeWithCustomSharding("ReplicaB", isDataShardLocal: true, targetReplicas: ["RejectingReplica", "ReplicaB"]);
+        var nodeB = await BuildNodeWithCustomShardingAsync("ReplicaB", isDataShardLocal: true, targetReplicas: ["RejectingReplica", "ReplicaB"]);
 
         WireMesh(nodeA, nodeB);
 
@@ -641,40 +748,78 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         stateOnB.Data.DataMap.ShouldContainKeyAndValue("FailoverKey", "RecoveredOnReplicaB");
     }
 
-    private sealed record TestNode(
-        IServiceProvider Sp, 
-        Mock<IDirectMessageSender> Sender, 
-        Mock<IP2pAlgorithm> Gossip, 
+    public async ValueTask DisposeAsync()
+    {
+        for (var i = nodes.Count - 1; i >= 0; i--)
+        {
+            var node = nodes[i];
+            for (var j = node.HostedServices.Count - 1; j >= 0; j--)
+            {
+                try
+                {
+                    await node.HostedServices[j].StopAsync(CancellationToken.None);
+                }
+                catch
+                {
+                }
+            }
+
+            try
+            {
+                await node.Sp.DisposeAsync();
+            }
+            catch
+            {
+            }
+        }
+
+        nodes.Clear();
+    }
+
+    private readonly record struct TestNode(
+        ServiceProvider Sp,
+        Mock<IDirectMessageSender> Sender,
+        Mock<IP2pAlgorithm> Gossip,
         PeerId PeerId,
         string ReplicaId,
-        List<IHostedService> HostedServices);
+        IReadOnlyList<IHostedService> HostedServices);
 
-    private TestNode BuildNode(string replicaId, Action<DistributedCrdtOptions>? configureOptions = null)
+    private async Task<TestNode> BuildNodeAsync(string replicaId, Action<DistributedCrdtOptions>? configureOptions = null)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
         var senderMock = new Mock<IDirectMessageSender>();
+        senderMock.SetReturnsDefault(Task.CompletedTask);
         var gossipMock = new Mock<IP2pAlgorithm>();
+        gossipMock.SetReturnsDefault(Task.CompletedTask);
         var peerId = new PeerId(Guid.NewGuid());
 
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddDistributedCrdtCore(opt => 
+        services.AddMetrics();
+        services.AddDistributedCrdtCore(opt =>
         {
-            opt.ActiveSyncEnabled = true; // Enabled for real-time Gossip propagation natively
-            opt.AntiEntropyIntervalSeconds = 60; // Explicitly delayed to prevent test interference natively
-            opt.CheckpointIntervalSeconds = 60; // Increased to ensure trims don't intercept standard testing arrays natively
-            opt.PeerEvictionTtlSeconds = 0; // Disabled eviction to prevent validation errors by default
+            opt.ActiveSyncEnabled = true;
+            opt.AntiEntropyIntervalSeconds = 60;
+            opt.CheckpointIntervalSeconds = 60;
+            opt.PeerEvictionTtlSeconds = 0;
             opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
 
             configureOptions?.Invoke(opt);
         });
-        
+
         services.AddCrdt()
                 .AddCrdtAotContext(new MultiReplicaTestAotContext())
                 .AddCrdtJsonTypeInfoResolver(MultiReplicaTestJsonContext.Default);
-                
+
         services.AddDistributedDocumentType<SharedTestState>("shared-doc");
         services.AddDistributedCrdtReplica(replicaId, "TestMesh");
-        
+
         services.AddSingleton(senderMock.Object);
         services.AddSingleton(gossipMock.Object);
 
@@ -684,26 +829,30 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
 
         var sp = services.BuildServiceProvider();
 
-        // Start all hosted services to explicitly bind the localized mesh orchestrations natively (wiring up Gossip bindings natively)
         var hostedServices = sp.GetServices<IHostedService>().ToList();
+        var node = new TestNode(sp, senderMock, gossipMock, peerId, replicaId, hostedServices);
+        nodes.Add(node);
+
         foreach (var hs in hostedServices)
         {
-            hs.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
+            await hs.StartAsync(CancellationToken.None);
         }
 
-        var node = new TestNode(sp, senderMock, gossipMock, peerId, replicaId, hostedServices);
-        _nodes.Add(node);
         return node;
     }
 
-    private TestNode BuildNodeWithCustomSharding(
+    private async Task<TestNode> BuildNodeWithCustomShardingAsync(
         string replicaId,
         bool isDataShardLocal,
         IReadOnlyList<string>? targetReplicas = null,
         Action<DistributedCrdtOptions>? configureOptions = null)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
         var senderMock = new Mock<IDirectMessageSender>();
+        senderMock.SetReturnsDefault(Task.CompletedTask);
         var gossipMock = new Mock<IP2pAlgorithm>();
+        gossipMock.SetReturnsDefault(Task.CompletedTask);
         var peerId = new PeerId(Guid.NewGuid());
 
         var mockDist = new Mock<IShardDistributionManager>();
@@ -715,12 +864,19 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
         services.AddDistributedCrdtCore(opt =>
         {
             opt.ActiveSyncEnabled = true;
             opt.AntiEntropyIntervalSeconds = 60;
             opt.CheckpointIntervalSeconds = 60;
             opt.PeerEvictionTtlSeconds = 0;
+            opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
 
             configureOptions?.Invoke(opt);
         });
@@ -740,32 +896,36 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         var sp = services.BuildServiceProvider();
 
         var hostedServices = sp.GetServices<IHostedService>().ToList();
+        var node = new TestNode(sp, senderMock, gossipMock, peerId, replicaId, hostedServices);
+        nodes.Add(node);
+
         foreach (var hs in hostedServices)
         {
-            hs.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
+            await hs.StartAsync(CancellationToken.None);
         }
 
-        var node = new TestNode(sp, senderMock, gossipMock, peerId, replicaId, hostedServices);
-        _nodes.Add(node);
         return node;
     }
 
-    private void WireMesh(params TestNode[] nodes)
+    private static void WireMesh(params TestNode[] meshNodes)
     {
-        var handlers = nodes.ToDictionary(
-            n => n.PeerId, 
+        ArgumentNullException.ThrowIfNull(meshNodes);
+
+        var handlers = meshNodes.ToDictionary(
+            n => n.PeerId,
             n => n.Sp.GetRequiredKeyedService<IApplicationPayloadHandler>("TestMesh")
         );
 
-        foreach (var node in nodes)
+        foreach (var node in meshNodes)
         {
-            var others = nodes.Where(n => n.PeerId != node.PeerId).ToList();
+            var others = meshNodes.Where(n => n.PeerId != node.PeerId).ToList();
 
             node.Sender.Setup(s => s.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
-                .Returns((PeerId target, ReadOnlyMemory<byte> payload, CancellationToken ct) => 
+                .Returns((PeerId target, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken) =>
                 {
-                    var payloadArray = payload.ToArray(); // Duplicate safely avoiding leased buffer corruption
-                    _ = Task.Run(async () => 
+                    _ = cancellationToken;
+                    var payloadArray = payload.ToArray();
+                    _ = Task.Run(async () =>
                     {
                         if (handlers.TryGetValue(target, out var targetHandler))
                         {
@@ -776,10 +936,11 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
                 });
 
             node.Gossip.Setup(g => g.BroadcastAsync(It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
-                .Returns((ReadOnlyMemory<byte> payload, CancellationToken ct) => 
+                .Returns((ReadOnlyMemory<byte> payload, CancellationToken cancellationToken) =>
                 {
-                    var payloadArray = payload.ToArray(); // Duplicate safely avoiding leased buffer corruption
-                    _ = Task.Run(async () => 
+                    _ = cancellationToken;
+                    var payloadArray = payload.ToArray();
+                    _ = Task.Run(async () =>
                     {
                         var tasks = others.Select(other => handlers[other.PeerId].HandlePayloadAsync("TestMesh", node.PeerId, payloadArray, CancellationToken.None));
                         await Task.WhenAll(tasks);
@@ -789,14 +950,36 @@ public sealed class MultiReplicaSyncIntegrationTests : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    private static void DisconnectNodeOutbound(TestNode node)
     {
-        foreach (var node in _nodes)
+        node.Sender.Reset();
+        node.Sender.SetReturnsDefault(Task.CompletedTask);
+        node.Gossip.Reset();
+        node.Gossip.SetReturnsDefault(Task.CompletedTask);
+    }
+
+    private static async Task WaitUntilAsync(Func<Task<bool>> condition, TimeSpan timeout)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+
+        using var cts = new CancellationTokenSource(timeout);
+        while (!cts.Token.IsCancellationRequested)
         {
-            foreach (var hs in node.HostedServices)
+            if (await condition())
             {
-                await hs.StopAsync(CancellationToken.None);
+                return;
+            }
+
+            try
+            {
+                await Task.Delay(25, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
             }
         }
+
+        (await condition()).ShouldBeTrue("Condition was not satisfied within the allotted timeout.");
     }
 }

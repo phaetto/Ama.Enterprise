@@ -1,6 +1,8 @@
 namespace Ama.Enterprise.P2p.AspNetCore.Services;
 
 using System;
+using System.Collections.Generic;
+using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,6 +13,10 @@ using Ama.Enterprise.P2p.Models.Core;
 using Ama.Enterprise.P2p.Services.Core;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -27,6 +33,7 @@ public sealed class AspNetCoreTransportListener : ITransportListener, IDisposabl
     private readonly ICertificateLoader? certificateLoader;
 
     private WebApplication? app;
+    private int localPort;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AspNetCoreTransportListener"/> class.
@@ -57,6 +64,9 @@ public sealed class AspNetCoreTransportListener : ITransportListener, IDisposabl
     }
 
     /// <inheritdoc />
+    public int LocalPort => Volatile.Read(ref localPort);
+
+    /// <inheritdoc />
     public async Task StartListeningAsync(Func<IMeshMessage, Task> onMessageReceived, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(onMessageReceived);
@@ -77,13 +87,17 @@ public sealed class AspNetCoreTransportListener : ITransportListener, IDisposabl
 
             var host = string.IsNullOrWhiteSpace(options.StandaloneListenHost) ? "+" : options.StandaloneListenHost;
             var scheme = options.UseHttpsStandalone && cert != null ? "https" : "http";
-            var listenUrl = $"{scheme}://{host}:{options.StandaloneListenPort}";
+            IList<ListenOptions> configuredEndpoints = new List<ListenOptions>(2);
 
             builder.WebHost.ConfigureKestrel(serverOptions =>
             {
-                Action<Microsoft.AspNetCore.Server.Kestrel.Core.ListenOptions> configureListen = listenOptions =>
+                Action<ListenOptions> configureListen = listenOptions =>
                 {
-                    if (options.UseHttpsStandalone && cert != null) listenOptions.UseHttps(cert);
+                    configuredEndpoints.Add(listenOptions);
+                    if (options.UseHttpsStandalone && cert != null)
+                    {
+                        listenOptions.UseHttps(cert);
+                    }
                 };
 
                 if (host == "+" || host == "0.0.0.0")
@@ -94,7 +108,7 @@ public sealed class AspNetCoreTransportListener : ITransportListener, IDisposabl
                 {
                     serverOptions.ListenLocalhost(options.StandaloneListenPort, configureListen);
                 }
-                else if (System.Net.IPAddress.TryParse(host, out var ipAddress))
+                else if (IPAddress.TryParse(host, out var ipAddress))
                 {
                     serverOptions.Listen(ipAddress, options.StandaloneListenPort, configureListen);
                 }
@@ -110,23 +124,34 @@ public sealed class AspNetCoreTransportListener : ITransportListener, IDisposabl
             app = builder.Build();
 
             var basePath = string.IsNullOrWhiteSpace(options.PathPrefix) ? "/ama-enterprise/p2p-mesh" : options.PathPrefix.TrimEnd('/');
-            if (!basePath.StartsWith("/", StringComparison.Ordinal)) basePath = "/" + basePath;
+            if (!basePath.StartsWith("/", StringComparison.Ordinal))
+            {
+                basePath = "/" + basePath;
+            }
 
             app.MapP2pMeshEndpoints(basePath);
 
             try
             {
                 await app.StartAsync(cancellationToken).ConfigureAwait(false);
+                var boundPort = ResolveBoundPort(app, configuredEndpoints, options.StandaloneListenPort);
+                Volatile.Write(ref localPort, boundPort);
+
+                var listenUrl = $"{scheme}://{host}:{boundPort}";
                 logger.LogInformation("[{MeshId}] ASP.NET Core Standalone listener globally bounding P2P traffic on explicitly mapped route {Url}{Path}", meshId, listenUrl, basePath);
             }
             catch (Exception ex)
             {
+                Volatile.Write(ref localPort, 0);
+                await app.DisposeAsync().ConfigureAwait(false);
+                app = null;
                 logger.LogError(ex, "[{MeshId}] Failed to start ASP.NET Core Standalone listener natively. Ensure proper port bindings and permissions.", meshId);
                 throw;
             }
         }
         else
         {
+            Volatile.Write(ref localPort, 0);
             logger.LogInformation("[{MeshId}] ASP.NET Core Integrated listener bridge registered successfully tracking explicitly configured endpoints natively.", meshId);
         }
     }
@@ -135,6 +160,7 @@ public sealed class AspNetCoreTransportListener : ITransportListener, IDisposabl
     public async Task StopListeningAsync(CancellationToken cancellationToken)
     {
         dispatcher.UnregisterListener(meshId);
+        Volatile.Write(ref localPort, 0);
 
         if (app is not null)
         {
@@ -152,8 +178,20 @@ public sealed class AspNetCoreTransportListener : ITransportListener, IDisposabl
                 app = null;
             }
         }
-        
+
         logger.LogInformation("[{MeshId}] ASP.NET Core listener bridge explicitly detached standard bounds.", meshId);
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        dispatcher.UnregisterListener(meshId);
+        Volatile.Write(ref localPort, 0);
+        if (app is not null)
+        {
+            _ = app.DisposeAsync().AsTask();
+            app = null;
+        }
     }
 
     private X509Certificate2? LoadCertificate(string? path, string? password, string? thumbprint)
@@ -180,14 +218,48 @@ public sealed class AspNetCoreTransportListener : ITransportListener, IDisposabl
         return null;
     }
 
-    /// <inheritdoc />
-    public void Dispose()
+    private static int ResolveBoundPort(
+        WebApplication webApp,
+        IList<ListenOptions> configuredEndpoints,
+        int configuredPort)
     {
-        dispatcher.UnregisterListener(meshId);
-        if (app is not null)
+        var server = webApp.Services.GetService<IServer>();
+        var addressesFeature = server?.Features.Get<IServerAddressesFeature>();
+        if (addressesFeature is not null)
         {
-            _ = app.DisposeAsync().AsTask();
-            app = null;
+            foreach (var address in addressesFeature.Addresses)
+            {
+                if (string.IsNullOrWhiteSpace(address))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var bindingAddress = BindingAddress.Parse(address);
+                    if (bindingAddress.Port > 0)
+                    {
+                        return bindingAddress.Port;
+                    }
+                }
+                catch (FormatException)
+                {
+                    if (Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.Port > 0)
+                    {
+                        return uri.Port;
+                    }
+                }
+            }
         }
+
+        for (int i = 0; i < configuredEndpoints.Count; i++)
+        {
+            if (configuredEndpoints[i].IPEndPoint is { Port: > 0 } ipEndPoint)
+            {
+                return ipEndPoint.Port;
+            }
+        }
+
+        return configuredPort;
     }
 }

@@ -73,7 +73,12 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
         var opts = options.Value;
-        this.StripeCount = Math.Max(4, Environment.ProcessorCount * 2);
+        if (opts.CommandStripeCount.HasValue && opts.CommandStripeCount.Value <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "CommandStripeCount must be greater than zero.");
+        }
+
+        this.StripeCount = opts.CommandStripeCount ?? Math.Max(4, Environment.ProcessorCount * 2);
         this.stripes = new PriorityStripeQueue[this.StripeCount];
         this.processingTasks = new Task[this.StripeCount];
         this.executionGuard = new StripeExecutionGuard(
@@ -547,10 +552,45 @@ public sealed class DocumentCommandStripePool : IDocumentCommandStripePool, IDis
 
     private int ComputeStripeIndex(string? scopeReplicaId, string? shardId)
     {
-        var hash = HashCode.Combine(
-            StringComparer.Ordinal.GetHashCode(scopeReplicaId ?? string.Empty),
-            StringComparer.Ordinal.GetHashCode(shardId ?? string.Empty));
-        return (hash & 0x7FFFFFFF) % StripeCount;
+        const uint fnvOffsetBasis = 2166136261u;
+        const uint fnvPrime = 16777619u;
+
+        uint hash = fnvOffsetBasis;
+
+        if (!string.IsNullOrEmpty(scopeReplicaId))
+        {
+            for (int i = 0; i < scopeReplicaId.Length; i++)
+            {
+                char c = scopeReplicaId[i];
+                hash ^= (byte)c;
+                hash *= fnvPrime;
+                hash ^= (byte)(c >> 8);
+                hash *= fnvPrime;
+            }
+        }
+
+        hash ^= 0xFFu;
+        hash *= fnvPrime;
+
+        if (!string.IsNullOrEmpty(shardId))
+        {
+            for (int i = 0; i < shardId.Length; i++)
+            {
+                char c = shardId[i];
+                hash ^= (byte)c;
+                hash *= fnvPrime;
+                hash ^= (byte)(c >> 8);
+                hash *= fnvPrime;
+            }
+        }
+
+        hash ^= hash >> 15;
+        hash *= 0x85EBCA77u;
+        hash ^= hash >> 13;
+        hash *= 0xC2B2AE3Du;
+        hash ^= hash >> 16;
+
+        return (int)(hash % (uint)StripeCount);
     }
 
     private int GetTotalQueuedCount()

@@ -156,6 +156,8 @@ public sealed class P2pOptionsValidatorsTests
 
         validator.Validate(MeshId, null!).Failed.ShouldBeTrue();
         validator.Validate(MeshId, new TcpTransportOptions()).Succeeded.ShouldBeTrue();
+        validator.Validate(MeshId, new TcpTransportOptions { ListenPort = 0 }).Succeeded.ShouldBeTrue();
+        validator.Validate(MeshId, new TcpTransportOptions { ListenPort = 65535 }).Succeeded.ShouldBeTrue();
 
         validator.Validate(MeshId, new TcpTransportOptions { ListenHost = "" }).Failed.ShouldBeTrue();
         validator.Validate(MeshId, new TcpTransportOptions { ListenHost = "   " }).Failed.ShouldBeTrue();
@@ -172,6 +174,8 @@ public sealed class P2pOptionsValidatorsTests
 
         validator.Validate(MeshId, null!).Failed.ShouldBeTrue();
         validator.Validate(MeshId, new UdpTransportOptions()).Succeeded.ShouldBeTrue();
+        validator.Validate(MeshId, new UdpTransportOptions { ListenPort = 0 }).Succeeded.ShouldBeTrue();
+        validator.Validate(MeshId, new UdpTransportOptions { ListenPort = 65535 }).Succeeded.ShouldBeTrue();
 
         validator.Validate(MeshId, new UdpTransportOptions { ListenHost = "" }).Failed.ShouldBeTrue();
         validator.Validate(MeshId, new UdpTransportOptions { ListenPort = -1 }).Failed.ShouldBeTrue();
@@ -188,6 +192,8 @@ public sealed class P2pOptionsValidatorsTests
 
         validator.Validate(MeshId, null!).Failed.ShouldBeTrue();
         validator.Validate(MeshId, new QuicTransportOptions()).Succeeded.ShouldBeTrue();
+        validator.Validate(MeshId, new QuicTransportOptions { ListenPort = 0 }).Succeeded.ShouldBeTrue();
+        validator.Validate(MeshId, new QuicTransportOptions { ListenPort = 65535 }).Succeeded.ShouldBeTrue();
 
         validator.Validate(MeshId, new QuicTransportOptions { ListenHost = "" }).Failed.ShouldBeTrue();
         validator.Validate(MeshId, new QuicTransportOptions { ListenPort = -1 }).Failed.ShouldBeTrue();

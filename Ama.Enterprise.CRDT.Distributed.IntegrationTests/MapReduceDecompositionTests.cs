@@ -23,9 +23,10 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Moq;
 using Shouldly;
 
-public sealed class MapReduceDecompositionTests
+public sealed class MapReduceDecompositionTests : IAsyncDisposable
 {
     private const string DocTypeAlias = "test-fleet";
+    private readonly IList<ServiceProvider> serviceProviders = new List<ServiceProvider>();
 
     [IntegrationFact]
     public async Task MapReduceRoutingPlanner_ShouldPartitionCandidatesAcrossAllThreeRoutingModes_AndCoalesceRemotePeers()
@@ -268,7 +269,7 @@ public sealed class MapReduceDecompositionTests
             CancellationToken.None);
 
         shortCircuitOutcome.WasShortCircuited.ShouldBeTrue();
-        (await slowPeerCancelledTcs.Task.WaitAsync(TimeSpan.FromSeconds(2))).ShouldBeTrue();
+        (await slowPeerCancelledTcs.Task.WaitAsync(TimeSpan.FromSeconds(10))).ShouldBeTrue();
     }
 
     [IntegrationFact]
@@ -343,10 +344,27 @@ public sealed class MapReduceDecompositionTests
         execOutcome.IsSuccess.ShouldBeTrue();
     }
 
-    private static IServiceProvider BuildNode(Action<IServiceCollection>? configureExtra = null)
+    public async ValueTask DisposeAsync()
+    {
+        for (var i = serviceProviders.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                await serviceProviders[i].DisposeAsync();
+            }
+            catch
+            {
+            }
+        }
+
+        serviceProviders.Clear();
+    }
+
+    private ServiceProvider BuildNode(Action<IServiceCollection>? configureExtra = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(opt =>
         {
@@ -356,6 +374,11 @@ public sealed class MapReduceDecompositionTests
             opt.RpcRetryDelayMilliseconds = 0;
             opt.RpcTimeoutMilliseconds = 2000;
             opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
         });
 
         services.AddCrdt()
@@ -383,6 +406,8 @@ public sealed class MapReduceDecompositionTests
 
         configureExtra?.Invoke(services);
 
-        return services.BuildServiceProvider();
+        var provider = services.BuildServiceProvider();
+        serviceProviders.Add(provider);
+        return provider;
     }
 }

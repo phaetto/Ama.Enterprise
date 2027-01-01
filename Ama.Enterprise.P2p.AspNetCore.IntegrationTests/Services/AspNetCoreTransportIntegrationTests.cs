@@ -285,6 +285,116 @@ public sealed class AspNetCoreTransportIntegrationTests(ITestOutputHelper testOu
         await Should.NotThrowAsync(() => nodeA.Transport.SendAsync(dummyEndpoint, message, CancellationToken.None));
     }
 
+    [Fact]
+    public void AspNetCoreTransportOptionsValidator_NullDefaultEphemeralAndInvalidBoundaries_ShouldValidateCorrectly()
+    {
+        var validator = new AspNetCoreTransportOptionsValidator();
+
+        validator.Validate("mesh", null!).Failed.ShouldBeTrue();
+        validator.Validate("mesh", new AspNetCoreTransportOptions()).Succeeded.ShouldBeTrue();
+        validator.Validate("mesh", new AspNetCoreTransportOptions
+        {
+            HostingMode = AspNetCoreHostingMode.Standalone,
+            StandaloneListenPort = 0,
+            AdvertisedPort = 0
+        }).Succeeded.ShouldBeTrue();
+
+        validator.Validate("mesh", new AspNetCoreTransportOptions { AdvertisedHost = "" }).Failed.ShouldBeTrue();
+        validator.Validate("mesh", new AspNetCoreTransportOptions { AdvertisedPort = -1 }).Failed.ShouldBeTrue();
+        validator.Validate("mesh", new AspNetCoreTransportOptions { AdvertisedPort = 65536 }).Failed.ShouldBeTrue();
+        validator.Validate("mesh", new AspNetCoreTransportOptions
+        {
+            HostingMode = AspNetCoreHostingMode.Standalone,
+            StandaloneListenHost = "   "
+        }).Failed.ShouldBeTrue();
+        validator.Validate("mesh", new AspNetCoreTransportOptions
+        {
+            HostingMode = AspNetCoreHostingMode.Standalone,
+            StandaloneListenPort = -1
+        }).Failed.ShouldBeTrue();
+        validator.Validate("mesh", new AspNetCoreTransportOptions
+        {
+            HostingMode = AspNetCoreHostingMode.Standalone,
+            StandaloneListenPort = 70000
+        }).Failed.ShouldBeTrue();
+        validator.Validate("mesh", new AspNetCoreTransportOptions { SendTimeout = TimeSpan.Zero }).Failed.ShouldBeTrue();
+    }
+
+    [IntegrationFact]
+    public async Task AspNetCoreTransport_StandaloneEphemeralPortZero_ExposesBoundLocalPortAndExchangesMessages()
+    {
+        // Arrange
+        var meshId = "aspnetcore-mesh-ephemeral";
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        var peerAId = new PeerId(Guid.NewGuid());
+        var peerBId = new PeerId(Guid.NewGuid());
+
+        var messageAtoB = new GossipMessage(meshId, Guid.NewGuid(), peerAId, 10, System.Text.Encoding.UTF8.GetBytes("Ephemeral AtoB"));
+        var messageBtoA = new GossipMessage(meshId, Guid.NewGuid(), peerBId, 10, System.Text.Encoding.UTF8.GetBytes("Ephemeral BtoA"));
+
+        await using var nodeA = CreateTestNode(meshId, peerAId, listenPort: 0);
+        await using var nodeB = CreateTestNode(meshId, peerBId, listenPort: 0);
+
+        nodeA.Listener.LocalPort.ShouldBe(0);
+        nodeB.Listener.LocalPort.ShouldBe(0);
+
+        var coordinatorA = nodeA.Provider.GetRequiredKeyedService<IPeerHandshakeCoordinator>(meshId);
+        var coordinatorB = nodeB.Provider.GetRequiredKeyedService<IPeerHandshakeCoordinator>(meshId);
+
+        var receivedByA = new TaskCompletionSource<GossipMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var receivedByB = new TaskCompletionSource<GossipMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await nodeA.Listener.StartListeningAsync(msg =>
+        {
+            if (msg is GossipMessage gossipMsg)
+            {
+                receivedByA.TrySetResult(gossipMsg);
+            }
+
+            return Task.CompletedTask;
+        }, cts.Token);
+
+        await nodeB.Listener.StartListeningAsync(msg =>
+        {
+            if (msg is GossipMessage gossipMsg)
+            {
+                receivedByB.TrySetResult(gossipMsg);
+            }
+
+            return Task.CompletedTask;
+        }, cts.Token);
+
+        nodeA.Listener.LocalPort.ShouldBeGreaterThan(0);
+        nodeB.Listener.LocalPort.ShouldBeGreaterThan(0);
+        nodeA.Listener.LocalPort.ShouldNotBe(nodeB.Listener.LocalPort);
+
+        var endpointA = nodeA.Provider.GetRequiredKeyedService<PeerEndpoint>(meshId).ShouldBeOfType<AspNetCorePeerEndpoint>();
+        var endpointB = nodeB.Provider.GetRequiredKeyedService<PeerEndpoint>(meshId).ShouldBeOfType<AspNetCorePeerEndpoint>();
+        endpointA.Port.ShouldBe(nodeA.Listener.LocalPort);
+        endpointB.Port.ShouldBe(nodeB.Listener.LocalPort);
+
+        (await coordinatorA.CreateLocalPayloadAsync(cts.Token)).Node.Endpoint.ShouldBeOfType<AspNetCorePeerEndpoint>().Port.ShouldBe(nodeA.Listener.LocalPort);
+        (await coordinatorB.CreateLocalPayloadAsync(cts.Token)).Node.Endpoint.ShouldBeOfType<AspNetCorePeerEndpoint>().Port.ShouldBe(nodeB.Listener.LocalPort);
+
+        // Act
+        await nodeA.Transport.SendAsync(endpointB, messageAtoB, cts.Token);
+        await nodeB.Transport.SendAsync(endpointA, messageBtoA, cts.Token);
+
+        // Assert
+        var msgAtA = await receivedByA.Task.WaitAsync(TimeSpan.FromSeconds(15), cts.Token);
+        var msgAtB = await receivedByB.Task.WaitAsync(TimeSpan.FromSeconds(15), cts.Token);
+
+        System.Text.Encoding.UTF8.GetString(msgAtA.Payload.ToArray()).ShouldBe("Ephemeral BtoA");
+        System.Text.Encoding.UTF8.GetString(msgAtB.Payload.ToArray()).ShouldBe("Ephemeral AtoB");
+
+        await nodeA.Listener.StopListeningAsync(cts.Token);
+        await nodeB.Listener.StopListeningAsync(cts.Token);
+
+        nodeA.Listener.LocalPort.ShouldBe(0);
+        nodeB.Listener.LocalPort.ShouldBe(0);
+    }
+
     private AspNetCoreTestNode CreateTestNode(string meshId, PeerId peerId, int listenPort, bool useHttps = false, string? certPath = null, string? certPass = null)
     {
         var services = new ServiceCollection();

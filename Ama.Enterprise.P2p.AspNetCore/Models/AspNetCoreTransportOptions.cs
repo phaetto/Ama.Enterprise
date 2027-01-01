@@ -23,6 +23,7 @@ public sealed record AspNetCoreTransportOptions
 
     /// <summary>
     /// Gets or sets the publicly routable port advertised to remote peers.
+    /// Specify <c>0</c> in standalone mode to advertise the bound <see cref="Services.AspNetCoreTransportListener.LocalPort"/>.
     /// </summary>
     public int AdvertisedPort { get; set; } = 80;
 
@@ -39,6 +40,7 @@ public sealed record AspNetCoreTransportOptions
 
     /// <summary>
     /// Gets or sets the local port to listen on when <see cref="HostingMode"/> is <see cref="AspNetCoreHostingMode.Standalone"/>.
+    /// Specify <c>0</c> to bind an OS-assigned ephemeral port.
     /// </summary>
     public int StandaloneListenPort { get; set; } = 8080;
 

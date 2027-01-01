@@ -495,7 +495,7 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
     [IntegrationFact]
     public async Task ShardedStabilizationSync_WhenDeferredByInboundBacklog_RequeuesPendingPeersAndSyncsOnceBacklogClears()
     {
-        var inboundQueue1 = new InboundMessageQueue<IMeshMessage>();
+        var inboundQueue1 = new InspectableInboundMessageQueue<IMeshMessage>();
         using var fabric = new TopologyTestMeshFabric();
 
         var node1 = await CreateNodeAsync(
@@ -531,7 +531,7 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         fabric.RegisterNodeTransport(node1);
         fabric.RegisterNodeTransport(node2);
 
-        // Hold an artificial message in Node 1's inbound network queue so PendingCount == 1 when the 350ms stabilization timer fires
+        // Hold an artificial message in Node 1's inbound network queue so PendingCount == 1 when the stabilization timer fires
         var payloadBytes = System.Text.Encoding.UTF8.GetBytes("1,2,3");
         var heldMsg = new GossipMessage(
             MeshId,
@@ -542,14 +542,23 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
             payloadBytes);
         await inboundQueue1.WriteAsync(heldMsg, CancellationToken.None);
         inboundQueue1.PendingCount.ShouldBe(1);
+        inboundQueue1.ResetPendingCountReads();
 
         // Register peers (Node 1 has 500ms stabilization delay; Node 2 has 30000ms so only Node 1's stabilized timer drives data sync)
         await node2.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(node1.PeerId, new TcpPeerEndpoint("127.0.0.1", 9501)), PeerStatus.Active, CancellationToken.None);
         await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(node2.PeerId, new TcpPeerEndpoint("127.0.0.1", 9502)), PeerStatus.Active, CancellationToken.None);
         await fabric.DrainNetworkAsync();
 
-        // Wait 600ms (past the first 500ms tick, well within the 5 * 500ms = 2500ms max deferral cap)
-        await Task.Delay(600);
+        // Poll until Node 1's CrdtTopologyObserver stabilization timer ticks and observes the inbound queue backlog
+        await WaitUntilAsync(
+            async () =>
+            {
+                await fabric.DrainNetworkAsync();
+                return inboundQueue1.PendingCountReads >= 1;
+            },
+            TimeSpan.FromSeconds(5),
+            pollIntervalMs: 10,
+            timeoutMessage: "Timed out waiting for CrdtTopologyObserver stabilization timer to inspect inbound queue backlog.");
         await fabric.DrainNetworkAsync();
 
         // Verify Node 1 deferred the full data shard sync while backlog was active (only metadata-only topology announcements sent so far from Node 1)
@@ -564,7 +573,8 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         var docWhileBacklogged = node1.Orchestrator.TryGetLocalDocument<TopologyObserverDocState>("backlog-doc-1");
         if (docWhileBacklogged != null)
         {
-            docWhileBacklogged.ReadData().DataMap.ContainsKey("K1").ShouldBeFalse();
+            var dataWhileBacklogged = await docWhileBacklogged.GetDataAsync(CancellationToken.None);
+            dataWhileBacklogged.DataMap.ContainsKey("K1").ShouldBeFalse();
         }
 
         // Clear the held message from inboundQueue1 so PendingCount drops to 0 (break once empty since the channel writer stays open)
@@ -582,22 +592,29 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         inboundQueue1.PendingCount.ShouldBe(0);
 
         // Wait for the automatically rescheduled stabilization timer to fire now that the backlog is cleared
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        while (!cts.Token.IsCancellationRequested)
-        {
-            await fabric.DrainNetworkAsync();
-            var syncCount = fabric.RecordedMessages.Count(m => m.Sender == node1.PeerId && m.MessageType == "CrdtSync");
-            var localDoc = node1.Orchestrator.TryGetLocalDocument<TopologyObserverDocState>("backlog-doc-1");
-            if (syncCount > syncCountWhileBacklogged &&
-                localDoc != null &&
-                localDoc.ReadData().DataMap.TryGetValue("K1", out var val) &&
-                val == "RecoveredAfterBacklog")
+        await WaitUntilAsync(
+            async () =>
             {
-                break;
-            }
+                await fabric.DrainNetworkAndPullsAsync();
+                var syncCount = fabric.RecordedMessages.Count(m => m.Sender == node1.PeerId && m.MessageType == "CrdtSync");
+                if (syncCount <= syncCountWhileBacklogged)
+                {
+                    return false;
+                }
 
-            await Task.Delay(40);
-        }
+                var localDoc = node1.Orchestrator.TryGetLocalDocument<TopologyObserverDocState>("backlog-doc-1");
+                if (localDoc is null)
+                {
+                    return false;
+                }
+
+                var localData = await localDoc.GetDataAsync(CancellationToken.None);
+                return localData.DataMap.TryGetValue("K1", out var val) &&
+                       string.Equals(val, "RecoveredAfterBacklog", StringComparison.Ordinal);
+            },
+            TimeSpan.FromSeconds(10),
+            pollIntervalMs: 20,
+            timeoutMessage: "Timed out waiting for rescheduled stabilization sync to converge backlog-doc-1 after backlog cleared.");
 
         await node1.Orchestrator.FlushAsync(CancellationToken.None);
         var convergedData = await node1.Orchestrator.GetDocumentDataAsync<TopologyObserverDocState>("backlog-doc-1", CancellationToken.None);
@@ -974,39 +991,41 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         }
 
         // Wait for the single stabilized rebalance & anti-entropy pass to complete after the stabilization window
-        using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
-        {
-            while (!cts.Token.IsCancellationRequested)
+        var expectedNode1Count = 1 + finalOwnerPeerByDoc.Values.Count(p => p == node1.PeerId);
+        await WaitUntilAsync(
+            async () =>
             {
-                await fabric.DrainNetworkAsync();
-
-                var expectedNode1Count = 1 + finalOwnerPeerByDoc.Values.Count(p => p == node1.PeerId);
-                if (node1.Orchestrator.GetActiveDocuments().Count == expectedNode1Count)
+                await fabric.DrainNetworkAndPullsAsync();
+                if (node1.Orchestrator.GetActiveDocuments().Count != expectedNode1Count)
                 {
-                    var allPromotedAndHydrated = true;
-                    foreach (var docId in docIds)
+                    return false;
+                }
+
+                foreach (var docId in docIds)
+                {
+                    var ownerPeer = finalOwnerPeerByDoc[docId];
+                    var ownerNode = allNodes.Single(n => n.PeerId == ownerPeer);
+                    var localDoc = ownerNode.Orchestrator.TryGetLocalDocument<TopologyObserverDocState>(docId);
+                    if (localDoc is null)
                     {
-                        var ownerPeer = finalOwnerPeerByDoc[docId];
-                        var ownerNode = allNodes.Single(n => n.PeerId == ownerPeer);
-                        var localDoc = ownerNode.Orchestrator.TryGetLocalDocument<TopologyObserverDocState>(docId);
-                        if (localDoc == null || !localDoc.ReadData().DataMap.TryGetValue("Origin", out var val) || val != $"Seeded-{docId}")
-                        {
-                            allPromotedAndHydrated = false;
-                            break;
-                        }
+                        return false;
                     }
 
-                    if (allPromotedAndHydrated)
+                    var localData = await localDoc.GetDataAsync(CancellationToken.None);
+                    if (!localData.DataMap.TryGetValue("Origin", out var val) ||
+                        !string.Equals(val, $"Seeded-{docId}", StringComparison.Ordinal))
                     {
-                        break;
+                        return false;
                     }
                 }
 
-                await Task.Delay(30, cts.Token);
-            }
-        }
+                return true;
+            },
+            TimeSpan.FromSeconds(15),
+            pollIntervalMs: 20,
+            timeoutMessage: "Timed out waiting for coalesced post-stabilization ring rebalance and shard hydration.");
 
-        await fabric.DrainNetworkAsync();
+        await fabric.DrainNetworkAndPullsAsync();
         foreach (var node in allNodes)
         {
             await node.Orchestrator.FlushAsync(CancellationToken.None);
@@ -1052,7 +1071,9 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
             enableSharding: true,
             stabilizationDelayMs: 30000,
             configureExtra: services => services.AddSingleton<IDistributedCrdtStorage>(sp =>
-                sharedStorage ??= new MemoryCrdtStorage(sp.GetRequiredService<ICrdtSerializer>())),
+                sharedStorage ??= new MemoryCrdtStorage(
+                    sp.GetRequiredService<ICrdtSerializer>(),
+                    sp.GetService<System.Diagnostics.Metrics.IMeterFactory>())),
             activeSyncEnabled: false);
 
         sharedStorage.ShouldNotBeNull();
@@ -1177,6 +1198,30 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         Volatile.Read(ref reconcilerCounters.ReconcileDeltaCalls).ShouldBe(0);
         Volatile.Read(ref distributionCounters.IsShardLocalCalls).ShouldBe(0);
         Volatile.Read(ref distributionCounters.GetTargetNodesCalls).ShouldBe(0);
+    }
+
+    public readonly record struct RecordedWireMessageDto(
+        PeerId Sender,
+        PeerId Target,
+        string DocumentId,
+        string MessageType,
+        bool IsTopologyAnnouncementOnly = false);
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var liveNode in liveTcpNodes)
+        {
+            await StopLiveTcpNodeAsync(liveNode);
+        }
+
+        liveTcpNodes.Clear();
+
+        foreach (var node in nodes)
+        {
+            await StopAndDisposeAsync(node.HostedServices, node.ServiceProvider);
+        }
+
+        nodes.Clear();
     }
 
     private sealed class ShardDistributionCallCounters
@@ -1311,6 +1356,8 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         Action<IServiceCollection>? configureExtra = null,
         bool activeSyncEnabled = true)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
         var senderMock = new Mock<IDirectMessageSender>();
         var gossipMock = new Mock<IP2pAlgorithm>();
         var peerId = new PeerId(Guid.NewGuid());
@@ -1319,6 +1366,7 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(opt =>
         {
@@ -1335,6 +1383,11 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
             opt.MaintenanceIntervalSeconds = 3600;
             opt.PeerEvictionTtlSeconds = 0;
             opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
         });
 
         services.AddCrdt()
@@ -1358,33 +1411,41 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
 
         var sp = services.BuildServiceProvider();
         var hostedServices = sp.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
+        try
         {
-            await hs.StartAsync(CancellationToken.None);
+            foreach (var hs in hostedServices)
+            {
+                await hs.StartAsync(CancellationToken.None);
+            }
+
+            var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
+            await scope.Orchestrator.InitializeAsync(CancellationToken.None);
+
+            var node = new TopologyTestNode(
+                replicaId,
+                peerId,
+                sp,
+                scope,
+                scope.Orchestrator,
+                scope.ClusterTracker,
+                scope.ServiceProvider.GetRequiredService<IShardDistributionManager>(),
+                scope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>(),
+                sp.GetRequiredService<IPeerRegistry>(),
+                sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
+                senderMock,
+                gossipMock,
+                clusterObserver,
+                orchestratorObserver,
+                hostedServices);
+
+            nodes.Add(node);
+            return node;
         }
-
-        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
-        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
-
-        var node = new TopologyTestNode(
-            replicaId,
-            peerId,
-            sp,
-            scope,
-            scope.Orchestrator,
-            scope.ClusterTracker,
-            scope.ServiceProvider.GetRequiredService<IShardDistributionManager>(),
-            scope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>(),
-            sp.GetRequiredService<IPeerRegistry>(),
-            sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
-            senderMock,
-            gossipMock,
-            clusterObserver,
-            orchestratorObserver,
-            hostedServices);
-
-        nodes.Add(node);
-        return node;
+        catch
+        {
+            await StopAndDisposeAsync(hostedServices, sp);
+            throw;
+        }
     }
 
     private static async Task SyncClusterRoundsAsync(TopologyTestMeshFabric fabric, int rounds)
@@ -1415,13 +1476,6 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
             await fabric.DrainNetworkAndPullsAsync();
         }
     }
-
-    public readonly record struct RecordedWireMessageDto(
-        PeerId Sender,
-        PeerId Target,
-        string DocumentId,
-        string MessageType,
-        bool IsTopologyAnnouncementOnly = false);
 
     private sealed record TopologyTestNode(
         string ReplicaId,
@@ -1685,6 +1739,9 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         LiveTcpHandshakeDirectory handshakeDirectory,
         bool activeSyncEnabled = true)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+        ArgumentNullException.ThrowIfNull(handshakeDirectory);
+
         var listenPort = resourceManager.GetNextPort();
         var peerId = new PeerId(Guid.NewGuid());
         var localEndpoint = new TcpPeerEndpoint("127.0.0.1", listenPort);
@@ -1692,6 +1749,7 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddP2pMesh(MeshId, opt =>
             {
@@ -1729,6 +1787,11 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
             opt.CheckpointIntervalSeconds = 3600;
             opt.MaintenanceIntervalSeconds = 3600;
             opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
         });
 
         services.AddCrdt()
@@ -1741,54 +1804,62 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
 
         var sp = services.BuildServiceProvider();
         var hostedServices = sp.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
+        try
         {
-            await hs.StartAsync(CancellationToken.None);
+            foreach (var hs in hostedServices)
+            {
+                await hs.StartAsync(CancellationToken.None);
+            }
+
+            var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
+            await scope.Orchestrator.InitializeAsync(CancellationToken.None);
+
+            var peerRegistry = sp.GetRequiredService<IPeerRegistry>();
+            var failureDetector = sp.GetRequiredKeyedService<IFailureDetector>(MeshId);
+            var authenticator = sp.GetKeyedService<IPeerAuthenticator>(MeshId);
+
+            var handshakerMock = new Mock<IPeerHandshaker>();
+            handshakerMock.SetupGet(h => h.LocalHandshakeAddress).Returns(handshakeAddress);
+            handshakerMock
+                .Setup(h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), It.IsAny<HandshakeAddress>(), It.IsAny<CancellationToken>()))
+                .Returns((PeerHandshakePayload initiatorPayload, HandshakeAddress targetAddr, CancellationToken ct) =>
+                    handshakeDirectory.ExecuteInboundHandshakeAsync(initiatorPayload, targetAddr, ct));
+
+            var coordinator = new PeerHandshakeCoordinator(
+                MeshId,
+                sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
+                localEndpoint,
+                handshakerMock.Object,
+                authenticator,
+                failureDetector,
+                peerRegistry,
+                sp.GetRequiredService<ILogger<PeerHandshakeCoordinator>>());
+
+            var liveNode = new LiveTcpTopologyNode(
+                replicaId,
+                peerId,
+                localEndpoint,
+                handshakeAddress,
+                sp,
+                scope,
+                scope.Orchestrator,
+                scope.ClusterTracker,
+                scope.ServiceProvider.GetRequiredService<IShardDistributionManager>(),
+                peerRegistry,
+                failureDetector,
+                authenticator,
+                coordinator,
+                hostedServices);
+
+            handshakeDirectory.Register(liveNode);
+            liveTcpNodes.Add(liveNode);
+            return liveNode;
         }
-
-        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
-        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
-
-        var peerRegistry = sp.GetRequiredService<IPeerRegistry>();
-        var failureDetector = sp.GetRequiredKeyedService<IFailureDetector>(MeshId);
-        var authenticator = sp.GetKeyedService<IPeerAuthenticator>(MeshId);
-
-        var handshakerMock = new Mock<IPeerHandshaker>();
-        handshakerMock.SetupGet(h => h.LocalHandshakeAddress).Returns(handshakeAddress);
-        handshakerMock
-            .Setup(h => h.HandshakeAsync(It.IsAny<PeerHandshakePayload>(), It.IsAny<HandshakeAddress>(), It.IsAny<CancellationToken>()))
-            .Returns((PeerHandshakePayload initiatorPayload, HandshakeAddress targetAddr, CancellationToken ct) =>
-                handshakeDirectory.ExecuteInboundHandshakeAsync(initiatorPayload, targetAddr, ct));
-
-        var coordinator = new PeerHandshakeCoordinator(
-            MeshId,
-            sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
-            localEndpoint,
-            handshakerMock.Object,
-            authenticator,
-            failureDetector,
-            peerRegistry,
-            sp.GetRequiredService<ILogger<PeerHandshakeCoordinator>>());
-
-        var liveNode = new LiveTcpTopologyNode(
-            replicaId,
-            peerId,
-            localEndpoint,
-            handshakeAddress,
-            sp,
-            scope,
-            scope.Orchestrator,
-            scope.ClusterTracker,
-            scope.ServiceProvider.GetRequiredService<IShardDistributionManager>(),
-            peerRegistry,
-            failureDetector,
-            authenticator,
-            coordinator,
-            hostedServices);
-
-        handshakeDirectory.Register(liveNode);
-        liveTcpNodes.Add(liveNode);
-        return liveNode;
+        catch
+        {
+            await StopAndDisposeAsync(hostedServices, sp);
+            throw;
+        }
     }
 
     private static async Task StopLiveTcpNodeAsync(LiveTcpTopologyNode node)
@@ -1799,64 +1870,42 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         }
 
         node.IsStopped = true;
-        foreach (var hs in node.HostedServices)
-        {
-            try
-            {
-                await hs.StopAsync(CancellationToken.None);
-            }
-            catch
-            {
-            }
-        }
-
-        if (node.ServiceProvider is IAsyncDisposable asyncSp)
-        {
-            await asyncSp.DisposeAsync();
-        }
-        else if (node.ServiceProvider is IDisposable dispSp)
-        {
-            dispSp.Dispose();
-        }
+        await StopAndDisposeAsync(node.HostedServices, node.ServiceProvider);
     }
 
-    private static async Task WaitForBidirectionalMappingAsync(IReadOnlyList<LiveTcpTopologyNode> expectedNodes, TimeSpan timeout)
+    private static Task WaitForBidirectionalMappingAsync(IReadOnlyList<LiveTcpTopologyNode> expectedNodes, TimeSpan timeout)
     {
-        using var cts = new CancellationTokenSource(timeout);
-        while (!cts.Token.IsCancellationRequested)
-        {
-            var allMapped = true;
-            for (int i = 0; i < expectedNodes.Count && allMapped; i++)
-            {
-                var nodeA = expectedNodes[i];
-                for (int j = 0; j < expectedNodes.Count; j++)
-                {
-                    if (i == j)
-                    {
-                        continue;
-                    }
+        ArgumentNullException.ThrowIfNull(expectedNodes);
 
-                    var nodeB = expectedNodes[j];
-                    var mappedPeerId = nodeA.ClusterTracker.GetPeerIdByReplicaId(nodeB.ReplicaId);
-                    var mappedReplicaId = nodeA.ClusterTracker.GetReplicaIdByPeerId(nodeB.PeerId.Value.ToString());
-                    if (!string.Equals(mappedPeerId, nodeB.PeerId.Value.ToString(), StringComparison.Ordinal) ||
-                        !string.Equals(mappedReplicaId, nodeB.ReplicaId, StringComparison.Ordinal))
+        return WaitUntilAsync(
+            () =>
+            {
+                for (int i = 0; i < expectedNodes.Count; i++)
+                {
+                    var nodeA = expectedNodes[i];
+                    for (int j = 0; j < expectedNodes.Count; j++)
                     {
-                        allMapped = false;
-                        break;
+                        if (i == j)
+                        {
+                            continue;
+                        }
+
+                        var nodeB = expectedNodes[j];
+                        var mappedPeerId = nodeA.ClusterTracker.GetPeerIdByReplicaId(nodeB.ReplicaId);
+                        var mappedReplicaId = nodeA.ClusterTracker.GetReplicaIdByPeerId(nodeB.PeerId.Value.ToString());
+                        if (!string.Equals(mappedPeerId, nodeB.PeerId.Value.ToString(), StringComparison.Ordinal) ||
+                            !string.Equals(mappedReplicaId, nodeB.ReplicaId, StringComparison.Ordinal))
+                        {
+                            return Task.FromResult(false);
+                        }
                     }
                 }
-            }
 
-            if (allMapped)
-            {
-                return;
-            }
-
-            await Task.Delay(5, cts.Token);
-        }
-
-        throw new TimeoutException("Timed out waiting for bidirectional ReplicaId <-> PeerId mapping across live TCP nodes.");
+                return Task.FromResult(true);
+            },
+            timeout,
+            pollIntervalMs: 5,
+            timeoutMessage: "Timed out waiting for bidirectional ReplicaId <-> PeerId mapping across live TCP nodes.");
     }
 
     private static void WarmUpSerializer(ICrdtSerializer serializer)
@@ -1936,32 +1985,82 @@ public sealed class ClusterTopologyObserverIntegrationTests(NetworkResourceManag
         public bool IsStopped { get; set; }
     }
 
-    public async ValueTask DisposeAsync()
+    private sealed class InspectableInboundMessageQueue<TMessage> : IInboundMessageQueue<TMessage>
+        where TMessage : IMeshMessage
     {
-        foreach (var liveNode in liveTcpNodes)
+        private readonly InboundMessageQueue<TMessage> inner = new();
+        private int pendingCountReads;
+
+        public int PendingCountReads => Volatile.Read(ref pendingCountReads);
+
+        public int PendingCount
         {
-            await StopLiveTcpNodeAsync(liveNode);
-        }
-
-        liveTcpNodes.Clear();
-
-        foreach (var node in nodes)
-        {
-            foreach (var hs in node.HostedServices)
+            get
             {
-                await hs.StopAsync(CancellationToken.None);
-            }
-
-            if (node.ServiceProvider is IAsyncDisposable asyncSp)
-            {
-                await asyncSp.DisposeAsync();
-            }
-            else if (node.ServiceProvider is IDisposable dispSp)
-            {
-                dispSp.Dispose();
+                Interlocked.Increment(ref pendingCountReads);
+                return inner.PendingCount;
             }
         }
 
-        nodes.Clear();
+        public void ResetPendingCountReads()
+        {
+            Interlocked.Exchange(ref pendingCountReads, 0);
+        }
+
+        public ValueTask WriteAsync(TMessage message, CancellationToken cancellationToken)
+            => inner.WriteAsync(message, cancellationToken);
+
+        public IAsyncEnumerable<TMessage> ReadAllAsync(CancellationToken cancellationToken)
+            => inner.ReadAllAsync(cancellationToken);
+    }
+
+    private static async Task StopAndDisposeAsync(IReadOnlyList<IHostedService> hostedServices, IServiceProvider serviceProvider)
+    {
+        for (int i = hostedServices.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                await hostedServices[i].StopAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
+        }
+
+        if (serviceProvider is IAsyncDisposable asyncSp)
+        {
+            await asyncSp.DisposeAsync();
+        }
+        else if (serviceProvider is IDisposable dispSp)
+        {
+            dispSp.Dispose();
+        }
+    }
+
+    private static async Task WaitUntilAsync(
+        Func<Task<bool>> condition,
+        TimeSpan timeout,
+        int pollIntervalMs = 15,
+        string? timeoutMessage = null)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < timeout)
+        {
+            if (await condition().ConfigureAwait(false))
+            {
+                return;
+            }
+
+            await Task.Delay(pollIntervalMs).ConfigureAwait(false);
+        }
+
+        if (await condition().ConfigureAwait(false))
+        {
+            return;
+        }
+
+        throw new TimeoutException(timeoutMessage ?? $"Condition was not satisfied within {timeout.TotalMilliseconds:F0}ms.");
     }
 }

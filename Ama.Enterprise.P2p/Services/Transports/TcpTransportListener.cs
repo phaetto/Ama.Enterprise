@@ -32,6 +32,7 @@ public sealed class TcpTransportListener : ITransportListener, IDisposable
     private TcpListener? tcpListener;
     private CancellationTokenSource? listenerCts;
     private Task? listeningTask;
+    private int localPort;
 
     private readonly Meter meter;
     private readonly Counter<long> messagesReceivedCounter;
@@ -70,6 +71,9 @@ public sealed class TcpTransportListener : ITransportListener, IDisposable
     }
 
     /// <inheritdoc />
+    public int LocalPort => Volatile.Read(ref localPort);
+
+    /// <inheritdoc />
     public async Task StartListeningAsync(Func<IMeshMessage, Task> onMessageReceived, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(onMessageReceived);
@@ -91,10 +95,15 @@ public sealed class TcpTransportListener : ITransportListener, IDisposable
             }
 
             tcpListener.Start();
-            logger.LogInformation("[{MeshId}] Listening for TCP P2P traffic on {Host}:{Port}", meshId, options.ListenHost, options.ListenPort);
+            var boundPort = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
+            Volatile.Write(ref localPort, boundPort);
+            logger.LogInformation("[{MeshId}] Listening for TCP P2P traffic on {Host}:{Port}", meshId, options.ListenHost, boundPort);
         }
         catch (SocketException ex)
         {
+            Volatile.Write(ref localPort, 0);
+            tcpListener?.Stop();
+            tcpListener = null;
             listenerCts.Dispose();
             listenerCts = null;
             logger.LogError(ex, "[{MeshId}] Failed to bind TCP listener on {Host}:{Port}.", meshId, options.ListenHost, options.ListenPort);
@@ -113,6 +122,7 @@ public sealed class TcpTransportListener : ITransportListener, IDisposable
         }
 
         tcpListener?.Stop();
+        Volatile.Write(ref localPort, 0);
 
         if (listeningTask is not null)
         {
@@ -136,6 +146,7 @@ public sealed class TcpTransportListener : ITransportListener, IDisposable
         }
 
         tcpListener?.Stop();
+        Volatile.Write(ref localPort, 0);
         meter.Dispose();
     }
 

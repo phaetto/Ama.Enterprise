@@ -42,47 +42,17 @@ public sealed partial class AntiEntropyStateSyncTestJsonContext : JsonSerializer
 {
 }
 
-public sealed class AntiEntropyStateSyncIntegrationTests
+public sealed class AntiEntropyStateSyncIntegrationTests : IAsyncDisposable
 {
     private const string TestMeshId = "SyncMesh";
+
+    private readonly IList<ServiceProvider> serviceProviders = new List<ServiceProvider>();
+    private readonly IList<IHostedService> startedHostedServices = new List<IHostedService>();
 
     public sealed class SyncTestState
     {
         public string Id { get; set; } = "sync-doc";
         public Dictionary<string, string> DataMap { get; set; } = new(StringComparer.Ordinal);
-    }
-
-    private IServiceProvider BuildNode(string replicaId, Action<IServiceCollection>? configureExtra = null, bool activeSync = false)
-    {
-        var services = new ServiceCollection();
-        services.AddLogging();
-
-        services.AddDistributedCrdtCore(opt =>
-        {
-            opt.CheckpointIntervalSeconds = 1;
-            opt.AntiEntropyIntervalSeconds = 1;
-            opt.AntiEntropyInitialDelaySeconds = 0;
-            opt.ActiveSyncEnabled = activeSync;
-        });
-
-        services.AddCrdt()
-                .AddCrdtAotContext(new AntiEntropyStateSyncTestAotContext())
-                .AddCrdtJsonTypeInfoResolver(AntiEntropyStateSyncTestJsonContext.Default);
-
-        services.AddDistributedDocumentType<SyncTestState>("sync-doc-1");
-        services.AddDistributedDocumentType<SyncTestState>("sync-doc-2");
-        services.AddDistributedCrdtReplica(replicaId, TestMeshId);
-
-        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
-        services.AddSingleton(Mock.Of<IDirectMessageSender>());
-        
-        // Anti-Entropy peer resolution explicitly maps internal registries natively
-        services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
-        services.AddSingleton(new P2pMeshMetadata(TestMeshId));
-
-        configureExtra?.Invoke(services);
-
-        return services.BuildServiceProvider();
     }
 
     [IntegrationFact]
@@ -325,7 +295,13 @@ public sealed class AntiEntropyStateSyncIntegrationTests
     public async Task DistributedCrdtDocument_ApplyPatch_ShouldTriggerActiveSync_WhenEnabled()
     {
         // Arrange
+        var broadcastCount = 0;
         var mockP2p = new Mock<IP2pAlgorithm>();
+        mockP2p
+            .Setup(p => p.BroadcastAsync(It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Callback(() => Interlocked.Increment(ref broadcastCount))
+            .Returns(Task.CompletedTask);
+
         var sp = BuildNode("Replica1", services =>
         {
             services.Replace(ServiceDescriptor.Singleton(mockP2p.Object));
@@ -341,19 +317,29 @@ public sealed class AntiEntropyStateSyncIntegrationTests
         var hostedServices = sp.GetServices<IHostedService>().ToList();
         foreach (var svc in hostedServices)
         {
-            await svc.StartAsync(CancellationToken.None);
+            await StartHostedServiceAsync(svc);
         }
+
+        await orchestrator.Registry.FlushAsync(CancellationToken.None);
+        foreach (var obs in scope.ServiceProvider.GetServices<IDocumentPatchObserver>())
+        {
+            await obs.FlushAsync(CancellationToken.None);
+        }
+
+        Interlocked.Exchange(ref broadcastCount, 0);
+        mockP2p.Invocations.Clear();
 
         // Prepare empty patch to verify it skips
         var patch = new CrdtPatch(Array.Empty<CrdtOperation>());
 
         // Act
         await orchestrator.ApplyPatchAsync<SyncTestState>("sync-doc-1", patch, CancellationToken.None);
+        Volatile.Read(ref broadcastCount).ShouldBe(0);
 
         var intent = new MapSetIntent("Field", "test");
         await orchestrator.ApplyIntentAsync<SyncTestState>("sync-doc-1", intent, "DataMap", CancellationToken.None);
 
-        await Task.Delay(1000);
+        await WaitUntilAsync(() => Volatile.Read(ref broadcastCount) >= 1, TimeSpan.FromSeconds(5));
 
         foreach (var svc in hostedServices)
         {
@@ -570,8 +556,16 @@ public sealed class AntiEntropyStateSyncIntegrationTests
         // Arrange
         var mockP2p = new Mock<IP2pAlgorithm>();
         var capturedBroadcasts = new List<ReadOnlyMemory<byte>>();
-        mockP2p.Setup(p => p.BroadcastAsync(Capture.In(capturedBroadcasts), It.IsAny<CancellationToken>()))
-               .Returns(Task.CompletedTask);
+        mockP2p
+            .Setup(p => p.BroadcastAsync(It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
+            .Callback<ReadOnlyMemory<byte>, CancellationToken>((payload, _) =>
+            {
+                lock (capturedBroadcasts)
+                {
+                    capturedBroadcasts.Add(payload);
+                }
+            })
+            .Returns(Task.CompletedTask);
 
         var sp = BuildNode("Replica1", services =>
         {
@@ -597,7 +591,11 @@ public sealed class AntiEntropyStateSyncIntegrationTests
         {
             await obs.FlushAsync(CancellationToken.None);
         }
-        capturedBroadcasts.Clear();
+
+        lock (capturedBroadcasts)
+        {
+            capturedBroadcasts.Clear();
+        }
 
         // Act - Apply 5 rapid mutations well within the 500ms debounce window
         for (int i = 0; i < 5; i++)
@@ -607,28 +605,27 @@ public sealed class AntiEntropyStateSyncIntegrationTests
         }
 
         // Wait deterministically for the single debounced timer callback to fire and drain through CrdtPatchBroadcaster
-        using (var debounceCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
-        {
-            while (!debounceCts.IsCancellationRequested)
+        await WaitUntilAsync(
+            () =>
             {
-                var hasDocBroadcast = capturedBroadcasts
-                    .Select(b => serializer.DeserializeFromBytes<CrdtMessageWrapper>(b.ToArray()))
-                    .Any(w => w.DocumentId == "sync-doc-1" && w.MessageType == "CrdtPatch");
-
-                if (hasDocBroadcast)
+                lock (capturedBroadcasts)
                 {
-                    break;
+                    return capturedBroadcasts
+                        .Select(b => serializer.DeserializeFromBytes<CrdtMessageWrapper>(b.ToArray()))
+                        .Any(w => w.DocumentId == "sync-doc-1" && w.MessageType == "CrdtPatch");
                 }
-
-                await Task.Delay(25, debounceCts.Token);
-            }
-        }
+            },
+            TimeSpan.FromSeconds(5));
 
         // Assert - All 5 operations were coalesced into a single CrdtPatch broadcast for sync-doc-1
-        var docBroadcasts = capturedBroadcasts
-            .Select(b => serializer.DeserializeFromBytes<CrdtMessageWrapper>(b.ToArray()))
-            .Where(w => w.DocumentId == "sync-doc-1" && w.MessageType == "CrdtPatch")
-            .ToList();
+        List<CrdtMessageWrapper> docBroadcasts;
+        lock (capturedBroadcasts)
+        {
+            docBroadcasts = capturedBroadcasts
+                .Select(b => serializer.DeserializeFromBytes<CrdtMessageWrapper>(b.ToArray()))
+                .Where(w => w.DocumentId == "sync-doc-1" && w.MessageType == "CrdtPatch")
+                .ToList();
+        }
 
         docBroadcasts.Count.ShouldBe(1);
         var batchedPatch = serializer.DeserializeFromBytes<CrdtPatchMessage>(docBroadcasts[0].Payload!);
@@ -640,7 +637,7 @@ public sealed class AntiEntropyStateSyncIntegrationTests
     {
         // Arrange
         var dispatchCount = 0;
-        var tcsTwoCycles = new TaskCompletionSource();
+        var tcsTwoCycles = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var mockSender = new Mock<IDirectMessageSender>();
         mockSender.Setup(p => p.SendDirectAsync(It.IsAny<PeerId>(), It.IsAny<ReadOnlyMemory<byte>>(), It.IsAny<CancellationToken>()))
             .Callback(() =>
@@ -676,13 +673,13 @@ public sealed class AntiEntropyStateSyncIntegrationTests
         var antiEntropyService = sp.GetServices<IHostedService>().OfType<CrdtAntiEntropyService>().Single();
 
         // Act
-        await antiEntropyService.StartAsync(CancellationToken.None);
-        var completed = await Task.WhenAny(tcsTwoCycles.Task, Task.Delay(3500));
+        await StartHostedServiceAsync(antiEntropyService);
+        await WaitUntilAsync(() => tcsTwoCycles.Task.IsCompleted, TimeSpan.FromSeconds(5));
         await antiEntropyService.StopAsync(CancellationToken.None);
 
-        // Assert - At least 2 cycles ran within 3.5s using the 1s startup interval instead of blocking on the 60s normal interval
-        completed.ShouldBe(tcsTwoCycles.Task);
-        dispatchCount.ShouldBeGreaterThanOrEqualTo(2);
+        // Assert - At least 2 cycles ran within the startup window using the 1s startup interval instead of blocking on the 60s normal interval
+        tcsTwoCycles.Task.IsCompleted.ShouldBeTrue();
+        Volatile.Read(ref dispatchCount).ShouldBeGreaterThanOrEqualTo(2);
     }
 
     [IntegrationFact]
@@ -1370,6 +1367,7 @@ public sealed class AntiEntropyStateSyncIntegrationTests
         var syncMsg1 = new CrdtStateSyncMessage("Replica2", node2InitialState);
         var syncWrapper1 = new CrdtMessageWrapper("Cluster", "CrdtSync", serializer.SerializeToBytes(syncMsg1), "Replica2");
         await node1Handler.HandlePayloadAsync(TestMeshId, node2PeerId, serializer.SerializeToBytes(syncWrapper1), CancellationToken.None);
+        var advisoryDispatchedAtTicks = Environment.TickCount64;
 
         node1ToNode2Payloads.Count.ShouldBe(1);
         var advisoryWrap1 = serializer.DeserializeFromBytes<CrdtMessageWrapper>(node1ToNode2Payloads[0].ToArray());
@@ -1423,8 +1421,11 @@ public sealed class AntiEntropyStateSyncIntegrationTests
         var node2MidState = await node2Vvm.GetFullSnapshotAsync(CancellationToken.None);
         node2MidState["default"].Versions.ContainsKey("Replica1").ShouldBeFalse();
 
-        // Act 2: Wait for the stale snapshot reception window and sender cooldown to expire, then run the next anti-entropy cycle
-        await Task.Delay(750);
+        // Act 2: Poll deterministically until both the stale snapshot reception window and sender advisory cooldown expire
+        await WaitUntilAsync(
+            () => !node2Vvm.TryGetActiveSnapshotReceptionState(500, out _) &&
+                  Environment.TickCount64 - advisoryDispatchedAtTicks >= 550,
+            TimeSpan.FromSeconds(5));
         node2Vvm.TryGetActiveSnapshotReceptionState(500, out var remainingAfterTimeout).ShouldBeFalse();
         remainingAfterTimeout.ShouldBe(0);
 
@@ -2805,5 +2806,151 @@ public sealed class AntiEntropyStateSyncIntegrationTests
                 }
             }
         }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        List<IHostedService> servicesToStop;
+        lock (startedHostedServices)
+        {
+            servicesToStop = startedHostedServices.ToList();
+            startedHostedServices.Clear();
+        }
+
+        for (var i = servicesToStop.Count - 1; i >= 0; i--)
+        {
+            var hostedService = servicesToStop[i];
+            try
+            {
+                await hostedService.StopAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
+
+            if (hostedService is IAsyncDisposable asyncDisposableService)
+            {
+                try
+                {
+                    await asyncDisposableService.DisposeAsync();
+                }
+                catch
+                {
+                }
+            }
+            else if (hostedService is IDisposable disposableService)
+            {
+                try
+                {
+                    disposableService.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        List<ServiceProvider> providersToDispose;
+        lock (serviceProviders)
+        {
+            providersToDispose = serviceProviders.ToList();
+            serviceProviders.Clear();
+        }
+
+        for (var i = providersToDispose.Count - 1; i >= 0; i--)
+        {
+            var provider = providersToDispose[i];
+            try
+            {
+                await provider.DisposeAsync();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private ServiceProvider BuildNode(string replicaId, Action<IServiceCollection>? configureExtra = null, bool activeSync = false)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddMetrics();
+
+        services.AddDistributedCrdtCore(opt =>
+        {
+            opt.CheckpointIntervalSeconds = 1;
+            opt.AntiEntropyIntervalSeconds = 1;
+            opt.AntiEntropyInitialDelaySeconds = 0;
+            opt.ActiveSyncEnabled = activeSync;
+            opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
+        });
+
+        services.AddCrdt()
+                .AddCrdtAotContext(new AntiEntropyStateSyncTestAotContext())
+                .AddCrdtJsonTypeInfoResolver(AntiEntropyStateSyncTestJsonContext.Default);
+
+        services.AddDistributedDocumentType<SyncTestState>("sync-doc-1");
+        services.AddDistributedDocumentType<SyncTestState>("sync-doc-2");
+        services.AddDistributedCrdtReplica(replicaId, TestMeshId);
+
+        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
+        services.AddSingleton(Mock.Of<IDirectMessageSender>());
+
+        // Anti-Entropy peer resolution explicitly maps internal registries natively
+        services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
+        services.AddSingleton(new P2pMeshMetadata(TestMeshId));
+
+        configureExtra?.Invoke(services);
+
+        var provider = services.BuildServiceProvider();
+        lock (serviceProviders)
+        {
+            serviceProviders.Add(provider);
+        }
+
+        return provider;
+    }
+
+    private async Task StartHostedServiceAsync(IHostedService hostedService)
+    {
+        ArgumentNullException.ThrowIfNull(hostedService);
+
+        await hostedService.StartAsync(CancellationToken.None);
+        lock (startedHostedServices)
+        {
+            startedHostedServices.Add(hostedService);
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout, int pollIntervalMilliseconds = 15)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+
+        using var cts = new CancellationTokenSource(timeout);
+        while (!cts.IsCancellationRequested)
+        {
+            if (condition())
+            {
+                return;
+            }
+
+            try
+            {
+                await Task.Delay(pollIntervalMilliseconds, cts.Token);
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                break;
+            }
+        }
+
+        condition().ShouldBeTrue($"Condition was not met within {timeout.TotalMilliseconds}ms.");
     }
 }

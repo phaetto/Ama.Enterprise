@@ -44,6 +44,7 @@ public sealed partial class ShardCatalogTestJsonContext : JsonSerializerContext
 {
 }
 
+[Collection("ProcessWideIsolatedTests")]
 public sealed class ShardCatalogIndexAndHotPathTests
 {
     public sealed class IndexedItemState : IEquatable<IndexedItemState>
@@ -84,6 +85,9 @@ public sealed class ShardCatalogIndexAndHotPathTests
         var extractedWarmup = CompositeDocumentKey.ExtractRawDocumentId(initialFormatted, "indexed-item-type:");
         extractedWarmup.ShouldBe(docId);
 
+        var extractedSingleArgWarmup = CompositeDocumentKey.ExtractRawDocumentId(initialFormatted);
+        extractedSingleArgWarmup.ShouldBe(docId);
+
         var beforeBytes = GC.GetAllocatedBytesForCurrentThread();
         for (int i = 0; i < 10_000; i++)
         {
@@ -119,11 +123,18 @@ public sealed class ShardCatalogIndexAndHotPathTests
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
         services.AddDistributedCrdtCore(options =>
         {
             options.UseDevelopment();
             options.EnableSharding = false;
             options.EnableGracefulShutdown = false;
+            options.WatchAzureWebJobsShutdownFile = false;
+            options.ShutdownPosixSignals = [];
+            options.ThrowOnCrossStripeSynchronousWait = true;
+            options.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            options.EnableStripeWatchdog = false;
+            options.CommandStripeCount = 8;
         });
         services.AddCrdt()
             .AddCrdtAotContext(new ShardCatalogTestCrdtAotContext())
@@ -136,13 +147,16 @@ public sealed class ShardCatalogIndexAndHotPathTests
 
         await using var provider = services.BuildServiceProvider();
         var hostedServices = provider.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            await hs.StartAsync(CancellationToken.None);
-        }
+        var startedHostedServices = new List<IHostedService>(hostedServices.Count);
 
         try
         {
+            foreach (var hs in hostedServices)
+            {
+                await hs.StartAsync(CancellationToken.None);
+                startedHostedServices.Add(hs);
+            }
+
             var scopeManager = provider.GetRequiredService<DistributedCrdtScopeManager>();
             var scope = await scopeManager.GetOrCreateScopeAsync("node-indexed", cancellationToken: CancellationToken.None);
             var orchestrator = scope.Orchestrator;
@@ -228,9 +242,9 @@ public sealed class ShardCatalogIndexAndHotPathTests
         }
         finally
         {
-            for (int i = hostedServices.Count - 1; i >= 0; i--)
+            for (int i = startedHostedServices.Count - 1; i >= 0; i--)
             {
-                await hostedServices[i].StopAsync(CancellationToken.None);
+                await startedHostedServices[i].StopAsync(CancellationToken.None);
             }
         }
     }
@@ -296,7 +310,7 @@ public sealed class ShardCatalogIndexAndHotPathTests
                 return documentId[..8];
             }
 
-            var bucket = Math.Abs(StringComparer.Ordinal.GetHashCode(documentId)) % shardCount;
+            var bucket = (StringComparer.Ordinal.GetHashCode(documentId) & 0x7FFFFFFF) % shardCount;
             return $"shard-{bucket:D2}";
         }
     }
@@ -348,11 +362,18 @@ public sealed class ShardCatalogIndexAndHotPathTests
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
         services.AddDistributedCrdtCore(options =>
         {
             options.UseDevelopment();
             options.EnableSharding = true;
             options.EnableGracefulShutdown = false;
+            options.WatchAzureWebJobsShutdownFile = false;
+            options.ShutdownPosixSignals = [];
+            options.ThrowOnCrossStripeSynchronousWait = true;
+            options.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            options.EnableStripeWatchdog = false;
+            options.CommandStripeCount = 8;
             options.ActiveSyncDebounceMilliseconds = 0;
         });
         services.AddCrdt()

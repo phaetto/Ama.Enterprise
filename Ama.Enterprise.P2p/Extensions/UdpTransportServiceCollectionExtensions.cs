@@ -47,14 +47,17 @@ public static class UdpTransportServiceCollectionExtensions
 
         builder.Services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<UdpTransportOptions>, UdpTransportOptionsValidator>());
 
-        builder.Services.AddKeyedSingleton<PeerEndpoint>(meshId, (sp, key) =>
+        builder.Services.AddKeyedTransient<PeerEndpoint>(meshId, (sp, key) =>
         {
             var options = sp.GetRequiredService<IOptionsMonitor<UdpTransportOptions>>().Get((string)key!);
             var host = string.Equals(options.ListenHost, "+", StringComparison.OrdinalIgnoreCase)
                 ? "localhost"
                 : options.ListenHost;
+            var port = options.ListenPort > 0
+                ? options.ListenPort
+                : (sp.GetKeyedService<UdpTransportListener>(key)?.LocalPort ?? 0);
 
-            return new UdpPeerEndpoint(CrdtStringPool.Shared.GetOrAdd(host), options.ListenPort);
+            return new UdpPeerEndpoint(CrdtStringPool.Shared.GetOrAdd(host), port);
         });
 
         builder.Services.AddKeyedSingleton<ITransport>(meshId, (sp, key) =>
@@ -65,12 +68,16 @@ public static class UdpTransportServiceCollectionExtensions
                 sp.GetService<System.Diagnostics.Metrics.IMeterFactory>(),
                 sp.GetRequiredService<IOptionsMonitor<UdpTransportOptions>>()));
 
-        builder.Services.AddKeyedSingleton<ITransportListener>(meshId, (sp, key) =>
+        builder.Services.AddKeyedSingleton<UdpTransportListener>(meshId, (sp, key) =>
             new UdpTransportListener(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<UdpTransportOptions>>(),
                 sp.GetRequiredKeyedService<IMeshWireEncoder>(key),
-                sp.GetRequiredService<ILogger<UdpTransportListener>>()));
+                sp.GetRequiredService<ILogger<UdpTransportListener>>(),
+                sp.GetService<System.Diagnostics.Metrics.IMeterFactory>()));
+
+        builder.Services.AddKeyedSingleton<ITransportListener>(meshId, (sp, key) =>
+            sp.GetRequiredKeyedService<UdpTransportListener>(key));
 
         return builder;
     }

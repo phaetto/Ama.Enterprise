@@ -45,7 +45,7 @@ public sealed partial class ScopeMemoryOverheadJsonContext : JsonSerializerConte
 {
 }
 
-[Collection("ScopeMemoryOverheadSequential")]
+[Collection("ProcessWideIsolatedTests")]
 public sealed class ScopeMemoryOverheadIntegrationTests
 {
     public sealed class DistributedMemoryTestModel
@@ -73,14 +73,15 @@ public sealed class ScopeMemoryOverheadIntegrationTests
     [IntegrationFact]
     public async Task MeasureDistributedScopeOverhead_AcrossLifecycleAndPipelineStages()
     {
-        using var sp = BuildNode();
+        await using var sp = BuildNode();
         var scopeFactory = sp.GetRequiredService<IDistributedCrdtScopeFactory>();
 
         // Warmup JIT, string pools, and MS.DI callsite expression compilation for every service resolved in all stages.
-        // Note: MS.DI compiles DynamicMethod delegates per top-level GetService(Type) entry point after 2 calls.
-        // We must warmup both the bare CreateScope path and the full DI graph path so background ExpressionResolverBuilder
-        // compilation finishes for every root service before we measure bareUninitializedBytes.
-        for (int i = 0; i < 10; i++)
+        // Note: MS.DI compiles DynamicMethod delegates per top-level GetService(Type) entry point after 2 calls,
+        // and .NET Tier-1 Dynamic PGO / Escape Analysis recompiles methods after ~30 invocations.
+        // We warmup 40+ iterations across both paths so background ExpressionResolverBuilder and Tier-1 PGO compilation
+        // finish for every root service before we measure bareUninitializedBytes.
+        for (int i = 0; i < 40; i++)
         {
             using (var bareWarmupScope = scopeFactory.CreateScope("bench-bare-scope", "HostReplica"))
             {
@@ -101,22 +102,32 @@ public sealed class ScopeMemoryOverheadIntegrationTests
             _ = warmupProvider.GetRequiredService<ICrdtAntiEntropyCoordinator>();
             _ = warmupProvider.GetRequiredService<ICrdtRpcPayloadProcessor>();
             _ = warmupProvider.GetRequiredService<ICrdtStateSyncPayloadProcessor>();
-            await warmupScope.Orchestrator.InitializeAsync(CancellationToken.None);
-            await warmupScope.Orchestrator.CreateDocumentAsync("warmup-doc", "memory-test-doc", CancellationToken.None);
+
+            if (i < 10)
+            {
+                await warmupScope.Orchestrator.InitializeAsync(CancellationToken.None);
+                await warmupScope.Orchestrator.CreateDocumentAsync("warmup-doc", "memory-test-doc", CancellationToken.None);
+            }
         }
 
-        // Wait for background MS.DI ExpressionResolverBuilder compilation to finish
-        await Task.Delay(100);
+        // Wait for background MS.DI ExpressionResolverBuilder and Tier-1 Dynamic PGO JIT compilation to finish
+        await Task.Delay(150);
+
+        for (int i = 0; i < 10; i++)
+        {
+            using var postJitBareScope = scopeFactory.CreateScope("bench-bare-scope", "HostReplica");
+            _ = postJitBareScope.ReplicaId;
+        }
 
         // 1. Bare uninitialized scope (constructor resolves Orchestrator, ClusterTracker, Storage, EvictionService)
-        long bareUninitializedBytes = MeasureAllocatedBytes(() =>
+        long bareUninitializedBytes = await MeasureSyncAllocatedBytesAsync(() =>
         {
             using var scope = scopeFactory.CreateScope("bench-bare-scope", "HostReplica");
             return scope.ReplicaId;
         }, iterations: 25);
 
         // 2. Scope with full DI graph resolved (CommandPipeline, DvvManager, DistributionManager, Coordinators, Processors)
-        long fullDiResolvedBytes = MeasureAllocatedBytes(() =>
+        long fullDiResolvedBytes = await MeasureSyncAllocatedBytesAsync(() =>
         {
             using var scope = scopeFactory.CreateScope("bench-di-scope", "HostReplica");
             var provider = scope.ServiceProvider;
@@ -134,6 +145,17 @@ public sealed class ScopeMemoryOverheadIntegrationTests
             _ = provider.GetRequiredService<ICrdtStateSyncPayloadProcessor>();
             return scope.ReplicaId;
         }, iterations: 25);
+
+        // If background Tier-1 Dynamic PGO Escape Analysis finished recompiling a shared CreateScope frame
+        // under heavy parallel CPU load between Stage 1 and Stage 2, re-sample Stage 1 at the settled Tier-1 codegen level.
+        if (fullDiResolvedBytes < bareUninitializedBytes)
+        {
+            bareUninitializedBytes = await MeasureSyncAllocatedBytesAsync(() =>
+            {
+                using var scope = scopeFactory.CreateScope("bench-bare-scope", "HostReplica");
+                return scope.ReplicaId;
+            }, iterations: 25);
+        }
 
         // 3. Initialized scope (includes system-document-registry CRDT document initialization)
         long initializedScopeBytes = await MeasureAllocatedBytesAsync(async () =>
@@ -168,7 +190,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
     [IntegrationFact]
     public async Task MeasureScopeMemoryFootprint_AcrossDocumentAndOperationScales()
     {
-        using var sp = BuildNode();
+        await using var sp = BuildNode();
         var scopeFactory = sp.GetRequiredService<IDistributedCrdtScopeFactory>();
 
         // Warmup
@@ -260,7 +282,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
             var walDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"crdt-mem-wal-{Guid.NewGuid():N}");
             try
             {
-                using var sp = BuildNode(services =>
+                await using var sp = BuildNode(services =>
                 {
                     services.Configure<DistributedCrdtOptions>(o =>
                     {
@@ -282,7 +304,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
                     await PopulateScopeWithDocumentsAsync(warmup, docCount: 1, initialItems: 2, opsPerDoc: 2);
                 }
 
-                long bareBytes = MeasureAllocatedBytes(() =>
+                long bareBytes = await MeasureSyncAllocatedBytesAsync(() =>
                 {
                     using var scope = scopeFactory.CreateScope("mode-bare", "HostReplica");
                     return scope.Storage;
@@ -321,7 +343,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
     [IntegrationFact]
     public async Task MeasureHighCardinalityDynamicScopes_ScalingAndEvictionMemoryReclamation()
     {
-        using var sp = BuildNode(services =>
+        await using var sp = BuildNode(services =>
         {
             services.AddSingleton<IDistributedCrdtStorage, MemoryCrdtStorage>();
         });
@@ -416,7 +438,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
 
         foreach (var cfg in clusterDimensions)
         {
-            using var sp = BuildNode();
+            await using var sp = BuildNode();
             var scopeFactory = sp.GetRequiredService<IDistributedCrdtScopeFactory>();
             using var scope = scopeFactory.CreateScope($"topo-{cfg.Shards}-{cfg.Peers}", "HostReplica");
             await scope.Orchestrator.InitializeAsync(CancellationToken.None);
@@ -442,7 +464,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
             _ = Ama.CRDT.Services.Pooling.CrdtStringPool.Shared.GetOrAdd("tracker-bench");
             _ = Ama.CRDT.Services.Pooling.CrdtStringPool.Shared.GetOrAdd("HostReplica@tracker-bench");
 
-            long localDvvBytes = MeasureAllocatedBytes(() =>
+            long localDvvBytes = await MeasureSyncAllocatedBytesAsync(() =>
             {
                 var map = new ShardVersionVectorMap();
                 for (int s = 0; s < shardIds.Length; s++)
@@ -461,7 +483,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
             dvvManager.RestoreFullState(localMap);
 
             // Measure ClusterStateTracker allocation when tracking all peers' ShardVersionVectorMaps
-            long clusterTrackerBytes = MeasureAllocatedBytes(() =>
+            long clusterTrackerBytes = await MeasureSyncAllocatedBytesAsync(() =>
             {
                 using var tempScope = scopeFactory.CreateScope("tracker-bench", "HostReplica");
                 var tracker = tempScope.ClusterTracker;
@@ -519,7 +541,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
             .Setup(d => d.GetTargetNodesForShardAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Array.Empty<string>());
 
-        using var sp = BuildNode(services =>
+        await using var sp = BuildNode(services =>
         {
             services.AddSingleton<IShardIdProvider, MultiShardTestProvider>();
             services.AddScoped(_ => mockDistribution.Object);
@@ -575,7 +597,7 @@ public sealed class ScopeMemoryOverheadIntegrationTests
 
         foreach (var mode in modes)
         {
-            using var sp = BuildNode(services =>
+            await using var sp = BuildNode(services =>
             {
                 services.Configure<DistributedCrdtOptions>(o =>
                 {
@@ -682,10 +704,18 @@ public sealed class ScopeMemoryOverheadIntegrationTests
     {
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(options =>
         {
             options.CompactionTtlSeconds = 60;
+            options.EnableGracefulShutdown = false;
+            options.WatchAzureWebJobsShutdownFile = false;
+            options.ShutdownPosixSignals = [];
+            options.ThrowOnCrossStripeSynchronousWait = true;
+            options.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            options.EnableStripeWatchdog = false;
+            options.CommandStripeCount = 8;
         });
 
         services.AddDistributedCrdtReplica("HostReplica");
@@ -825,18 +855,18 @@ public sealed class ScopeMemoryOverheadIntegrationTests
         return arr;
     }
 
-    private static long MeasureAllocatedBytes<T>(Func<T> action, int iterations = 25)
+    private static async Task<long> MeasureSyncAllocatedBytesAsync<T>(Func<T> action, int iterations = 25)
     {
-        for (int w = 0; w < 15; w++)
+        for (int w = 0; w < 35; w++)
         {
-            _ = action(); // Warmup MS.DI DynamicMethod callsite compilation (triggers after 2+ calls)
+            _ = action(); // Warmup MS.DI DynamicMethod callsite compilation and .NET Tier-1 Dynamic PGO (triggers after ~30 calls)
         }
 
         // MS.DI schedules ExpressionResolverBuilder compilation on ThreadPool.QueueUserWorkItem after 2 calls,
         // and tiered JIT / DynamicMethod compilation can take a few consecutive runs to reach steady state.
-        // Wait for 4 consecutive identical allocation measurements before sampling, using exponential backoff
-        // so heavy workloads do not starve background ThreadPool work items.
-        Thread.Sleep(50);
+        // Wait asynchronously for 4 consecutive identical allocation measurements before sampling, using exponential backoff
+        // so heavy workloads do not block or starve background ThreadPool work items.
+        await Task.Delay(50);
         int stableStreak = 0;
         long lastAlloc = -1;
         for (int s = 0; s < 12; s++)
@@ -857,9 +887,11 @@ public sealed class ScopeMemoryOverheadIntegrationTests
             {
                 stableStreak = 0;
                 lastAlloc = a;
-                Thread.Sleep(Math.Min(100, 15 * (s + 1)));
+                await Task.Delay(Math.Min(100, 15 * (s + 1)));
             }
         }
+
+        _ = action();
 
         GC.Collect();
         GC.WaitForPendingFinalizers();
@@ -926,10 +958,10 @@ public sealed class ScopeMemoryOverheadIntegrationTests
     {
         private readonly MemoryCrdtStorage inner;
 
-        public SimulatedExternalCrdtStorage(ICrdtSerializer serializer)
+        public SimulatedExternalCrdtStorage(ICrdtSerializer serializer, System.Diagnostics.Metrics.IMeterFactory? meterFactory = null)
         {
             ArgumentNullException.ThrowIfNull(serializer);
-            this.inner = new MemoryCrdtStorage(serializer);
+            this.inner = new MemoryCrdtStorage(serializer, meterFactory);
         }
 
         public void Append(IComparable documentId, IReadOnlyList<CrdtOperation> operations)

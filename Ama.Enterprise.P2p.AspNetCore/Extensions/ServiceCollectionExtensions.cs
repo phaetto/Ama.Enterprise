@@ -90,6 +90,8 @@ public static class ServiceCollectionExtensions
             builder.Services.Configure(meshId, configureOptions);
         }
 
+        builder.Services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<AspNetCoreTransportOptions>, AspNetCoreTransportOptionsValidator>());
+
         TryAddAspNetCoreSerialization(builder.Services);
 
         builder.Services.AddP2pHttpCore();
@@ -109,10 +111,14 @@ public static class ServiceCollectionExtensions
                 return handler;
             });
 
-        builder.Services.AddKeyedSingleton<PeerEndpoint>(meshId, (sp, key) =>
+        builder.Services.AddKeyedTransient<PeerEndpoint>(meshId, (sp, key) =>
         {
             var options = sp.GetRequiredService<IOptionsMonitor<AspNetCoreTransportOptions>>().Get((string)key!);
-            return new AspNetCorePeerEndpoint(options.AdvertisedHost, options.AdvertisedPort);
+            var port = options.AdvertisedPort > 0
+                ? options.AdvertisedPort
+                : (sp.GetKeyedService<AspNetCoreTransportListener>(key)?.LocalPort ?? 0);
+
+            return new AspNetCorePeerEndpoint(options.AdvertisedHost, port);
         });
 
         builder.Services.AddKeyedSingleton<ITransport>(meshId, (sp, key) =>
@@ -124,13 +130,16 @@ public static class ServiceCollectionExtensions
                 sp.GetRequiredService<ILogger<AspNetCoreTransport>>(),
                 sp.GetService<System.Diagnostics.Metrics.IMeterFactory>()));
 
-        builder.Services.AddKeyedSingleton<ITransportListener>(meshId, (sp, key) =>
+        builder.Services.AddKeyedSingleton<AspNetCoreTransportListener>(meshId, (sp, key) =>
             new AspNetCoreTransportListener(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<AspNetCoreTransportOptions>>(),
                 sp.GetRequiredService<IHttpInboundDispatcher>(),
                 sp.GetRequiredService<ILogger<AspNetCoreTransportListener>>(),
                 sp.GetService<ICertificateLoader>()));
+
+        builder.Services.AddKeyedSingleton<ITransportListener>(meshId, (sp, key) =>
+            sp.GetRequiredKeyedService<AspNetCoreTransportListener>(key));
 
         return builder;
     }

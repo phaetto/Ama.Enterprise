@@ -40,8 +40,11 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
     private readonly ConcurrentDictionary<string, byte> observedJournalShardIds = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, long>> observedMaxShardClocks = new(StringComparer.Ordinal);
     private long estimatedJournalCount;
+    private long totalAppendedCount;
+    private int trimGeneration;
     private int isTrimming;
     private int activeHardTrims;
+    private int isDisposed;
     private CancellationTokenSource? softTrimCts;
 
     /// <summary>
@@ -71,6 +74,11 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         {
             try
             {
+                if (Volatile.Read(ref this.isDisposed) != 0 || Volatile.Read(ref this.trimGeneration) != 0)
+                {
+                    return;
+                }
+
                 var versionVectorManager = this.serviceProvider.GetRequiredService<IShardVersionVectorManager>();
                 long totalCount = 0;
                 
@@ -78,11 +86,28 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
 
                 foreach (var shardId in shardIds)
                 {
+                    if (Volatile.Read(ref this.isDisposed) != 0 || Volatile.Read(ref this.trimGeneration) != 0)
+                    {
+                        return;
+                    }
+
                     this.observedJournalShardIds.TryAdd(shardId, 0);
                     totalCount += await this.storage.GetJournalCountAsync(shardId, CancellationToken.None).ConfigureAwait(false);
                 }
-                
-                Interlocked.Add(ref this.estimatedJournalCount, totalCount);
+
+                if (Volatile.Read(ref this.isDisposed) != 0 || Volatile.Read(ref this.trimGeneration) != 0)
+                {
+                    return;
+                }
+
+                // Subtract operations already appended through this forwarder instance so only pre-existing
+                // persisted journal entries are added and early startup appends are never double-counted.
+                var appendedThroughForwarder = Volatile.Read(ref this.totalAppendedCount);
+                var preExistingCount = totalCount - appendedThroughForwarder;
+                if (preExistingCount > 0)
+                {
+                    Interlocked.Add(ref this.estimatedJournalCount, preExistingCount);
+                }
             }
             catch (Exception ex)
             {
@@ -110,6 +135,11 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         }
 
         this.TrackObservedShardIds(operations);
+        if (operations.Count > 0)
+        {
+            Interlocked.Add(ref this.totalAppendedCount, operations.Count);
+        }
+
         this.storage.Append(documentId, operations);
         this.appendedOperationsCounter.Add(operations.Count, new KeyValuePair<string, object?>("document_id", docIdString));
         
@@ -135,6 +165,11 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
         }
 
         this.TrackObservedShardIds(operations);
+        if (operations.Count > 0)
+        {
+            Interlocked.Add(ref this.totalAppendedCount, operations.Count);
+        }
+
         await this.storage.AppendAsync(documentId, operations, cancellationToken).ConfigureAwait(false);
         this.appendedOperationsCounter.Add(operations.Count, new KeyValuePair<string, object?>("document_id", docIdString));
         
@@ -169,6 +204,7 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
 
     public void Dispose()
     {
+        Interlocked.Exchange(ref this.isDisposed, 1);
         this.meter.Dispose();
         this.CancelSoftTrim();
     }
@@ -430,6 +466,8 @@ internal sealed class StorageJournalForwarder : ICrdtOperationJournal, IDisposab
 
     private async Task ExecuteAggressiveTrimAsync(CancellationToken cancellationToken)
     {
+        Interlocked.Increment(ref this.trimGeneration);
+
         var replicaContext = this.serviceProvider.GetRequiredService<ReplicaContext>();
         var versionVectorManager = this.serviceProvider.GetRequiredService<IShardVersionVectorManager>();
         var orchestrator = this.serviceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();

@@ -44,48 +44,10 @@ public sealed partial class ClusterStateGmvvTestJsonContext : JsonSerializerCont
 {
 }
 
-public sealed class ClusterStatePersistenceIntegrationTests
+public sealed class ClusterStatePersistenceIntegrationTests : IAsyncDisposable
 {
-    private IServiceProvider BuildNode(string replicaId, Action<IServiceCollection>? configureExtra = null)
-    {
-        return BuildNodeWithStorage(replicaId, null, configureExtra);
-    }
-
-    private IServiceProvider BuildNodeWithStorage(string replicaId, IDistributedCrdtStorage? customStorage, Action<IServiceCollection>? configureExtra = null)
-    {
-        var services = new ServiceCollection();
-        services.AddLogging();
-
-        services.AddDistributedCrdtCore(opt =>
-        {
-            opt.CheckpointIntervalSeconds = 1;
-            opt.ActiveSyncEnabled = true;
-        });
-
-        services.AddDistributedCrdtReplica(replicaId);
-
-        services.AddCrdt()
-                .AddCrdtAotContext(new DistributedCrdtSystemAotContext())
-                .AddCrdtJsonTypeInfoResolver(DistributedCrdtSystemJsonContext.Default);
-
-        if (customStorage != null)
-        {
-            services.Replace(ServiceDescriptor.Singleton(customStorage));
-        }
-
-        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
-
-        configureExtra?.Invoke(services);
-
-        return services.BuildServiceProvider();
-    }
-
-#pragma warning disable CS1998 // Async method lacks 'await' operators and will run synchronously
-    private async IAsyncEnumerable<JournaledOperation> EmptyJournalStream()
-    {
-        yield break;
-    }
-#pragma warning restore CS1998 // Async method lacks 'await' operators and will run synchronously
+    private readonly IList<ServiceProvider> serviceProviders = new List<ServiceProvider>();
+    private readonly IList<IHostedService> startedHostedServices = new List<IHostedService>();
 
     [IntegrationFact]
     public void ClusterStateTracker_UpdateAndTombstone_StateTransitions()
@@ -153,7 +115,7 @@ public sealed class ClusterStatePersistenceIntegrationTests
         var sp = BuildNodeWithStorage("Replica1", storageMock.Object);
 
         // Initialize orchestrator natively prior to interacting with documents to avoid null reference exceptions.
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First();
+        var initService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First());
         await initService.StartAsync(CancellationToken.None);
 
         var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
@@ -168,12 +130,19 @@ public sealed class ClusterStatePersistenceIntegrationTests
             context.ShardVersionVectors["shard-B"] = dvvB;
         }
 
-        var checkpointService = sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First();
+        var checkpointService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First());
 
         // Act
         await checkpointService.StartAsync(CancellationToken.None);
-        var capturedMap = await tcs.Task;
-        await checkpointService.StopAsync(CancellationToken.None);
+        ShardVersionVectorMap capturedMap;
+        try
+        {
+            capturedMap = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            await checkpointService.StopAsync(CancellationToken.None);
+        }
 
         // Assert - Ensures persistence naturally isolates multi-shard matrices gracefully
         capturedMap.ShouldNotBeNull();
@@ -232,12 +201,18 @@ public sealed class ClusterStatePersistenceIntegrationTests
         tracker.TombstoneReplica("RemoteReplica1");
         tracker.IsReplicaTombstoned("RemoteReplica1").ShouldBeTrue();
 
-        var maintenanceService = sp.GetServices<IHostedService>().OfType<CrdtMaintenanceService>().First();
+        var maintenanceService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtMaintenanceService>().First());
 
         // Act
         await maintenanceService.StartAsync(CancellationToken.None);
-        await Task.Delay(2500);
-        await maintenanceService.StopAsync(CancellationToken.None);
+        try
+        {
+            await WaitUntilAsync(() => !tracker.IsReplicaTombstoned("RemoteReplica1"), TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            await maintenanceService.StopAsync(CancellationToken.None);
+        }
 
         // Assert
         tracker.IsReplicaTombstoned("RemoteReplica1").ShouldBeFalse();
@@ -262,7 +237,7 @@ public sealed class ClusterStatePersistenceIntegrationTests
         mockStorage.Setup(s => s.GetAllJournaledOperationsAsync(It.IsAny<CancellationToken>()))
                    .Returns(EmptyJournalStream());
 
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First();
+        var initService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First());
 
         // Act
         await initService.StartAsync(CancellationToken.None);
@@ -304,7 +279,7 @@ public sealed class ClusterStatePersistenceIntegrationTests
 
         var sp = BuildNodeWithStorage("Replica1", storageMock.Object);
 
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First();
+        var initService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First());
         await initService.StartAsync(CancellationToken.None);
 
         var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
@@ -316,12 +291,19 @@ public sealed class ClusterStatePersistenceIntegrationTests
         tracker.UpdatePeerState("ReplicaB", "NetworkB", new ShardVersionVectorMap { { "", dvv } });
         tracker.TombstoneReplica("ReplicaC");
 
-        var checkpointService = sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First();
+        var checkpointService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First());
 
         // Act
         await checkpointService.StartAsync(CancellationToken.None);
-        var completedTask = await Task.WhenAny(tcs.Task, Task.Delay(5000));
-        await checkpointService.StopAsync(CancellationToken.None);
+        Task completedTask;
+        try
+        {
+            completedTask = await Task.WhenAny(tcs.Task, Task.Delay(10_000));
+        }
+        finally
+        {
+            await checkpointService.StopAsync(CancellationToken.None);
+        }
 
         // Assert
         completedTask.ShouldBe(tcs.Task, "The background checkpoint service did not invoke SaveClusterStateAsync within the allotted time.");
@@ -364,7 +346,7 @@ public sealed class ClusterStatePersistenceIntegrationTests
                    .ReturnsAsync((ShardVersionVectorMap?)null);
 
         var sp = BuildNodeWithStorage("Replica1", storageMock.Object);
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First();
+        var initService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First());
 
         // Act
         await initService.StartAsync(CancellationToken.None);
@@ -430,16 +412,22 @@ public sealed class ClusterStatePersistenceIntegrationTests
             });
         });
 
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First();
+        var initService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First());
         await initService.StartAsync(CancellationToken.None);
 
-        var checkpointService = sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First();
+        var checkpointService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First());
 
         // Act
         await checkpointService.StartAsync(CancellationToken.None);
-        await Task.WhenAny(tcsFirstWrite.Task, Task.Delay(5000));
-        await Task.Delay(2500); // 2 more cycles naturally
-        await checkpointService.StopAsync(CancellationToken.None);
+        try
+        {
+            await Task.WhenAny(tcsFirstWrite.Task, Task.Delay(10_000));
+            await Task.Delay(2500); // 2 more cycles naturally
+        }
+        finally
+        {
+            await checkpointService.StopAsync(CancellationToken.None);
+        }
 
         // Assert
         saveClusterCount.ShouldBe(1, "The background checkpoint service should have skipped subsequent unchanged cluster state writes.");
@@ -492,33 +480,39 @@ public sealed class ClusterStatePersistenceIntegrationTests
             });
         });
 
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First();
+        var initService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First());
         await initService.StartAsync(CancellationToken.None);
 
-        var checkpointService = sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First();
+        var checkpointService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First());
 
         // Act
         await checkpointService.StartAsync(CancellationToken.None);
-        await Task.WhenAny(tcsFirstWrite.Task, Task.Delay(5000));
-
-        var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
-        var scope = scopeManager.GetOrCreateScope("Replica1");
-        
-        scope.ClusterTracker.TombstoneReplica("ReplicaMutated");
-        
-        var context = scope.ServiceProvider.GetRequiredService<ReplicaContext>();
-        lock (context.ShardVersionVectors)
+        try
         {
-            if (!context.ShardVersionVectors.TryGetValue("", out var dvv))
-            {
-                dvv = new DottedVersionVector();
-                context.ShardVersionVectors[""] = dvv;
-            }
-            dvv.Versions["ReplicaMutated"] = 10;
-        }
+            await Task.WhenAny(tcsFirstWrite.Task, Task.Delay(10_000));
 
-        await Task.WhenAny(tcsSecondWrite.Task, Task.Delay(5000));
-        await checkpointService.StopAsync(CancellationToken.None);
+            var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
+            var scope = scopeManager.GetOrCreateScope("Replica1");
+            
+            scope.ClusterTracker.TombstoneReplica("ReplicaMutated");
+            
+            var context = scope.ServiceProvider.GetRequiredService<ReplicaContext>();
+            lock (context.ShardVersionVectors)
+            {
+                if (!context.ShardVersionVectors.TryGetValue("", out var dvv))
+                {
+                    dvv = new DottedVersionVector();
+                    context.ShardVersionVectors[""] = dvv;
+                }
+                dvv.Versions["ReplicaMutated"] = 10;
+            }
+
+            await Task.WhenAny(tcsSecondWrite.Task, Task.Delay(10_000));
+        }
+        finally
+        {
+            await checkpointService.StopAsync(CancellationToken.None);
+        }
 
         // Assert
         saveClusterCount.ShouldBeGreaterThanOrEqualTo(2, "The mutation should have bypassed the blind write rule triggering a persist.");
@@ -596,32 +590,39 @@ public sealed class ClusterStatePersistenceIntegrationTests
             });
         });
 
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First();
+        var initService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First());
         await initService.StartAsync(CancellationToken.None);
 
-        var checkpointService = sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First();
+        var checkpointService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First());
 
         // Act
         await checkpointService.StartAsync(CancellationToken.None);
-        await Task.WhenAny(tcsFirstWrite.Task, Task.Delay(5000));
-
-        var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
-        var scope = scopeManager.GetOrCreateScope("Replica1");
-        var context = scope.ServiceProvider.GetRequiredService<ReplicaContext>();
-
-        // Mutate ONLY the Dots collection (out-of-order causal dot) without changing Versions
-        lock (context.ShardVersionVectors)
+        Task completedSecond;
+        try
         {
-            if (!context.ShardVersionVectors.TryGetValue("system-document-registry", out var dvv))
-            {
-                dvv = new DottedVersionVector();
-                context.ShardVersionVectors["system-document-registry"] = dvv;
-            }
-            dvv.Add("ReplicaOutOfOrder", 5);
-        }
+            await Task.WhenAny(tcsFirstWrite.Task, Task.Delay(10_000));
 
-        var completedSecond = await Task.WhenAny(tcsSecondWrite.Task, Task.Delay(5000));
-        await checkpointService.StopAsync(CancellationToken.None);
+            var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
+            var scope = scopeManager.GetOrCreateScope("Replica1");
+            var context = scope.ServiceProvider.GetRequiredService<ReplicaContext>();
+
+            // Mutate ONLY the Dots collection (out-of-order causal dot) without changing Versions
+            lock (context.ShardVersionVectors)
+            {
+                if (!context.ShardVersionVectors.TryGetValue("system-document-registry", out var dvv))
+                {
+                    dvv = new DottedVersionVector();
+                    context.ShardVersionVectors["system-document-registry"] = dvv;
+                }
+                dvv.Add("ReplicaOutOfOrder", 5);
+            }
+
+            completedSecond = await Task.WhenAny(tcsSecondWrite.Task, Task.Delay(10_000));
+        }
+        finally
+        {
+            await checkpointService.StopAsync(CancellationToken.None);
+        }
 
         // Assert
         completedSecond.ShouldBe(tcsSecondWrite.Task, "A mutation in DVV Dots should be detected and persisted even when contiguous Versions are unchanged.");
@@ -675,15 +676,22 @@ public sealed class ClusterStatePersistenceIntegrationTests
             });
         });
 
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First();
+        var initService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First());
         await initService.StartAsync(CancellationToken.None);
 
-        var checkpointService = sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First();
+        var checkpointService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First());
 
         // Act
         await checkpointService.StartAsync(CancellationToken.None);
-        var completed = await Task.WhenAny(tcsRecoveredWrite.Task, Task.Delay(5000));
-        await checkpointService.StopAsync(CancellationToken.None);
+        Task completed;
+        try
+        {
+            completed = await Task.WhenAny(tcsRecoveredWrite.Task, Task.Delay(10_000));
+        }
+        finally
+        {
+            await checkpointService.StopAsync(CancellationToken.None);
+        }
 
         // Assert - First cycle threw, cache was not prematurely updated, and second cycle succeeded
         completed.ShouldBe(tcsRecoveredWrite.Task, "Checkpoint service should survive a transient storage exception and retry on the next cycle.");
@@ -734,24 +742,31 @@ public sealed class ClusterStatePersistenceIntegrationTests
             });
         });
 
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First();
+        var initService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First());
         await initService.StartAsync(CancellationToken.None);
 
-        var checkpointService = sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First();
+        var checkpointService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First());
 
         // Act
         await checkpointService.StartAsync(CancellationToken.None);
-        await Task.WhenAny(tcsFirstWrite.Task, Task.Delay(5000));
+        Task completedSecond;
+        try
+        {
+            await Task.WhenAny(tcsFirstWrite.Task, Task.Delay(10_000));
 
-        var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
-        var scope = scopeManager.GetOrCreateScope("Replica1");
-        var versionVectorManager = scope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
+            var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
+            var scope = scopeManager.GetOrCreateScope("Replica1");
+            var versionVectorManager = scope.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
 
-        // Register a brand new empty shard in the map
-        versionVectorManager.EnsureShardRegistered("brand-new-shard");
+            // Register a brand new empty shard in the map
+            versionVectorManager.EnsureShardRegistered("brand-new-shard");
 
-        var completedSecond = await Task.WhenAny(tcsSecondWrite.Task, Task.Delay(5000));
-        await checkpointService.StopAsync(CancellationToken.None);
+            completedSecond = await Task.WhenAny(tcsSecondWrite.Task, Task.Delay(10_000));
+        }
+        finally
+        {
+            await checkpointService.StopAsync(CancellationToken.None);
+        }
 
         // Assert
         completedSecond.ShouldBe(tcsSecondWrite.Task, "Adding a new shard key to ShardVersionVectorMap should trigger a checkpoint save.");
@@ -947,7 +962,7 @@ public sealed class ClusterStatePersistenceIntegrationTests
             });
         });
 
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First();
+        var initService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().First());
         await initService.StartAsync(CancellationToken.None);
 
         var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
@@ -973,34 +988,42 @@ public sealed class ClusterStatePersistenceIntegrationTests
         scope.ClusterTracker.UpdatePeerState("ReplicaC", "NetC", new ShardVersionVectorMap { ["shard-gmvv"] = dvvC });
         scope.ClusterTracker.RemovePeerByNetworkId("NetC");
 
-        var maintenanceService = sp.GetServices<IHostedService>().OfType<CrdtMaintenanceService>().First();
+        var maintenanceService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtMaintenanceService>().First());
 
         // Act 1 - Run maintenance cycle while ReplicaC is offline at v3 and ReplicaB is connected at v7
         await maintenanceService.StartAsync(CancellationToken.None);
-        var completed = await Task.WhenAny(trimmedBoundsTcs.Task, Task.Delay(5000));
-        completed.ShouldBe(trimmedBoundsTcs.Task, "Expected CrdtMaintenanceService to execute a GMVV trim for shard-gmvv.");
+        TaskCompletionSource<IDictionary<string, long>> afterTombstoneTcs;
+        Task completedSecond;
+        try
+        {
+            var completed = await Task.WhenAny(trimmedBoundsTcs.Task, Task.Delay(10_000));
+            completed.ShouldBe(trimmedBoundsTcs.Task, "Expected CrdtMaintenanceService to execute a GMVV trim for shard-gmvv.");
 
-        var firstTrimBounds = await trimmedBoundsTcs.Task;
+            var firstTrimBounds = await trimmedBoundsTcs.Task;
 
-        // Assert 1 - GMVV must be min(10, 7, 3) = 3, NOT 10 (local-only) and NOT 7 (ignoring offline peer)!
-        firstTrimBounds.ShouldContainKeyAndValue("Replica1", 3L);
+            // Assert 1 - GMVV must be min(10, 7, 3) = 3, NOT 10 (local-only) and NOT 7 (ignoring offline peer)!
+            firstTrimBounds.ShouldContainKeyAndValue("Replica1", 3L);
 
-        // Act 2 - Tombstone offline ReplicaC -> next maintenance cycle should advance GMVV to min(10, 7) = 7 (still NOT 10!)
-        var afterTombstoneTcs = new TaskCompletionSource<IDictionary<string, long>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        storageMock.Setup(s => s.TrimAsync("shard-gmvv", It.IsAny<IReadOnlyDictionary<string, long>>(), It.IsAny<CancellationToken>()))
-            .Callback<string, IReadOnlyDictionary<string, long>, CancellationToken>((_, bounds, _) =>
-            {
-                if (bounds.TryGetValue("Replica1", out var v) && v == 7L)
+            // Act 2 - Tombstone offline ReplicaC -> next maintenance cycle should advance GMVV to min(10, 7) = 7 (still NOT 10!)
+            afterTombstoneTcs = new TaskCompletionSource<IDictionary<string, long>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            storageMock.Setup(s => s.TrimAsync("shard-gmvv", It.IsAny<IReadOnlyDictionary<string, long>>(), It.IsAny<CancellationToken>()))
+                .Callback<string, IReadOnlyDictionary<string, long>, CancellationToken>((_, bounds, _) =>
                 {
-                    afterTombstoneTcs.TrySetResult(new Dictionary<string, long>(bounds, StringComparer.Ordinal));
-                }
-            })
-            .Returns(Task.CompletedTask);
+                    if (bounds.TryGetValue("Replica1", out var v) && v == 7L)
+                    {
+                        afterTombstoneTcs.TrySetResult(new Dictionary<string, long>(bounds, StringComparer.Ordinal));
+                    }
+                })
+                .Returns(Task.CompletedTask);
 
-        scope.ClusterTracker.TombstoneReplica("ReplicaC");
+            scope.ClusterTracker.TombstoneReplica("ReplicaC");
 
-        var completedSecond = await Task.WhenAny(afterTombstoneTcs.Task, Task.Delay(5000));
-        await maintenanceService.StopAsync(CancellationToken.None);
+            completedSecond = await Task.WhenAny(afterTombstoneTcs.Task, Task.Delay(10_000));
+        }
+        finally
+        {
+            await maintenanceService.StopAsync(CancellationToken.None);
+        }
 
         // Assert 2 - GMVV advanced cleanly to connected ReplicaB's watermark (7) once offline ReplicaC was tombstoned
         completedSecond.ShouldBe(afterTombstoneTcs.Task);
@@ -1061,6 +1084,7 @@ public sealed class ClusterStatePersistenceIntegrationTests
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(opt =>
         {
@@ -1074,6 +1098,11 @@ public sealed class ClusterStatePersistenceIntegrationTests
             opt.JournalSoftTrimThreshold = 5000;
             opt.JournalHardTrimThreshold = 10000;
             opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
         });
 
         services.AddCrdt()
@@ -1250,6 +1279,129 @@ public sealed class ClusterStatePersistenceIntegrationTests
         finally
         {
             await maintenanceService.StopAsync(CancellationToken.None);
+            await initService.StopAsync(CancellationToken.None);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        for (var i = startedHostedServices.Count - 1; i >= 0; i--)
+        {
+            var hostedService = startedHostedServices[i];
+            try
+            {
+                await hostedService.StopAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
+
+            if (hostedService is IAsyncDisposable asyncDisposableService)
+            {
+                try
+                {
+                    await asyncDisposableService.DisposeAsync();
+                }
+                catch
+                {
+                }
+            }
+            else if (hostedService is IDisposable disposableService)
+            {
+                try
+                {
+                    disposableService.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        startedHostedServices.Clear();
+
+        for (var i = serviceProviders.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                await serviceProviders[i].DisposeAsync();
+            }
+            catch
+            {
+            }
+        }
+
+        serviceProviders.Clear();
+    }
+
+    private ServiceProvider BuildNode(string replicaId, Action<IServiceCollection>? configureExtra = null)
+    {
+        return BuildNodeWithStorage(replicaId, null, configureExtra);
+    }
+
+    private ServiceProvider BuildNodeWithStorage(string replicaId, IDistributedCrdtStorage? customStorage, Action<IServiceCollection>? configureExtra = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddMetrics();
+
+        services.AddDistributedCrdtCore(opt =>
+        {
+            opt.CheckpointIntervalSeconds = 1;
+            opt.ActiveSyncEnabled = true;
+            opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
+        });
+
+        services.AddDistributedCrdtReplica(replicaId);
+
+        services.AddCrdt()
+                .AddCrdtAotContext(new DistributedCrdtSystemAotContext())
+                .AddCrdtJsonTypeInfoResolver(DistributedCrdtSystemJsonContext.Default);
+
+        if (customStorage is not null)
+        {
+            services.Replace(ServiceDescriptor.Singleton(customStorage));
+        }
+
+        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
+
+        configureExtra?.Invoke(services);
+
+        var provider = services.BuildServiceProvider();
+        serviceProviders.Add(provider);
+        return provider;
+    }
+
+    private THostedService TrackHostedService<THostedService>(THostedService hostedService)
+        where THostedService : class, IHostedService
+    {
+        ArgumentNullException.ThrowIfNull(hostedService);
+        startedHostedServices.Add(hostedService);
+        return hostedService;
+    }
+
+#pragma warning disable CS1998 // Async method lacks 'await' operators and will run synchronously
+    private static async IAsyncEnumerable<JournaledOperation> EmptyJournalStream()
+    {
+        yield break;
+    }
+#pragma warning restore CS1998 // Async method lacks 'await' operators and will run synchronously
+
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+
+        using var cts = new CancellationTokenSource(timeout);
+        while (!condition())
+        {
+            await Task.Delay(25, cts.Token);
         }
     }
 }

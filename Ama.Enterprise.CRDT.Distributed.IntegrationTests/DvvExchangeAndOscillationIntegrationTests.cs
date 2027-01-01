@@ -82,14 +82,14 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         public override int GetHashCode() => HashCode.Combine(Id, DataMap.Count);
     }
 
-    private readonly List<TestNode> nodes = new();
+    private readonly IList<TestNode> nodes = new List<TestNode>();
 
     [IntegrationFact]
     public async Task TwoReplicas_DvvExchange_ShouldConvergeMonotonically_WithoutOscillations()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false);
 
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
@@ -176,8 +176,8 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     public async Task TwoReplicas_MultiDocumentShardSnapshotFallback_ShouldNotAdvanceDvvPrematurely_OrOscillate()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false);
 
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
@@ -264,8 +264,8 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     public async Task TwoReplicas_ConcurrentIntentsAndDvvExchanges_ShouldNeverTriggerFalseSnapshots_OrOscillate()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false);
 
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
@@ -298,7 +298,14 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
             {
                 await orchA.DispatchAntiEntropyStateAsync(nodeB.PeerId, CancellationToken.None);
                 await orchB.DispatchAntiEntropyStateAsync(nodeA.PeerId, CancellationToken.None);
-                await Task.Delay(20);
+                try
+                {
+                    await Task.Delay(20, syncLoopCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
             }
         });
 
@@ -370,9 +377,9 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     public async Task ThreeReplicas_TransitiveRingAndMeshDvvExchange_ShouldConvergeMonotonically_WithoutOscillations()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false);
-        var nodeC = BuildNode("ReplicaC", opt => opt.ActiveSyncEnabled = false);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false);
+        var nodeC = await BuildNodeAsync("ReplicaC", opt => opt.ActiveSyncEnabled = false);
 
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
@@ -473,8 +480,8 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     public async Task TwoReplicas_OutOfOrderDotsInDvv_ShouldFillGapCollapseDots_AndNeverOscillate()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false);
 
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
@@ -557,8 +564,8 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     public async Task TwoReplicas_DocumentDeletionWithinSharedShard_ShouldKeepRemainingDocumentsDvvIntact_WithoutOscillations()
     {
         // Arrange - Both alpha-1 and alpha-2 share "shard-alpha" via PrefixShardIdProvider
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false, usePrefixShardProvider: true);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false, usePrefixShardProvider: true);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false, usePrefixShardProvider: true);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false, usePrefixShardProvider: true);
 
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
@@ -641,8 +648,8 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     public async Task TwoReplicas_LateJoinerEmptyNode_ShouldDiscoverRegistryFirst_ThenConvergeDataShards_WithoutOscillations()
     {
         // Arrange - Node A initializes, creates documents, mutates them, and trims one shard before Node B even knows the documents exist
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false, usePrefixShardProvider: true);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false, usePrefixShardProvider: true);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false, usePrefixShardProvider: true);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false, usePrefixShardProvider: true);
 
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
@@ -711,9 +718,9 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     public async Task ThreeReplicas_PeerEvictionAndAmnesiaReboot_ShouldConvergeUnderNewIdentity_WithoutOscillations()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false);
-        var nodeC = BuildNode("ReplicaC", opt => opt.ActiveSyncEnabled = false);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false);
+        var nodeC = await BuildNodeAsync("ReplicaC", opt => opt.ActiveSyncEnabled = false);
 
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
@@ -841,8 +848,8 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     public async Task TwoReplicas_DuplicateAndStalePatchDelivery_ShouldBeIdempotent_AndNeverRegressDvvOrOscillate()
     {
         // Arrange
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false);
 
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
@@ -910,8 +917,8 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     {
         // Arrange - Node A and Node B exchange operations so Node B records ReplicaA's version in its DVV,
         // then Node B trims its journal and Node A suffers amnesia (wipes local state and restarts with same ReplicaA ID).
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false);
 
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
@@ -1014,8 +1021,8 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     {
         // Arrange - Node A is live (NOT at version 0; it is at version 1 for ReplicaA).
         // A misconfigured or stale snapshot arrives claiming ReplicaA is at version 500 and ReplicaB is at version 2.
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false);
 
         var scopeA = nodeA.Sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(nodeA.ReplicaId);
         var orchA = scopeA.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
@@ -1063,13 +1070,15 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     {
         // Arrange - 5 servers with ActiveSync (gossip) enabled, simulating a cluster where Node A creates an item
         // and gossips it to all peers, followed by anti-entropy sync rounds across all servers.
-        var clusterNodes = Enumerable.Range(1, 5)
-            .Select(i => BuildNode($"Replica-{i}", opt =>
+        var clusterNodes = new TestNode[5];
+        for (int i = 0; i < clusterNodes.Length; i++)
+        {
+            clusterNodes[i] = await BuildNodeAsync($"Replica-{i + 1}", opt =>
             {
                 opt.ActiveSyncEnabled = true;
                 opt.ActiveSyncDebounceMilliseconds = 0;
-            }, usePrefixShardProvider: true))
-            .ToArray();
+            }, usePrefixShardProvider: true);
+        }
 
         var orchestrators = new ICrdtDocumentOrchestrator[clusterNodes.Length];
         for (int i = 0; i < clusterNodes.Length; i++)
@@ -1173,15 +1182,17 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         // on peers so that receiving a gossiped operation immediately checkpoints and trims the peer's journal.
         // If a peer's DVV or journal evaluation falsely considers the creator (or another peer) behind,
         // it will send a CrdtSnapshot back and cause an infinite snapshot bounce storm across the 5 servers.
-        var clusterNodes = Enumerable.Range(1, 5)
-            .Select(i => BuildNode($"Replica-{i}", opt =>
+        var clusterNodes = new TestNode[5];
+        for (int i = 0; i < clusterNodes.Length; i++)
+        {
+            clusterNodes[i] = await BuildNodeAsync($"Replica-{i + 1}", opt =>
             {
                 opt.ActiveSyncEnabled = true;
                 opt.ActiveSyncDebounceMilliseconds = 0;
                 opt.JournalHardTrimThreshold = 1;
                 opt.JournalSoftTrimThreshold = 1;
-            }, usePrefixShardProvider: true))
-            .ToArray();
+            }, usePrefixShardProvider: true);
+        }
 
         var orchestrators = new ICrdtDocumentOrchestrator[clusterNodes.Length];
         for (int i = 0; i < clusterNodes.Length; i++)
@@ -1345,7 +1356,7 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         for (int i = 0; i < 6; i++)
         {
             var replicaId = $"Replica-{i + 1}";
-            clusterNodes[i] = BuildNode(replicaId, opt =>
+            clusterNodes[i] = await BuildNodeAsync(replicaId, opt =>
             {
                 opt.EnableSharding = true;
                 opt.ShardReplicationFactor = 2;
@@ -1452,13 +1463,15 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         // 4. Previously, because apply of remote gossip patches bypassed JournalingPatcherDecorator (so Server 2's journal didn't have Replica-1's op),
         //    Server 2's EvaluateJournalCompletionAsync saw 0 journal ops for Replica-1 (1..1), declared SnapshotRequired = true,
         //    and sent a full CrdtSnapshot! In a N-server cluster, every recipient sent snapshots to every other server and saved checkpoints endlessly.
-        var clusterNodes = Enumerable.Range(1, 5)
-            .Select(i => BuildNode($"Replica-{i}", opt =>
+        var clusterNodes = new TestNode[5];
+        for (int i = 0; i < clusterNodes.Length; i++)
+        {
+            clusterNodes[i] = await BuildNodeAsync($"Replica-{i + 1}", opt =>
             {
                 opt.ActiveSyncEnabled = true;
                 opt.ActiveSyncDebounceMilliseconds = 0;
-            }, usePrefixShardProvider: true))
-            .ToArray();
+            }, usePrefixShardProvider: true);
+        }
 
         var orchestrators = new ICrdtDocumentOrchestrator[clusterNodes.Length];
         for (int i = 0; i < clusterNodes.Length; i++)
@@ -1533,9 +1546,9 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     public async Task AllReplicas_ExplicitZeroVersionDvvEntries_ShouldNeverTriggerSnapshotsPatchesOrOscillate()
     {
         // Arrange - 3 nodes where all shard DVVs have explicit { ReplicaA: 0, ReplicaB: 0, ReplicaC: 0 } entries
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false);
-        var nodeC = BuildNode("ReplicaC", opt => opt.ActiveSyncEnabled = false);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false);
+        var nodeC = await BuildNodeAsync("ReplicaC", opt => opt.ActiveSyncEnabled = false);
 
         var allNodes = new[] { nodeA, nodeB, nodeC };
         var orchestrators = new ICrdtDocumentOrchestrator[allNodes.Length];
@@ -1641,9 +1654,9 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         // Node A has explicit { ReplicaA: 0, ReplicaB: 0, ReplicaC: 0 } in both its data shard and registry shard,
         // Node B has an empty DottedVersionVector() (no keys in Versions),
         // Node C sends both topology announcements (IsTopologyAnnouncementOnly: true) and full anti-entropy syncs with { ReplicaA: 0, ReplicaB: 0, ReplicaC: 0 }.
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false);
-        var nodeC = BuildNode("ReplicaC", opt => opt.ActiveSyncEnabled = false);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false);
+        var nodeC = await BuildNodeAsync("ReplicaC", opt => opt.ActiveSyncEnabled = false);
 
         var allNodes = new[] { nodeA, nodeB, nodeC };
         var orchestrators = new ICrdtDocumentOrchestrator[allNodes.Length];
@@ -1715,9 +1728,9 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         // Only ReplicaA performs a mutation (advancing ReplicaA to 1 while ReplicaB: 0 and ReplicaC: 0 remain in the DVV).
         // Even if journals are trimmed afterwards, the presence of ReplicaB: 0 and ReplicaC: 0 must never trick nodes into thinking
         // anyone is behind on ReplicaB or ReplicaC.
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false);
-        var nodeC = BuildNode("ReplicaC", opt => opt.ActiveSyncEnabled = false);
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false);
+        var nodeC = await BuildNodeAsync("ReplicaC", opt => opt.ActiveSyncEnabled = false);
 
         var allNodes = new[] { nodeA, nodeB, nodeC };
         var orchestrators = new ICrdtDocumentOrchestrator[allNodes.Length];
@@ -1838,8 +1851,8 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
             .Callback(() => Interlocked.Increment(ref stateChangedNotifications))
             .Returns(Task.CompletedTask);
 
-        var nodeA = BuildNode("ReplicaA", opt => opt.ActiveSyncEnabled = false);
-        var nodeB = BuildNode("ReplicaB", opt => opt.ActiveSyncEnabled = false, configureExtra: services =>
+        var nodeA = await BuildNodeAsync("ReplicaA", opt => opt.ActiveSyncEnabled = false);
+        var nodeB = await BuildNodeAsync("ReplicaB", opt => opt.ActiveSyncEnabled = false, configureExtra: services =>
         {
             services.AddSingleton(mockStateObserver.Object);
         });
@@ -1912,13 +1925,30 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        foreach (var node in nodes)
+        for (var i = nodes.Count - 1; i >= 0; i--)
         {
-            foreach (var hs in node.HostedServices)
+            var node = nodes[i];
+            for (var j = node.HostedServices.Count - 1; j >= 0; j--)
             {
-                await hs.StopAsync(CancellationToken.None);
+                try
+                {
+                    await node.HostedServices[j].StopAsync(CancellationToken.None);
+                }
+                catch
+                {
+                }
+            }
+
+            try
+            {
+                await node.Sp.DisposeAsync();
+            }
+            catch
+            {
             }
         }
+
+        nodes.Clear();
     }
 
     private sealed class PrefixShardIdProvider : IShardIdProvider
@@ -1967,26 +1997,31 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
     private readonly record struct CapturedMessageDto(PeerId Sender, PeerId Target, string DocumentId, string MessageType);
 
     private readonly record struct TestNode(
-        IServiceProvider Sp,
+        ServiceProvider Sp,
         Mock<IDirectMessageSender> Sender,
         Mock<IP2pAlgorithm> Gossip,
         PeerId PeerId,
         string ReplicaId,
         IReadOnlyList<IHostedService> HostedServices);
 
-    private TestNode BuildNode(
+    private async Task<TestNode> BuildNodeAsync(
         string replicaId,
         Action<DistributedCrdtOptions>? configureOptions = null,
         bool usePrefixShardProvider = false,
         PeerId? explicitPeerId = null,
         Action<IServiceCollection>? configureExtra = null)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
         var senderMock = new Mock<IDirectMessageSender>();
+        senderMock.SetReturnsDefault(Task.CompletedTask);
         var gossipMock = new Mock<IP2pAlgorithm>();
+        gossipMock.SetReturnsDefault(Task.CompletedTask);
         var peerId = explicitPeerId ?? new PeerId(Guid.NewGuid());
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
         services.AddDistributedCrdtCore(opt =>
         {
             opt.ActiveSyncEnabled = false;
@@ -1997,6 +2032,11 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
             opt.MaintenanceIntervalSeconds = 3600;
             opt.PeerEvictionTtlSeconds = 0;
             opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
 
             configureOptions?.Invoke(opt);
         });
@@ -2026,13 +2066,14 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         var sp = services.BuildServiceProvider();
 
         var hostedServices = sp.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            hs.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
-        }
-
         var node = new TestNode(sp, senderMock, gossipMock, peerId, replicaId, hostedServices);
         nodes.Add(node);
+
+        foreach (var hs in hostedServices)
+        {
+            await hs.StartAsync(CancellationToken.None);
+        }
+
         return node;
     }
 
@@ -2149,7 +2190,10 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
         return tracker;
     }
 
-    private static async Task WaitForConvergenceAsync(Func<Task<bool>> condition, TimeSpan timeout)
+    private static Task WaitForConvergenceAsync(Func<Task<bool>> condition, TimeSpan timeout) =>
+        WaitUntilAsync(condition, timeout);
+
+    private static async Task WaitUntilAsync(Func<Task<bool>> condition, TimeSpan timeout)
     {
         ArgumentNullException.ThrowIfNull(condition);
 
@@ -2161,7 +2205,14 @@ public sealed class DvvExchangeAndOscillationIntegrationTests : IAsyncDisposable
                 return;
             }
 
-            await Task.Delay(50);
+            try
+            {
+                await Task.Delay(25, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
         }
 
         (await condition()).ShouldBeTrue("Nodes failed to converge within the allotted timeout.");

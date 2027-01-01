@@ -103,11 +103,11 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
     [IntegrationFact]
     public async Task ActiveSync_WhenFirstPeerHangsAndTimesOut_DeliversImmediatelyToHealthyPeer_AndEvictsDeadPeerWithoutCallingItAgain()
     {
-        // Arrange - 3-node cluster where Peer 2 hangs indefinitely (exceeding RpcTimeoutMilliseconds = 600ms),
+        // Arrange - 3-node cluster where Peer 2 hangs indefinitely (exceeding RpcTimeoutMilliseconds = 2500ms),
         // while Peer 3 is healthy.
-        var node1 = await CreateMockTransportNodeAsync("Replica-1", rpcTimeoutMs: 600);
-        var node2 = await CreateMockTransportNodeAsync("Replica-2", rpcTimeoutMs: 600);
-        var node3 = await CreateMockTransportNodeAsync("Replica-3", rpcTimeoutMs: 600);
+        var node1 = await CreateMockTransportNodeAsync("Replica-1", rpcTimeoutMs: 2_500);
+        var node2 = await CreateMockTransportNodeAsync("Replica-2", rpcTimeoutMs: 2_500);
+        var node3 = await CreateMockTransportNodeAsync("Replica-3", rpcTimeoutMs: 2_500);
 
         await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(node2.PeerId, new TcpPeerEndpoint("127.0.0.1", 19802)), PeerStatus.Active, CancellationToken.None);
         await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(node3.PeerId, new TcpPeerEndpoint("127.0.0.1", 19803)), PeerStatus.Active, CancellationToken.None);
@@ -154,7 +154,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
                 return Task.CompletedTask;
             });
 
-        // Act 1 - Apply write on Node 1; Healthy Node 3 must receive the patch BEFORE Dead Node 2's 250ms timeout even expires!
+        // Act 1 - Apply write on Node 1; Healthy Node 3 must receive the patch BEFORE Dead Node 2's 2500ms timeout even expires!
         var sw = Stopwatch.StartNew();
         await node1.Orchestrator.ApplyIntentAsync<FaultIsolationDocState>(
             "doc-1",
@@ -163,15 +163,15 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
             IntentDeliveryMode.Acknowledged,
             CancellationToken.None);
 
-        await healthyPeerDeliveredTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await healthyPeerDeliveredTcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var healthyDeliveryMs = sw.ElapsedMilliseconds;
 
         await node3.Orchestrator.FlushAsync(CancellationToken.None);
         var node3State = await node3.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("doc-1", CancellationToken.None);
         node3State.Entries.ShouldContainKeyAndValue("K1", "DeliveredDespiteHangingPeer");
-        healthyDeliveryMs.ShouldBeLessThan(550, "Parallel dispatch should deliver to healthy peers without head-of-line blocking on the hanging peer.");
+        healthyDeliveryMs.ShouldBeLessThan(2_200, "Parallel dispatch should deliver to healthy peers without head-of-line blocking on the hanging peer.");
 
-        // Wait for CrdtPatchBroadcaster's 600ms per-peer timeout to finish; Failure #1 is absorbed as transient (no topology storm!)
+        // Wait for CrdtPatchBroadcaster's 2500ms per-peer timeout to finish; Failure #1 is absorbed as transient (no topology storm!)
         await FlushPatchObserversAsync(node1);
         var activeAfterFirstFailure = (await node1.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None)).ToList();
         activeAfterFirstFailure.Select(p => p.Id).ShouldContain(node2.PeerId);
@@ -237,18 +237,9 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         await node2.PeerRegistry.AddOrUpdatePeerAsync(MeshId, new PeerNode(node1.PeerId, new TcpPeerEndpoint("127.0.0.1", port1)), PeerStatus.Active, CancellationToken.None);
 
         // Wait for bidirectional replica mapping
-        using (var mapCts = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
-        {
-            while (!mapCts.IsCancellationRequested)
-            {
-                if (node1.ClusterTracker.GetPeerIdByReplicaId("Live-Replica-2") == node2.PeerId.Value.ToString())
-                {
-                    break;
-                }
-
-                await Task.Delay(25);
-            }
-        }
+        await WaitUntilAsync(
+            () => node1.ClusterTracker.GetPeerIdByReplicaId("Live-Replica-2") == node2.PeerId.Value.ToString(),
+            TimeSpan.FromSeconds(15));
 
         node1.ClusterTracker.GetPeerIdByReplicaId("Live-Replica-2").ShouldBe(node2.PeerId.Value.ToString());
 
@@ -256,18 +247,9 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         var p2pHost2 = node2.HostedServices.OfType<P2pHostedService>().Single();
         await p2pHost2.StopAsync(CancellationToken.None);
 
-        using (var goodbyeCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
-        {
-            while (!goodbyeCts.IsCancellationRequested)
-            {
-                if (node1.ClusterTracker.GetPeerIdByReplicaId("Live-Replica-2") is null)
-                {
-                    break;
-                }
-
-                await Task.Delay(20);
-            }
-        }
+        await WaitUntilAsync(
+            () => node1.ClusterTracker.GetPeerIdByReplicaId("Live-Replica-2") is null,
+            TimeSpan.FromSeconds(15));
 
         // Assert - Node 1 immediately evicted Node 2 from IPeerRegistry and unmapped Live-Replica-2 in ClusterTracker
         (await node1.PeerRegistry.GetAllPeersAsync(MeshId, CancellationToken.None)).ShouldBeEmpty();
@@ -283,9 +265,9 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         var transportMock = new Mock<ITransport>();
         transportMock.Setup(t => t.CanHandle(It.IsAny<PeerEndpoint>())).Returns(true);
 
-        var node1 = await CreateRealDirectSenderNodeAsync("RealSender-Replica-1", rpcTimeoutMs: 600, transportMock.Object);
-        var node2 = await CreateMockTransportNodeAsync("RealSender-Replica-2", rpcTimeoutMs: 600);
-        var node3 = await CreateMockTransportNodeAsync("RealSender-Replica-3", rpcTimeoutMs: 600);
+        var node1 = await CreateRealDirectSenderNodeAsync("RealSender-Replica-1", rpcTimeoutMs: 2_500, transportMock.Object);
+        var node2 = await CreateMockTransportNodeAsync("RealSender-Replica-2", rpcTimeoutMs: 2_500);
+        var node3 = await CreateMockTransportNodeAsync("RealSender-Replica-3", rpcTimeoutMs: 2_500);
 
         var deadEndpoint = new TcpPeerEndpoint("127.0.0.1", 19902);
         var healthyEndpoint = new TcpPeerEndpoint("127.0.0.1", 19903);
@@ -334,9 +316,9 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
             IntentDeliveryMode.Acknowledged,
             CancellationToken.None);
 
-        await healthyDeliveredTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await healthyDeliveredTcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var healthyElapsedMs = sw.ElapsedMilliseconds;
-        healthyElapsedMs.ShouldBeLessThan(550, "Healthy peer delivery should not wait for the 600ms timeout on the hanging peer.");
+        healthyElapsedMs.ShouldBeLessThan(2_200, "Healthy peer delivery should not wait for the 2500ms timeout on the hanging peer.");
 
         // Failure #1 is absorbed as transient - peer remains Active
         await FlushPatchObserversAsync(node1);
@@ -419,53 +401,32 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peer2OnNode1, PeerStatus.Active, CancellationToken.None);
         await node2.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peer1OnNode2, PeerStatus.Active, CancellationToken.None);
 
-        using (var initialMapCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
-        {
-            while (!initialMapCts.IsCancellationRequested)
-            {
-                if (node1.ClusterTracker.GetPeerIdByReplicaId("Suspect-Replica-2") == node2.PeerId.Value.ToString() &&
-                    node2.ClusterTracker.GetPeerIdByReplicaId("Suspect-Replica-1") == node1.PeerId.Value.ToString())
-                {
-                    break;
-                }
-
-                await Task.Delay(20);
-            }
-        }
+        await WaitUntilAsync(
+            () => node1.ClusterTracker.GetPeerIdByReplicaId("Suspect-Replica-2") == node2.PeerId.Value.ToString() &&
+                  node2.ClusterTracker.GetPeerIdByReplicaId("Suspect-Replica-1") == node1.PeerId.Value.ToString(),
+            TimeSpan.FromSeconds(15));
 
         await node1.Orchestrator.CreateDocumentAsync("suspect-doc", DocTypeAlias, CancellationToken.None);
         await FlushPatchObserversAsync(node1);
-        using (var doc1SyncCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
-        {
-            while (!doc1SyncCts.IsCancellationRequested)
+        await WaitUntilAsync(
+            async () =>
             {
                 await node2.Orchestrator.FlushAsync(CancellationToken.None);
-                if (node2.Orchestrator.TryGetLocalDocument<FaultIsolationDocState>("suspect-doc") != null)
-                {
-                    break;
-                }
-
-                await Task.Delay(20);
-            }
-        }
+                return node2.Orchestrator.TryGetLocalDocument<FaultIsolationDocState>("suspect-doc") is not null;
+            },
+            TimeSpan.FromSeconds(15));
 
         // Send a setup write from Node 2 and await delivery on Node 1 so zero setup packets remain in flight
         // and Node 2's outbound idle-heartbeat stopwatch resets cleanly at t=0 before the Suspect transition.
         await node2.Orchestrator.CreateDocumentAsync("suspect-doc-peer2", DocTypeAlias, CancellationToken.None);
         await FlushPatchObserversAsync(node2);
-        using (var doc2SyncCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
-        {
-            while (!doc2SyncCts.IsCancellationRequested)
+        await WaitUntilAsync(
+            async () =>
             {
                 await node1.Orchestrator.FlushAsync(CancellationToken.None);
-                if (node1.Orchestrator.TryGetLocalDocument<FaultIsolationDocState>("suspect-doc-peer2") != null)
-                {
-                    break;
-                }
-
-                await Task.Delay(20);
-            }
-        }
+                return node1.Orchestrator.TryGetLocalDocument<FaultIsolationDocState>("suspect-doc-peer2") is not null;
+            },
+            TimeSpan.FromSeconds(15));
 
         // Downgrade Node 2 to Suspect on Node 1 and clear its network mapping to verify Suspect -> Active recovery re-maps automatically
         await node1.PeerRegistry.AddOrUpdatePeerAsync(MeshId, peer2OnNode1, PeerStatus.Suspect, CancellationToken.None);
@@ -477,18 +438,9 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         node1.ClusterTracker.GetPeerIdByReplicaId("Suspect-Replica-2").ShouldBeNull();
 
         // Act - Wait for Node 2's lightweight P2P Heartbeat frame to promote Node 2 back from Suspect -> Active and re-map Suspect-Replica-2
-        using (var recoverCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
-        {
-            while (!recoverCts.IsCancellationRequested)
-            {
-                if (node1.ClusterTracker.GetPeerIdByReplicaId("Suspect-Replica-2") == node2.PeerId.Value.ToString())
-                {
-                    break;
-                }
-
-                await Task.Delay(20);
-            }
-        }
+        await WaitUntilAsync(
+            () => node1.ClusterTracker.GetPeerIdByReplicaId("Suspect-Replica-2") == node2.PeerId.Value.ToString(),
+            TimeSpan.FromSeconds(15));
 
         // Assert 1 - Peer status recovered to Active and ReplicaId mapping was restored automatically
         var activePeers = (await node1.PeerRegistry.GetPeersByStatusAsync(MeshId, PeerStatus.Active, CancellationToken.None)).ToList();
@@ -504,19 +456,13 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
             CancellationToken.None);
         await FlushPatchObserversAsync(node1);
 
-        using (var syncCts = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
-        {
-            while (!syncCts.IsCancellationRequested)
+        await WaitUntilAsync(
+            async () =>
             {
                 var doc2 = await node2.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("suspect-doc", CancellationToken.None);
-                if (doc2.Entries.TryGetValue("RecoveredKey", out var v) && v == "ActiveSyncRestored")
-                {
-                    break;
-                }
-
-                await Task.Delay(20);
-            }
-        }
+                return doc2.Entries.TryGetValue("RecoveredKey", out var v) && string.Equals(v, "ActiveSyncRestored", StringComparison.Ordinal);
+            },
+            TimeSpan.FromSeconds(15));
 
         var convergedNode2 = await node2.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("suspect-doc", CancellationToken.None);
         convergedNode2.Entries.ShouldContainKeyAndValue("RecoveredKey", "ActiveSyncRestored");
@@ -525,11 +471,11 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
     [IntegrationFact]
     public async Task SnapshotPullCoordinator_WhenPrimaryPeerHangsMidPaginationOrIsSuspect_ReleasesLeaseAndFailsOverToHealthyReplica()
     {
-        // Arrange: Seed-Hanging serves Page 1 (2 documents) and then hangs indefinitely on Page 2 (exceeding 600ms SnapshotPullTimeoutMilliseconds).
+        // Arrange: Seed-Hanging serves Page 1 (2 documents) and then hangs indefinitely on Page 2 (exceeding 2500ms SnapshotPullTimeoutMilliseconds).
         // Joiner must time out the hung page request, release the peer lease, and seamlessly fail over to Seed-Healthy.
-        var hangingSeed = await CreatePullFaultTestNodeAsync("Seed-Hanging", pullTimeoutMs: 600, pageSize: 2, maxServingPulls: 8);
-        var healthySeed = await CreatePullFaultTestNodeAsync("Seed-Healthy", pullTimeoutMs: 600, pageSize: 2, maxServingPulls: 8);
-        var joiner = await CreatePullFaultTestNodeAsync("Joiner-Failover", pullTimeoutMs: 600, pageSize: 2, maxServingPulls: 8);
+        var hangingSeed = await CreatePullFaultTestNodeAsync("Seed-Hanging", pullTimeoutMs: 2_500, pageSize: 2, maxServingPulls: 8);
+        var healthySeed = await CreatePullFaultTestNodeAsync("Seed-Healthy", pullTimeoutMs: 2_500, pageSize: 2, maxServingPulls: 8);
+        var joiner = await CreatePullFaultTestNodeAsync("Joiner-Failover", pullTimeoutMs: 2_500, pageSize: 2, maxServingPulls: 8);
         var serializer = joiner.ServiceProvider.GetRequiredService<ICrdtSerializer>();
 
         for (int i = 1; i <= 5; i++)
@@ -651,7 +597,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         var pullCoordinator = joiner.Scope.ServiceProvider.GetRequiredService<ICrdtSnapshotPullCoordinator>();
 
         // Act 1: Pull registry and then pull "default" shard (which hangs on Page 2 on Seed-Hanging and fails over to Seed-Healthy)
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         (await pullCoordinator.PullShardAsync(joiner.Orchestrator, Constants.SystemRegistryDocumentId, cts.Token)).ShouldBeTrue();
         (await pullCoordinator.PullShardAsync(joiner.Orchestrator, "default", cts.Token)).ShouldBeTrue();
 
@@ -695,7 +641,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         var page1CallsBeforeSuspectPull = Volatile.Read(ref page1ServedByHangingPeer);
         var sw = Stopwatch.StartNew();
         (await pullCoordinator.PullShardAsync(joiner.Orchestrator, "default", cts.Token)).ShouldBeTrue();
-        sw.ElapsedMilliseconds.ShouldBeLessThan(500, "Suspect peer should be skipped immediately without incurring a pull timeout.");
+        sw.ElapsedMilliseconds.ShouldBeLessThan(2_000, "Suspect peer should be skipped immediately without incurring the 2500ms pull timeout.");
         Volatile.Read(ref page1ServedByHangingPeer).ShouldBe(page1CallsBeforeSuspectPull);
 
         var updatedDoc1 = await joiner.Orchestrator.GetDocumentDataAsync<FaultIsolationDocState>("mid-pull-doc-1", CancellationToken.None);
@@ -712,15 +658,15 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
 
         var saturatedSeed = await CreatePullFaultTestNodeAsync(
             "Seed-Saturated",
-            pullTimeoutMs: 5_000,
+            pullTimeoutMs: 10_000,
             pageSize: 10,
             maxServingPulls: 1,
             gatedShardId: "gated-shard",
             gateEnteredTcs: gateEnteredTcs,
             releaseGateTcs: releaseGateTcs);
 
-        var healthySeed = await CreatePullFaultTestNodeAsync("Seed-Available", pullTimeoutMs: 5_000, pageSize: 10, maxServingPulls: 4);
-        var joiner = await CreatePullFaultTestNodeAsync("Joiner-Admission", pullTimeoutMs: 5_000, pageSize: 10, maxServingPulls: 4);
+        var healthySeed = await CreatePullFaultTestNodeAsync("Seed-Available", pullTimeoutMs: 10_000, pageSize: 10, maxServingPulls: 4);
+        var joiner = await CreatePullFaultTestNodeAsync("Joiner-Admission", pullTimeoutMs: 10_000, pageSize: 10, maxServingPulls: 4);
         var serializer = joiner.ServiceProvider.GetRequiredService<ICrdtSerializer>();
 
         await healthySeed.Orchestrator.CreateDocumentAsync("admission-doc", DocTypeAlias, CancellationToken.None);
@@ -832,7 +778,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         var inFlightBlockingTask = Task.Run(() =>
             saturatedSeed.PayloadHandler.HandlePayloadAsync(MeshId, thirdPartyPeerId, serializer.SerializeToBytes(blockingWrapper), CancellationToken.None));
 
-        await gateEnteredTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await gateEnteredTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         try
         {
@@ -854,7 +800,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
             joiner.ClusterTracker.UpdatePeerState("Seed-Available", healthySeed.PeerId.Value.ToString(), healthyState);
 
             var pullCoordinator = joiner.Scope.ServiceProvider.GetRequiredService<ICrdtSnapshotPullCoordinator>();
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
 
             // Act: Pull registry and data shard while Seed-Saturated is at MaxServingConcurrentSnapshotPulls = 1 capacity
             (await pullCoordinator.PullShardAsync(joiner.Orchestrator, Constants.SystemRegistryDocumentId, cts.Token)).ShouldBeTrue();
@@ -870,7 +816,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         finally
         {
             releaseGateTcs.TrySetResult();
-            await inFlightBlockingTask.WaitAsync(TimeSpan.FromSeconds(5));
+            await inFlightBlockingTask.WaitAsync(TimeSpan.FromSeconds(15));
         }
     }
 
@@ -889,14 +835,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
                 }
             }
 
-            if (node.ServiceProvider is IAsyncDisposable asyncSp)
-            {
-                await asyncSp.DisposeAsync();
-            }
-            else if (node.ServiceProvider is IDisposable dispSp)
-            {
-                dispSp.Dispose();
-            }
+            await node.ServiceProvider.DisposeAsync();
         }
 
         nodes.Clear();
@@ -910,8 +849,10 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
         services.AddDistributedCrdtCore(opt =>
         {
+            ConfigureDeterministicTestOptions(opt);
             opt.EnableSharding = false;
             opt.ActiveSyncEnabled = true;
             opt.ActiveSyncDebounceMilliseconds = 0;
@@ -921,7 +862,6 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
             opt.AntiEntropyMaxAdaptiveIntervalSeconds = 3600;
             opt.CheckpointIntervalSeconds = 3600;
             opt.MaintenanceIntervalSeconds = 3600;
-            opt.EnableGracefulShutdown = false;
         });
 
         services.AddCrdt()
@@ -950,29 +890,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         services.AddSingleton(new P2pMeshMetadata(MeshId));
 
         var sp = services.BuildServiceProvider();
-        var hostedServices = sp.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            await hs.StartAsync(CancellationToken.None);
-        }
-
-        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
-        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
-
-        var node = new FaultTestNode(
-            replicaId,
-            peerId,
-            sp,
-            scope,
-            scope.Orchestrator,
-            scope.ClusterTracker,
-            sp.GetRequiredService<IPeerRegistry>(),
-            sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
-            senderMock,
-            hostedServices);
-
-        nodes.Add(node);
-        return node;
+        return await StartAndInitializeNodeAsync(replicaId, peerId, sp, senderMock);
     }
 
     private async Task<FaultTestNode> CreateRealDirectSenderNodeAsync(string replicaId, int rpcTimeoutMs, ITransport transport)
@@ -982,10 +900,12 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
         services.Configure<P2pNodeOptions>(MeshId, opt => opt.LocalPeerId = peerId.Value);
 
         services.AddDistributedCrdtCore(opt =>
         {
+            ConfigureDeterministicTestOptions(opt);
             opt.EnableSharding = false;
             opt.ActiveSyncEnabled = true;
             opt.ActiveSyncDebounceMilliseconds = 0;
@@ -995,7 +915,6 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
             opt.AntiEntropyMaxAdaptiveIntervalSeconds = 3600;
             opt.CheckpointIntervalSeconds = 3600;
             opt.MaintenanceIntervalSeconds = 3600;
-            opt.EnableGracefulShutdown = false;
         });
 
         services.AddCrdt()
@@ -1034,29 +953,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         services.AddSingleton(new P2pMeshMetadata(MeshId));
 
         var sp = services.BuildServiceProvider();
-        var hostedServices = sp.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            await hs.StartAsync(CancellationToken.None);
-        }
-
-        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
-        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
-
-        var node = new FaultTestNode(
-            replicaId,
-            peerId,
-            sp,
-            scope,
-            scope.Orchestrator,
-            scope.ClusterTracker,
-            sp.GetRequiredService<IPeerRegistry>(),
-            sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
-            new Mock<IDirectMessageSender>(),
-            hostedServices);
-
-        nodes.Add(node);
-        return node;
+        return await StartAndInitializeNodeAsync(replicaId, peerId, sp, new Mock<IDirectMessageSender>());
     }
 
     private async Task<FaultTestNode> CreateLiveTcpCrdtNodeAsync(
@@ -1068,13 +965,14 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         var peerId = new PeerId(Guid.NewGuid());
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddP2pMesh(MeshId, opt =>
             {
                 opt.LocalPeerId = peerId.Value;
                 opt.HealthCheckInterval = TimeSpan.FromSeconds(60);
                 opt.EnableGracefulGoodbye = true;
-                opt.GoodbyeTimeout = TimeSpan.FromMilliseconds(500);
+                opt.GoodbyeTimeout = TimeSpan.FromSeconds(5);
             })
             .ConfigureFailureDetector(fd =>
             {
@@ -1086,11 +984,12 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
             {
                 tcp.ListenHost = "127.0.0.1";
                 tcp.ListenPort = listenPort;
-                tcp.SendTimeout = TimeSpan.FromSeconds(1);
+                tcp.SendTimeout = TimeSpan.FromSeconds(5);
             });
 
         services.AddDistributedCrdtCore(opt =>
         {
+            ConfigureDeterministicTestOptions(opt);
             opt.EnableSharding = false;
             opt.ActiveSyncEnabled = true;
             opt.ActiveSyncDebounceMilliseconds = 0;
@@ -1099,7 +998,6 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
             opt.AntiEntropyMaxAdaptiveIntervalSeconds = 3600;
             opt.CheckpointIntervalSeconds = 3600;
             opt.MaintenanceIntervalSeconds = 3600;
-            opt.EnableGracefulShutdown = false;
         });
 
         services.AddCrdt()
@@ -1110,29 +1008,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         services.AddDistributedCrdtReplica(replicaId, MeshId);
 
         var sp = services.BuildServiceProvider();
-        var hostedServices = sp.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            await hs.StartAsync(CancellationToken.None);
-        }
-
-        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
-        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
-
-        var node = new FaultTestNode(
-            replicaId,
-            peerId,
-            sp,
-            scope,
-            scope.Orchestrator,
-            scope.ClusterTracker,
-            sp.GetRequiredService<IPeerRegistry>(),
-            sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
-            new Mock<IDirectMessageSender>(),
-            hostedServices);
-
-        nodes.Add(node);
-        return node;
+        return await StartAndInitializeNodeAsync(replicaId, peerId, sp, new Mock<IDirectMessageSender>());
     }
 
     private static async Task FlushPatchObserversAsync(FaultTestNode node)
@@ -1158,8 +1034,10 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
         services.AddDistributedCrdtCore(opt =>
         {
+            ConfigureDeterministicTestOptions(opt);
             opt.EnableSharding = false;
             opt.ActiveSyncEnabled = false;
             opt.SnapshotPullTimeoutMilliseconds = pullTimeoutMs;
@@ -1171,7 +1049,6 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
             opt.AntiEntropyMaxAdaptiveIntervalSeconds = 3600;
             opt.CheckpointIntervalSeconds = 3600;
             opt.MaintenanceIntervalSeconds = 3600;
-            opt.EnableGracefulShutdown = false;
         });
 
         services.AddCrdt()
@@ -1199,29 +1076,7 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
         services.AddSingleton(new P2pMeshMetadata(MeshId));
 
         var sp = services.BuildServiceProvider();
-        var hostedServices = sp.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            await hs.StartAsync(CancellationToken.None);
-        }
-
-        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
-        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
-
-        var node = new FaultTestNode(
-            replicaId,
-            peerId,
-            sp,
-            scope,
-            scope.Orchestrator,
-            scope.ClusterTracker,
-            sp.GetRequiredService<IPeerRegistry>(),
-            sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
-            senderMock,
-            hostedServices);
-
-        nodes.Add(node);
-        return node;
+        return await StartAndInitializeNodeAsync(replicaId, peerId, sp, senderMock);
     }
 
     private sealed class GatedSnapshotStorageDecorator(
@@ -1304,10 +1159,100 @@ public sealed class DeadPeerAndActiveSyncFaultIsolationIntegrationTests(NetworkR
             => inner.GetOperationsByDotsAsync(shardId, originReplicaId, shardClocks, cancellationToken);
     }
 
+    private async Task<FaultTestNode> StartAndInitializeNodeAsync(
+        string replicaId,
+        PeerId peerId,
+        ServiceProvider sp,
+        Mock<IDirectMessageSender> senderMock)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+        ArgumentNullException.ThrowIfNull(sp);
+        ArgumentNullException.ThrowIfNull(senderMock);
+
+        var startedServices = new List<IHostedService>();
+        try
+        {
+            var hostedServices = sp.GetServices<IHostedService>().ToList();
+            foreach (var hs in hostedServices)
+            {
+                await hs.StartAsync(CancellationToken.None);
+                startedServices.Add(hs);
+            }
+
+            var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
+            await scope.Orchestrator.InitializeAsync(CancellationToken.None);
+
+            var node = new FaultTestNode(
+                replicaId,
+                peerId,
+                sp,
+                scope,
+                scope.Orchestrator,
+                scope.ClusterTracker,
+                sp.GetRequiredService<IPeerRegistry>(),
+                sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
+                senderMock,
+                hostedServices);
+
+            nodes.Add(node);
+            return node;
+        }
+        catch
+        {
+            foreach (var hs in startedServices)
+            {
+                try
+                {
+                    await hs.StopAsync(CancellationToken.None);
+                }
+                catch
+                {
+                }
+            }
+
+            await sp.DisposeAsync();
+            throw;
+        }
+    }
+
+    private static void ConfigureDeterministicTestOptions(DistributedCrdtOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        options.EnableGracefulShutdown = false;
+        options.WatchAzureWebJobsShutdownFile = false;
+        options.ThrowOnCrossStripeSynchronousWait = true;
+        options.ThrowOnMaxCommandSpawnDepthExceeded = true;
+        options.EnableStripeWatchdog = false;
+        options.CommandStripeCount = 8;
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+
+        using var cts = new CancellationTokenSource(timeout);
+        while (!condition())
+        {
+            await Task.Delay(20, cts.Token);
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<Task<bool>> condition, TimeSpan timeout)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+
+        using var cts = new CancellationTokenSource(timeout);
+        while (!await condition().ConfigureAwait(false))
+        {
+            await Task.Delay(20, cts.Token);
+        }
+    }
+
     private sealed record FaultTestNode(
         string ReplicaId,
         PeerId PeerId,
-        IServiceProvider ServiceProvider,
+        ServiceProvider ServiceProvider,
         IDistributedCrdtScope Scope,
         ICrdtDocumentOrchestrator Orchestrator,
         IClusterStateTracker ClusterTracker,

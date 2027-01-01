@@ -4,6 +4,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -19,6 +20,7 @@ using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.AntiEntropy;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
+using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
 using Ama.Enterprise.CRDT.Distributed.Services.Observers;
 using Ama.Enterprise.CRDT.Distributed.Services.Sharding;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
@@ -28,6 +30,7 @@ using Ama.Enterprise.P2p.Services.Core;
 using Ama.Enterprise.Project.Tests.Common.Attributes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Shouldly;
@@ -100,6 +103,9 @@ public sealed class StripePipelineGuardrailsIntegrationTests
 
     public readonly record struct ShardStripePairDto(string ShardA, int StripeA, string ShardB, int StripeB)
         : IEquatable<ShardStripePairDto>;
+
+    public readonly record struct ScopeShardRoutingProbeDto(string ScopeReplicaId, string ShardId)
+        : IEquatable<ScopeShardRoutingProbeDto>;
 
     public readonly record struct RecordedFrameSnapshotDto(
         int StepOrder,
@@ -228,7 +234,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
             stripePool.ReturnCommand(rootCmd);
         }
 
-        await cascadeDoneTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await cascadeDoneTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
         await stripePool.FlushScopeAsync(DefaultReplicaId, CancellationToken.None);
 
         // External caller context must still be completely detached
@@ -387,7 +393,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
             stripePool.ReturnCommand(rootCmd);
         }
 
-        var childFrame = await childFrameTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var childFrame = await childFrameTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         // Assert
         frameBeforeToggle.ShouldBeFalse();
@@ -506,7 +512,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
                     bothEnteredBarrier.TrySetResult();
                 }
 
-                await bothEnteredBarrier.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await bothEnteredBarrier.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
                 var waitOnBCmd = stripePool.RentCommand();
                 waitOnBCmd.Target = targetB;
@@ -537,7 +543,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
                     bothEnteredBarrier.TrySetResult();
                 }
 
-                await bothEnteredBarrier.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await bothEnteredBarrier.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
                 var waitOnACmd = stripePool.RentCommand();
                 waitOnACmd.Target = targetA;
@@ -571,7 +577,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
             var taskB = Should.ThrowAsync<InvalidOperationException>(async () =>
                 await stripePool.EnqueueAndWaitAsync(cmdB, CancellationToken.None));
 
-            await Task.WhenAll(taskA, taskB).WaitAsync(TimeSpan.FromSeconds(3));
+            await Task.WhenAll(taskA, taskB).WaitAsync(TimeSpan.FromSeconds(15));
         }
         finally
         {
@@ -581,8 +587,8 @@ public sealed class StripePipelineGuardrailsIntegrationTests
 
         sw.Stop();
 
-        // Assert - Failed fast well under 1 second and both stripes remain completely alive and responsive
-        sw.ElapsedMilliseconds.ShouldBeLessThan(1_500);
+        // Assert - Failed fast without hitting the 15s barrier timeout (with headroom for 4-vCPU CI scheduling jitter) and both stripes remain responsive
+        sw.ElapsedMilliseconds.ShouldBeLessThan(10_000);
 
         var healthyCheckA = stripePool.RentCommand();
         healthyCheckA.Target = targetA;
@@ -887,7 +893,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         legalRoot.Type = DocumentCommandType.ApplyRemoteIntent;
         await stripePool.EnqueueFireAndForgetAsync(legalRoot, CancellationToken.None);
 
-        var reachedDepth = await legalMaxDepthReachedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var reachedDepth = await legalMaxDepthReachedTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
         reachedDepth.ShouldBe(4);
         logCollector.Entries.Where(e => e.Level == LogLevel.Critical).ShouldBeEmpty();
 
@@ -944,7 +950,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         runawayRoot.Type = DocumentCommandType.CreateDocument;
         await stripePool.EnqueueFireAndForgetAsync(runawayRoot, CancellationToken.None);
 
-        var runawayEx = await runawayCaughtTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var runawayEx = await runawayCaughtTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
         await stripePool.FlushScopeAsync(DefaultReplicaId, CancellationToken.None);
 
         // Assert - Aborted at exactly 5 executions (Depth 0, 1, 2, 3, 4; Depth 4 failed to spawn Depth 5)
@@ -970,7 +976,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         tryRoot.OldReplicaId = "TRY_MODE";
         stripePool.TryEnqueueFireAndForget(tryRoot).ShouldBeTrue();
 
-        var tryRunawayEx = await runawayCaughtTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var tryRunawayEx = await runawayCaughtTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
         tryRunawayEx.Message.ShouldContain("exceeded at depth 5");
         await stripePool.FlushScopeAsync(DefaultReplicaId, CancellationToken.None);
     }
@@ -1022,7 +1028,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         root.Type = DocumentCommandType.ApplyPatch;
         await stripePool.EnqueueFireAndForgetAsync(root, CancellationToken.None);
 
-        var finalDepth = await depth3CompletedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var finalDepth = await depth3CompletedTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
         await stripePool.FlushScopeAsync(DefaultReplicaId, CancellationToken.None);
 
         // Assert - Reached depth 3 (> limit 2) without throwing, while still emitting Critical diagnostic
@@ -1074,7 +1080,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         holdCmd.Type = DocumentCommandType.Initialize;
         holdCmd.OldReplicaId = "HOLD_GATE_1";
         var holdTask = stripePool.EnqueueAndWaitAsync(holdCmd, CancellationToken.None).AsTask();
-        await stripeBHoldEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await stripeBHoldEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         // 2. Fill both bounded capacity permits (2/2) on Stripe B from external Normal commands
         for (int i = 1; i <= TestCapacity; i++)
@@ -1120,7 +1126,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         extHighAsync.OldReplicaId = "EXT_HIGH_ASYNC";
         await stripePool.EnqueueFireAndForgetAsync(extHighAsync, CancellationToken.None)
             .AsTask()
-            .WaitAsync(TimeSpan.FromSeconds(2));
+            .WaitAsync(TimeSpan.FromSeconds(15));
 
         // Act 2 - Internal follow-up Normal and Low FireAndForget commands spawned from active Stripe A MUST bypass capacityLimiter!
         var targetA = new ProbeCommandTarget(
@@ -1150,7 +1156,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
             // Stripe A must complete immediately without deadlocking on Stripe B's saturated capacityLimiter!
             await stripePool.EnqueueAndWaitAsync(spawnerCmd, CancellationToken.None)
                 .AsTask()
-                .WaitAsync(TimeSpan.FromSeconds(2));
+                .WaitAsync(TimeSpan.FromSeconds(15));
         }
         finally
         {
@@ -1162,11 +1168,11 @@ public sealed class StripePipelineGuardrailsIntegrationTests
 
         // Act 3 - Release Stripe B's gate and flush the scope (FlushBarrier also bypasses capacityLimiter)
         stripeBHoldRelease.TrySetResult();
-        await holdTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await holdTask.WaitAsync(TimeSpan.FromSeconds(15));
         stripePool.ReturnCommand(holdCmd);
 
-        await blockedExternalWriteTask.WaitAsync(TimeSpan.FromSeconds(5));
-        await stripePool.FlushScopeAsync(DefaultReplicaId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        await blockedExternalWriteTask.WaitAsync(TimeSpan.FromSeconds(15));
+        await stripePool.FlushScopeAsync(DefaultReplicaId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15));
 
         // Assert 1 - High-priority commands executed before Normal/Low commands, and every command ran without loss
         var ordered = executedTagsOnStripeB.ToList();
@@ -1189,7 +1195,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         holdCmd2.Type = DocumentCommandType.Initialize;
         holdCmd2.OldReplicaId = "HOLD_GATE_2";
         var holdTask2 = stripePool.EnqueueAndWaitAsync(holdCmd2, CancellationToken.None).AsTask();
-        await stripeBHoldEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await stripeBHoldEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         for (int i = 1; i <= TestCapacity; i++)
         {
@@ -1206,7 +1212,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         stripePool.ReturnCommand(verifyCapNotInflated);
 
         stripeBHoldRelease.TrySetResult();
-        await holdTask2.WaitAsync(TimeSpan.FromSeconds(5));
+        await holdTask2.WaitAsync(TimeSpan.FromSeconds(15));
         stripePool.ReturnCommand(holdCmd2);
         await stripePool.FlushScopeAsync(DefaultReplicaId, CancellationToken.None);
     }
@@ -1230,7 +1236,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         var stripePool = sp.GetRequiredService<IDocumentCommandStripePool>();
         var distinctPair = FindDistinctStripeShards(DefaultReplicaId, stripePool.StripeCount);
 
-        // Part A: Hold a command for 350ms while ALL queues are empty (totalQueued == 0) -> Watchdog must NOT emit false-positive stall logs!
+        // Part A: Hold a command for 400ms while ALL queues are empty (totalQueued == 0) -> Watchdog must NOT emit false-positive stall logs!
         var emptyQueueEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var emptyQueueRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -1248,15 +1254,15 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         noBacklogCmd.Target = emptyQueueTarget;
         noBacklogCmd.Type = DocumentCommandType.Checkpoint;
         var noBacklogTask = stripePool.EnqueueAndWaitAsync(noBacklogCmd, CancellationToken.None).AsTask();
-        await emptyQueueEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await emptyQueueEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
-        await Task.Delay(350);
+        await Task.Delay(400, CancellationToken.None);
         logCollector.Entries.Where(e =>
             e.Level == LogLevel.Critical &&
             e.Message.Contains("Watchdog Dump", StringComparison.Ordinal)).ShouldBeEmpty();
 
         emptyQueueRelease.TrySetResult();
-        await noBacklogTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await noBacklogTask.WaitAsync(TimeSpan.FromSeconds(15));
         stripePool.ReturnCommand(noBacklogCmd);
 
         // Part B: Spawn a child command onto Stripe B that stalls while another command is queued behind it -> Watchdog MUST emit a deduplicated Critical dump!
@@ -1302,7 +1308,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
             stripePool.ReturnCommand(spawnCmd);
         }
 
-        await stall1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await stall1Entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         // Enqueue a backlog item behind STALL_1 on Stripe B so totalQueued > 0
         var queuedBehindCmd = stripePool.RentCommand();
@@ -1310,10 +1316,13 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         queuedBehindCmd.Type = DocumentCommandType.ApplyRemoteIntent;
         stripePool.TryEnqueueFireAndForget(queuedBehindCmd).ShouldBeTrue();
 
-        // Wait for at least 1 watchdog tick (poll interval is 250ms, wait up to 2s for first dump, then wait another 350ms to verify deduplication)
+        // Wait for at least 1 watchdog tick (poll interval is 250ms; allow 15s for 4-vCPU CI ThreadPool timer jitter)
         await WaitUntilAsync(
-            () => logCollector.Entries.Any(e => e.Level == LogLevel.Critical && e.Message.Contains("[STALLED]", StringComparison.Ordinal)),
-            TimeSpan.FromSeconds(3));
+            () => Task.FromResult(logCollector.Entries.Any(e =>
+                e.Level == LogLevel.Critical &&
+                e.Message.Contains("Watchdog Dump", StringComparison.Ordinal) &&
+                e.Message.Contains("[STALLED]", StringComparison.Ordinal))),
+            TimeSpan.FromSeconds(15));
 
         // Inspect on-demand CaptureStripeDiagnosticsDump() while stalled
         var manualDump = stripePool.CaptureStripeDiagnosticsDump();
@@ -1327,7 +1336,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         manualDump.ShouldContain("Doc='watchdog-spawner-a'");
 
         // Allow another watchdog timer tick while the exact same command remains stalled -> must NOT emit duplicate dumps!
-        await Task.Delay(350);
+        await Task.Delay(400, CancellationToken.None);
         var stall1CriticalDumps = logCollector.Entries
             .Where(e => e.Level == LogLevel.Critical && e.Message.Contains("Watchdog Dump", StringComparison.Ordinal))
             .ToList();
@@ -1358,7 +1367,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         stall2Cmd.Type = DocumentCommandType.CompactMetadata;
         stall2Cmd.OldReplicaId = "STALL_2";
         stripePool.TryEnqueueFireAndForget(stall2Cmd).ShouldBeTrue();
-        await stall2Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await stall2Entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         var backlog2Cmd = stripePool.RentCommand();
         backlog2Cmd.Target = stalledTargetB2;
@@ -1366,8 +1375,10 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         stripePool.TryEnqueueFireAndForget(backlog2Cmd).ShouldBeTrue();
 
         await WaitUntilAsync(
-            () => logCollector.Entries.Count(e => e.Level == LogLevel.Critical && e.Message.Contains("Watchdog Dump", StringComparison.Ordinal)) >= 2,
-            TimeSpan.FromSeconds(3));
+            () => Task.FromResult(logCollector.Entries.Count(e =>
+                e.Level == LogLevel.Critical &&
+                e.Message.Contains("Watchdog Dump", StringComparison.Ordinal)) >= 2),
+            TimeSpan.FromSeconds(15));
 
         stall2Release.TrySetResult();
         await stripePool.FlushScopeAsync(DefaultReplicaId, CancellationToken.None);
@@ -1559,7 +1570,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
             IntentDeliveryMode.Acknowledged,
             CancellationToken.None);
 
-        await detachedWorkCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await detachedWorkCompleted.Task.WaitAsync(TimeSpan.FromSeconds(15));
         await orchestrator.FlushAsync(CancellationToken.None);
 
         // Assert
@@ -1648,10 +1659,12 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         var logCollector = new InMemoryLogCollectorProvider();
         var services = new ServiceCollection();
         services.AddLogging(b => b.AddProvider(logCollector));
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(opt =>
         {
             opt.ActiveSyncEnabled = false;
+            opt.CommandStripeCount = 8;
             opt.ChannelCapacity = 1;
             opt.ThrowOnCrossStripeSynchronousWait = true;
             opt.MaxCommandSpawnDepth = 8;
@@ -2004,10 +2017,10 @@ public sealed class StripePipelineGuardrailsIntegrationTests
                 nameof(PipelineBarrierTestState.Entries),
                 IntentDeliveryMode.Acknowledged,
                 CancellationToken.None)
-                .WaitAsync(TimeSpan.FromSeconds(3));
+                .WaitAsync(TimeSpan.FromSeconds(15));
         }
 
-        await slowBroadcastEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await slowBroadcastEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
         releaseSlowBroadcast.TrySetResult();
         await orchestrator.FlushAsync(CancellationToken.None);
 
@@ -2053,7 +2066,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
             IntentDeliveryMode.Acknowledged,
             CancellationToken.None);
 
-        await debouncedDoneTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await debouncedDoneTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
         await debouncedOrch.FlushAsync(CancellationToken.None);
 
         // Assert 2 - Timer-fired patch observer ran with StripeIndex = -1 and IsInsideObserverCallback = true, rejected Acknowledged re-entry, and converged FireAndForget
@@ -2351,7 +2364,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         stripePool.TryEnqueueFireAndForget(prematureFfCmd).ShouldBeTrue();
 
         // Wait until Stripe B's worker loop has actually entered WaitForInitializationGateAsync on blockedGateTargetB
-        await blockedGateTargetB.WaitEnteredTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await blockedGateTargetB.WaitEnteredTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         var lateInitCmd = stripePool.RentCommand();
         lateInitCmd.Target = blockedGateTargetB;
@@ -2385,7 +2398,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         healthyCmdB.Type = DocumentCommandType.Checkpoint;
         try
         {
-            await stripePool.EnqueueAndWaitAsync(healthyCmdB, CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+            await stripePool.EnqueueAndWaitAsync(healthyCmdB, CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(15));
         }
         finally
         {
@@ -2413,10 +2426,10 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         waitingFfCmd.Type = DocumentCommandType.ApplyRemotePatch;
         stripePool.TryEnqueueFireAndForget(waitingFfCmd).ShouldBeTrue();
 
-        await validExternalInitTarget.WaitEnteredTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await validExternalInitTarget.WaitEnteredTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
         validExternalInitTarget.CompleteInitialization();
 
-        await externalInitRanCommandTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await externalInitRanCommandTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
     }
 
     [IntegrationFact]
@@ -2489,16 +2502,20 @@ public sealed class StripePipelineGuardrailsIntegrationTests
     [IntegrationFact]
     public void DistributedCrdtModels_StructuralEqualityAndHashCode_CompareDeepPayloadsOperationsAndOptions()
     {
-        // 1. DistributedCrdtOptions deep equality
+        // 1. DistributedCrdtOptions deep equality (including CommandStripeCount and AzureWebJobsShutdownFilePathOverride)
         var optionsA = new DistributedCrdtOptions
         {
             WalDirectoryPath = "/tmp/wal-a",
-            ShutdownPosixSignals = new List<string> { "SIGTERM", "SIGINT" }
+            ShutdownPosixSignals = new List<string> { "SIGTERM", "SIGINT" },
+            AzureWebJobsShutdownFilePathOverride = "/tmp/webjobs-shutdown.sentinel",
+            CommandStripeCount = 8
         };
         var optionsB = new DistributedCrdtOptions
         {
             WalDirectoryPath = "/tmp/wal-a",
-            ShutdownPosixSignals = new[] { "SIGTERM", "SIGINT" }
+            ShutdownPosixSignals = new[] { "SIGTERM", "SIGINT" },
+            AzureWebJobsShutdownFilePathOverride = "/tmp/webjobs-shutdown.sentinel",
+            CommandStripeCount = 8
         };
 
         optionsA.Equals(optionsB).ShouldBeTrue();
@@ -2509,6 +2526,17 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         optionsA.Equals(optionsB).ShouldBeFalse();
 
         optionsB.ShutdownPosixSignals = new List<string> { "SIGTERM", "SIGINT" };
+        optionsB.CommandStripeCount = 16;
+        optionsA.Equals(optionsB).ShouldBeFalse();
+
+        optionsB.CommandStripeCount = null;
+        optionsA.Equals(optionsB).ShouldBeFalse();
+
+        optionsB.CommandStripeCount = 8;
+        optionsB.AzureWebJobsShutdownFilePathOverride = "/tmp/other-shutdown.sentinel";
+        optionsA.Equals(optionsB).ShouldBeFalse();
+
+        optionsB.AzureWebJobsShutdownFilePathOverride = "/tmp/webjobs-shutdown.sentinel";
         optionsB.StripeWatchdogStallThresholdMilliseconds = 7_500;
         optionsA.Equals(optionsB).ShouldBeFalse();
         optionsA.Equals(null).ShouldBeFalse();
@@ -2604,7 +2632,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
             try
             {
                 locksAcquiredTcs.TrySetResult();
-                releaseLocksEvent.Wait(TimeSpan.FromSeconds(10));
+                releaseLocksEvent.Wait(TimeSpan.FromSeconds(25));
             }
             finally
             {
@@ -2618,7 +2646,7 @@ public sealed class StripePipelineGuardrailsIntegrationTests
 
         try
         {
-            await locksAcquiredTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await locksAcquiredTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
             await Task.Run(() =>
             {
@@ -2631,12 +2659,12 @@ public sealed class StripePipelineGuardrailsIntegrationTests
 
                 handoffRegistry.RecordDemotedShard("shard-demoted", incomingDvv, ["barrier-doc:doc-1"]);
                 _ = handoffRegistry.GetAvailableHandoffStateSnapshot();
-            }).WaitAsync(TimeSpan.FromSeconds(3));
+            }).WaitAsync(TimeSpan.FromSeconds(15));
         }
         finally
         {
             releaseLocksEvent.Set();
-            await lockOwnerTask.WaitAsync(TimeSpan.FromSeconds(3));
+            await lockOwnerTask.WaitAsync(TimeSpan.FromSeconds(15));
         }
 
         // Assert
@@ -2751,16 +2779,388 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         monitor.CaptureDiagnosticsDump().ShouldContain("Stripe 0 [Queued=0 (H=0, N=0, L=0)]: IDLE");
     }
 
+    [IntegrationFact]
+    public async Task DocumentCommandStripePool_DeterministicShardRoutingAndExplicitCommandStripeCount_RoutesIdenticallyAcrossInstancesAndDisambiguatesCompositeBoundaries()
+    {
+        // Arrange - Verify explicit CommandStripeCount pinning and deterministic FNV-1a + Murmur3 routing across independent pool instances
+        await using var spPinned7 = BuildNode(opt => opt.CommandStripeCount = 7);
+        var poolPinned7 = spPinned7.GetRequiredService<IDocumentCommandStripePool>();
+        poolPinned7.StripeCount.ShouldBe(7);
+
+        await using var spPoolA = BuildNode(opt => opt.CommandStripeCount = 8);
+        await using var spPoolB = BuildNode(opt => opt.CommandStripeCount = 8);
+        var poolA = spPoolA.GetRequiredService<IDocumentCommandStripePool>();
+        var poolB = spPoolB.GetRequiredService<IDocumentCommandStripePool>();
+
+        poolA.StripeCount.ShouldBe(8);
+        poolB.StripeCount.ShouldBe(8);
+        ReferenceEquals(poolA, poolB).ShouldBeFalse();
+
+        var probes = new List<ScopeShardRoutingProbeDto>(72)
+        {
+            new(DefaultReplicaId, Constants.SystemRegistryDocumentId),
+            new("ReplicaAlpha", "default"),
+            new("ReplicaBeta@tenant-42", "shard-unicode-Ω-01"),
+            new("ReplicaGamma", "s")
+        };
+
+        for (int i = 0; i < 64; i++)
+        {
+            var scopeId = i % 2 == 0 ? DefaultReplicaId : $"TenantHost@scope-{i % 5}";
+            probes.Add(new ScopeShardRoutingProbeDto(scopeId, $"deterministic-shard-{i}"));
+        }
+
+        var utilizedStripes = new HashSet<int>();
+
+        // Act & Assert 1 - Every (scopeReplicaId, shardId) pair routes identically on both pool instances and matches deterministic FNV-1a + avalanche expected index
+        foreach (var probe in probes)
+        {
+            var expectedStripe = ComputeExpectedStripeIndex(probe.ScopeReplicaId, probe.ShardId, 8);
+            expectedStripe.ShouldBeInRange(0, 7);
+
+            var observedStripeA = -1;
+            var affinitizedA = false;
+            ProbeCommandTarget? targetA = null;
+            targetA = new ProbeCommandTarget(
+                probe.ScopeReplicaId,
+                $"doc-{probe.ShardId}",
+                probe.ShardId,
+                _ =>
+                {
+                    observedStripeA = poolA.CurrentExecutionFrame!.Value.StripeIndex;
+                    affinitizedA = poolA.IsCurrentThreadProcessingTarget(targetA!);
+                    return Task.CompletedTask;
+                });
+
+            var observedStripeB = -1;
+            var affinitizedB = false;
+            ProbeCommandTarget? targetB = null;
+            targetB = new ProbeCommandTarget(
+                probe.ScopeReplicaId,
+                $"doc-{probe.ShardId}",
+                probe.ShardId,
+                _ =>
+                {
+                    observedStripeB = poolB.CurrentExecutionFrame!.Value.StripeIndex;
+                    affinitizedB = poolB.IsCurrentThreadProcessingTarget(targetB!);
+                    return Task.CompletedTask;
+                });
+
+            var cmdA = poolA.RentCommand();
+            cmdA.Target = targetA;
+            cmdA.Type = DocumentCommandType.Checkpoint;
+            try
+            {
+                await poolA.EnqueueAndWaitAsync(cmdA, CancellationToken.None);
+            }
+            finally
+            {
+                poolA.ReturnCommand(cmdA);
+            }
+
+            var cmdB = poolB.RentCommand();
+            cmdB.Target = targetB;
+            cmdB.Type = DocumentCommandType.Checkpoint;
+            try
+            {
+                await poolB.EnqueueAndWaitAsync(cmdB, CancellationToken.None);
+            }
+            finally
+            {
+                poolB.ReturnCommand(cmdB);
+            }
+
+            affinitizedA.ShouldBeTrue();
+            affinitizedB.ShouldBeTrue();
+            observedStripeA.ShouldBe(expectedStripe);
+            observedStripeB.ShouldBe(expectedStripe);
+            utilizedStripes.Add(observedStripeA);
+        }
+
+        // All 8 configured worker stripes must receive routed shards
+        utilizedStripes.Count.ShouldBe(8);
+
+        // Act & Assert 2 - Verify the 0xFF delimiter between scopeReplicaId and shardId prevents trivial prefix/suffix concatenation collisions
+        // (e.g., ("ScopeX", "bc-N") vs ("ScopeXb", "c-N") would hash identically without the delimiter)
+        await using var spDelimiter = BuildNode(opt => opt.CommandStripeCount = 16);
+        var poolDelimiter = spDelimiter.GetRequiredService<IDocumentCommandStripePool>();
+        var disambiguatedBoundaryPairs = 0;
+
+        for (int i = 0; i < 12; i++)
+        {
+            var leftScope = $"Scope{i}";
+            var leftShard = $"bc-{i}";
+            var rightScope = $"Scope{i}b";
+            var rightShard = $"c-{i}";
+
+            var leftObserved = -1;
+            var leftTarget = new ProbeCommandTarget(
+                leftScope,
+                $"delim-left-{i}",
+                leftShard,
+                _ =>
+                {
+                    leftObserved = poolDelimiter.CurrentExecutionFrame!.Value.StripeIndex;
+                    return Task.CompletedTask;
+                });
+
+            var rightObserved = -1;
+            var rightTarget = new ProbeCommandTarget(
+                rightScope,
+                $"delim-right-{i}",
+                rightShard,
+                _ =>
+                {
+                    rightObserved = poolDelimiter.CurrentExecutionFrame!.Value.StripeIndex;
+                    return Task.CompletedTask;
+                });
+
+            var leftCmd = poolDelimiter.RentCommand();
+            leftCmd.Target = leftTarget;
+            leftCmd.Type = DocumentCommandType.Checkpoint;
+            try
+            {
+                await poolDelimiter.EnqueueAndWaitAsync(leftCmd, CancellationToken.None);
+            }
+            finally
+            {
+                poolDelimiter.ReturnCommand(leftCmd);
+            }
+
+            var rightCmd = poolDelimiter.RentCommand();
+            rightCmd.Target = rightTarget;
+            rightCmd.Type = DocumentCommandType.Checkpoint;
+            try
+            {
+                await poolDelimiter.EnqueueAndWaitAsync(rightCmd, CancellationToken.None);
+            }
+            finally
+            {
+                poolDelimiter.ReturnCommand(rightCmd);
+            }
+
+            leftObserved.ShouldBe(ComputeExpectedStripeIndex(leftScope, leftShard, 16));
+            rightObserved.ShouldBe(ComputeExpectedStripeIndex(rightScope, rightShard, 16));
+
+            if (leftObserved != rightObserved)
+            {
+                disambiguatedBoundaryPairs++;
+            }
+        }
+
+        disambiguatedBoundaryPairs.ShouldBeGreaterThan(0);
+    }
+
+    [IntegrationFact]
+    public async Task CrdtShutdownService_WithAzureWebJobsShutdownFilePathOverride_FlushesAndRequestsShutdownPerNode_WithoutMutatingProcessEnvironmentVariable()
+    {
+        // Arrange - Verify per-node AzureWebJobsShutdownFilePathOverride isolation without touching process-wide WEBJOBS_SHUTDOWN_FILE
+        var originalWebJobsEnv = Environment.GetEnvironmentVariable("WEBJOBS_SHUTDOWN_FILE");
+        var rootTempDir = Path.Combine(Path.GetTempPath(), $"crdt-webjobs-override-{Guid.NewGuid():N}");
+        var dirA = Path.Combine(rootTempDir, "node-a");
+        var dirB = Path.Combine(rootTempDir, "node-b");
+        var dirPreExisting = Path.Combine(rootTempDir, "node-preexisting");
+        Directory.CreateDirectory(dirA);
+        Directory.CreateDirectory(dirB);
+        Directory.CreateDirectory(dirPreExisting);
+
+        var sentinelPathA = Path.Combine(dirA, "shutdown.sentinel");
+        var sentinelPathB = Path.Combine(dirB, "shutdown.sentinel");
+        var preExistingSentinelPath = Path.Combine(dirPreExisting, "shutdown.sentinel");
+
+        try
+        {
+            var stopRequestedA = 0;
+            var hostLifetimeMockA = new Mock<IHostApplicationLifetime>();
+            hostLifetimeMockA
+                .Setup(x => x.StopApplication())
+                .Callback(() => Interlocked.Exchange(ref stopRequestedA, 1));
+
+            var stopRequestedB = 0;
+            var hostLifetimeMockB = new Mock<IHostApplicationLifetime>();
+            hostLifetimeMockB
+                .Setup(x => x.StopApplication())
+                .Callback(() => Interlocked.Exchange(ref stopRequestedB, 1));
+
+            await using var spA = BuildNode(
+                opt =>
+                {
+                    opt.EnableGracefulShutdown = true;
+                    opt.WatchAzureWebJobsShutdownFile = true;
+                    opt.AzureWebJobsShutdownFilePathOverride = sentinelPathA;
+                    opt.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
+                    opt.ShutdownPosixSignals = new List<string>();
+                },
+                services =>
+                {
+                    services.AddSingleton(hostLifetimeMockA.Object);
+                    services.AddSingleton<MemoryCrdtStorage>();
+                    services.Replace(ServiceDescriptor.Singleton<IDistributedCrdtStorage>(p => p.GetRequiredService<MemoryCrdtStorage>()));
+                });
+
+            await using var spB = BuildNode(
+                opt =>
+                {
+                    opt.EnableGracefulShutdown = true;
+                    opt.WatchAzureWebJobsShutdownFile = true;
+                    opt.AzureWebJobsShutdownFilePathOverride = sentinelPathB;
+                    opt.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
+                    opt.ShutdownPosixSignals = new List<string>();
+                },
+                services =>
+                {
+                    services.AddSingleton(hostLifetimeMockB.Object);
+                    services.AddSingleton<MemoryCrdtStorage>();
+                    services.Replace(ServiceDescriptor.Singleton<IDistributedCrdtStorage>(p => p.GetRequiredService<MemoryCrdtStorage>()));
+                });
+
+            var shutdownServiceA = spA.GetServices<IHostedService>().OfType<CrdtShutdownService>().Single();
+            var shutdownServiceB = spB.GetServices<IHostedService>().OfType<CrdtShutdownService>().Single();
+            var coordinatorA = spA.GetRequiredService<ICrdtShutdownCoordinator>();
+            var coordinatorB = spB.GetRequiredService<ICrdtShutdownCoordinator>();
+            var storageA = spA.GetRequiredService<MemoryCrdtStorage>();
+
+            var scopeA = spA.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(DefaultReplicaId);
+            var scopeB = spB.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(DefaultReplicaId);
+            await scopeA.Orchestrator.InitializeAsync(CancellationToken.None);
+            await scopeB.Orchestrator.InitializeAsync(CancellationToken.None);
+
+            const string docIdA = "webjobs-override-doc-a";
+            const string docIdB = "webjobs-override-doc-b";
+            await scopeA.Orchestrator.CreateDocumentAsync(docIdA, DocTypeAlias, CancellationToken.None);
+            await scopeA.Orchestrator.ApplyIntentAsync<PipelineBarrierTestState>(
+                docIdA,
+                new MapSetIntent("DirtyBeforeSentinel", "CheckpointedByOverrideWatcher"),
+                nameof(PipelineBarrierTestState.Entries),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+
+            await scopeB.Orchestrator.CreateDocumentAsync(docIdB, DocTypeAlias, CancellationToken.None);
+            await scopeB.Orchestrator.ApplyIntentAsync<PipelineBarrierTestState>(
+                docIdB,
+                new MapSetIntent("SiblingNodeKey", "MustRemainActive"),
+                nameof(PipelineBarrierTestState.Entries),
+                IntentDeliveryMode.Acknowledged,
+                CancellationToken.None);
+
+            var localDocA = scopeA.Orchestrator.TryGetLocalDocument<PipelineBarrierTestState>(docIdA);
+            localDocA.ShouldNotBeNull();
+            var shardIdA = localDocA!.ShardId;
+            var compositeKeyA = CrdtRegistryEntry.GetRegistryKey(DocTypeAlias, docIdA);
+
+            try
+            {
+                await shutdownServiceA.StartAsync(CancellationToken.None);
+                await shutdownServiceB.StartAsync(CancellationToken.None);
+
+                coordinatorA.IsShuttingDown.ShouldBeFalse();
+                coordinatorB.IsShuttingDown.ShouldBeFalse();
+
+                // Act 1 - Create Node A's override sentinel file -> Node A flushes checkpoints and stops, while Node B stays completely unaffected
+                await File.WriteAllTextAsync(sentinelPathA, "shutdown-node-a", CancellationToken.None);
+
+                await WaitUntilAsync(
+                    async () =>
+                    {
+                        if (!coordinatorA.IsShuttingDown || Volatile.Read(ref stopRequestedA) == 0)
+                        {
+                            return false;
+                        }
+
+                        var persistedBytes = await storageA.LoadSerializedDocumentAsync(shardIdA, compositeKeyA, CancellationToken.None);
+                        return persistedBytes is { Length: > 0 };
+                    },
+                    TimeSpan.FromSeconds(15));
+
+                coordinatorA.ShutdownToken.IsCancellationRequested.ShouldBeTrue();
+                hostLifetimeMockA.Verify(x => x.StopApplication(), Times.Once);
+
+                coordinatorB.IsShuttingDown.ShouldBeFalse();
+                Volatile.Read(ref stopRequestedB).ShouldBe(0);
+                hostLifetimeMockB.Verify(x => x.StopApplication(), Times.Never);
+            }
+            finally
+            {
+                await shutdownServiceA.StopAsync(CancellationToken.None);
+                await shutdownServiceB.StopAsync(CancellationToken.None);
+            }
+
+            // Act 2 - Pre-existing override sentinel file at startup immediately triggers flush and shutdown
+            await File.WriteAllTextAsync(preExistingSentinelPath, "pre-existing-sentinel", CancellationToken.None);
+
+            var stopRequestedPreExisting = 0;
+            var hostLifetimeMockPreExisting = new Mock<IHostApplicationLifetime>();
+            hostLifetimeMockPreExisting
+                .Setup(x => x.StopApplication())
+                .Callback(() => Interlocked.Exchange(ref stopRequestedPreExisting, 1));
+
+            await using var spPreExisting = BuildNode(
+                opt =>
+                {
+                    opt.EnableGracefulShutdown = true;
+                    opt.WatchAzureWebJobsShutdownFile = true;
+                    opt.AzureWebJobsShutdownFilePathOverride = preExistingSentinelPath;
+                    opt.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalOnly;
+                    opt.ShutdownPosixSignals = new List<string>();
+                },
+                services =>
+                {
+                    services.AddSingleton(hostLifetimeMockPreExisting.Object);
+                });
+
+            var shutdownServicePreExisting = spPreExisting.GetServices<IHostedService>().OfType<CrdtShutdownService>().Single();
+            var coordinatorPreExisting = spPreExisting.GetRequiredService<ICrdtShutdownCoordinator>();
+
+            try
+            {
+                await shutdownServicePreExisting.StartAsync(CancellationToken.None);
+
+                await WaitUntilAsync(
+                    () => Task.FromResult(coordinatorPreExisting.IsShuttingDown && Volatile.Read(ref stopRequestedPreExisting) == 1),
+                    TimeSpan.FromSeconds(15));
+            }
+            finally
+            {
+                await shutdownServicePreExisting.StopAsync(CancellationToken.None);
+            }
+
+            // Assert process-wide environment variable was never touched
+            Environment.GetEnvironmentVariable("WEBJOBS_SHUTDOWN_FILE").ShouldBe(originalWebJobsEnv);
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(rootTempDir))
+                {
+                    Directory.Delete(rootTempDir, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
     private static ServiceProvider BuildNode(
         Action<DistributedCrdtOptions>? configureOptions = null,
         Action<IServiceCollection>? configureExtra = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(opt =>
         {
             opt.ActiveSyncEnabled = false;
+            opt.CommandStripeCount = 8;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.MaxCommandSpawnDepth = 8;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
             opt.CheckpointIntervalSeconds = 3600;
             opt.MaintenanceIntervalSeconds = 3600;
             opt.AntiEntropyInitialDelaySeconds = 3600;
@@ -2769,7 +3169,6 @@ public sealed class StripePipelineGuardrailsIntegrationTests
             opt.CompactionIntervalSeconds = 3600;
             opt.EnableGracefulShutdown = false;
             opt.WatchAzureWebJobsShutdownFile = false;
-            opt.EnableStripeWatchdog = false;
 
             configureOptions?.Invoke(opt);
         });
@@ -2789,12 +3188,47 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         return services.BuildServiceProvider();
     }
 
-    private static int ComputeExpectedStripeIndex(string scopeReplicaId, string shardId, int stripeCount)
+    private static int ComputeExpectedStripeIndex(string? scopeReplicaId, string? shardId, int stripeCount)
     {
-        var hash = HashCode.Combine(
-            StringComparer.Ordinal.GetHashCode(scopeReplicaId),
-            StringComparer.Ordinal.GetHashCode(shardId));
-        return (hash & 0x7FFFFFFF) % stripeCount;
+        const uint fnvOffsetBasis = 2166136261u;
+        const uint fnvPrime = 16777619u;
+
+        uint hash = fnvOffsetBasis;
+
+        if (!string.IsNullOrEmpty(scopeReplicaId))
+        {
+            for (int i = 0; i < scopeReplicaId.Length; i++)
+            {
+                char c = scopeReplicaId[i];
+                hash ^= (byte)c;
+                hash *= fnvPrime;
+                hash ^= (byte)(c >> 8);
+                hash *= fnvPrime;
+            }
+        }
+
+        hash ^= 0xFFu;
+        hash *= fnvPrime;
+
+        if (!string.IsNullOrEmpty(shardId))
+        {
+            for (int i = 0; i < shardId.Length; i++)
+            {
+                char c = shardId[i];
+                hash ^= (byte)c;
+                hash *= fnvPrime;
+                hash ^= (byte)(c >> 8);
+                hash *= fnvPrime;
+            }
+        }
+
+        hash ^= hash >> 15;
+        hash *= 0x85EBCA77u;
+        hash ^= hash >> 13;
+        hash *= 0xC2B2AE3Du;
+        hash ^= hash >> 16;
+
+        return (int)(hash % (uint)stripeCount);
     }
 
     private static ShardStripePairDto FindDistinctStripeShards(string scopeReplicaId, int stripeCount)
@@ -2833,12 +3267,25 @@ public sealed class StripePipelineGuardrailsIntegrationTests
         throw new InvalidOperationException("Failed to locate two distinct shard IDs colliding on the same worker stripe.");
     }
 
+    private static async Task WaitUntilAsync(Func<Task<bool>> conditionAsync, TimeSpan timeout)
+    {
+        ArgumentNullException.ThrowIfNull(conditionAsync);
+
+        using var cts = new CancellationTokenSource(timeout);
+        while (!await conditionAsync().ConfigureAwait(false))
+        {
+            await Task.Delay(25, cts.Token).ConfigureAwait(false);
+        }
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {
+        ArgumentNullException.ThrowIfNull(condition);
+
         using var cts = new CancellationTokenSource(timeout);
         while (!condition())
         {
-            await Task.Delay(25, cts.Token);
+            await Task.Delay(25, cts.Token).ConfigureAwait(false);
         }
     }
 

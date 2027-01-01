@@ -831,8 +831,11 @@ public sealed class ObserversIntegrationTests
         Action<DistributedCrdtOptions>? configureOptions = null,
         Action<IServiceCollection>? configureExtra = null)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(opt =>
         {
@@ -844,6 +847,10 @@ public sealed class ObserversIntegrationTests
             opt.CompactionIntervalSeconds = 3600;
             opt.EnableGracefulShutdown = false;
             opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
 
             configureOptions?.Invoke(opt);
         });

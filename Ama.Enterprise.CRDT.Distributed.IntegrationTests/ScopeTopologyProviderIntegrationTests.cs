@@ -25,6 +25,7 @@ using Moq;
 using Shouldly;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -42,9 +43,11 @@ public sealed partial class TopologyTestJsonContext : JsonSerializerContext
 {
 }
 
-public sealed class ScopeTopologyProviderIntegrationTests
+public sealed class ScopeTopologyProviderIntegrationTests : IAsyncDisposable
 {
     private const string TestMeshId = "TestMesh";
+    private readonly List<ServiceProvider> serviceProviders = new();
+    private readonly List<IHostedService> startedHostedServices = new();
 
     public sealed class TopologyTestState
     {
@@ -65,41 +68,6 @@ public sealed class ScopeTopologyProviderIntegrationTests
         {
             return new ValueTask<bool>(!string.IsNullOrWhiteSpace(context.PeerNetworkId) && ExpectedPeers.Contains(context.PeerNetworkId));
         }
-    }
-
-    private IServiceProvider BuildNode(string replicaId, TestTopologyProvider topologyProvider, Action<IServiceCollection>? configureExtra = null)
-    {
-        var services = new ServiceCollection();
-        services.AddLogging();
-
-        services.AddDistributedCrdtCore(opt =>
-        {
-            opt.CheckpointIntervalSeconds = 1; // Fast for testing
-            opt.MaintenanceIntervalSeconds = 1; // Fast for testing
-            opt.AntiEntropyIntervalSeconds = 15;
-            opt.ActiveSyncEnabled = true;
-        });
-
-        services.AddCrdt()
-                .AddCrdtAotContext(new TopologyTestAotContext())
-                .AddCrdtJsonTypeInfoResolver(TopologyTestJsonContext.Default);
-
-        services.AddDistributedDocumentType<TopologyTestState>("topo-doc");
-        services.AddDistributedCrdtReplica(replicaId, TestMeshId);
-        
-        services.Replace(ServiceDescriptor.Scoped<IScopeTopologyProvider>(sp => topologyProvider));
-
-        // Mock P2P Outbound
-        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
-        services.AddSingleton(Mock.Of<IDirectMessageSender>());
-        
-        // Mock and construct explicit internal registries resolving localized targeted multi-mesh orchestrations
-        services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
-        services.AddSingleton(new P2pMeshMetadata(TestMeshId));
-
-        configureExtra?.Invoke(services);
-
-        return services.BuildServiceProvider();
     }
 
     [IntegrationFact]
@@ -219,8 +187,15 @@ public sealed class ScopeTopologyProviderIntegrationTests
         await peerRegistry.AddOrUpdatePeerAsync(TestMeshId, expectedNode, PeerStatus.Active, CancellationToken.None);
         await peerRegistry.AddOrUpdatePeerAsync(TestMeshId, unexpectedNode, PeerStatus.Active, CancellationToken.None);
 
-        // Wait to allow any background observers (e.g. CrdtTopologyObserver) tracking new peers to finish firing state syncs natively avoiding verification counts accumulating implicitly.
-        await Task.Delay(200);
+        // Drain initial join topology announcement triggered by CrdtTopologyObserver before resetting mock invocations.
+        await WaitUntilAsync(
+            async () =>
+            {
+                await orchestrator.FlushAsync(CancellationToken.None);
+                return mockSender.Invocations.Count >= 1;
+            },
+            TimeSpan.FromSeconds(5),
+            timeoutMessage: "Timed out waiting for initial expected-peer topology announcement.");
         mockSender.Invocations.Clear();
 
         // Act
@@ -291,16 +266,32 @@ public sealed class ScopeTopologyProviderIntegrationTests
 
         // Act - Trigger maintenance cycle evaluating GMVV math bounds
         await maintenanceService.StartAsync(CancellationToken.None);
-        await Task.Delay(1500); // Wait for the 1-second interval
-        await maintenanceService.StopAsync(CancellationToken.None);
+        startedHostedServices.Add(maintenanceService);
+        try
+        {
+            await WaitUntilAsync(
+                async () =>
+                {
+                    var currentOps = await sharedStorage.GetAllJournaledOperationsAsync(CancellationToken.None).ToListAsync();
+                    return currentOps.Count < opsBeforeCheckpoint.Count &&
+                           !currentOps.Any(o => o.DocumentId == "topo-doc");
+                },
+                TimeSpan.FromSeconds(10),
+                timeoutMessage: "Timed out waiting for CrdtMaintenanceService to trim journaled operations using expected-peer GMVV.");
+        }
+        finally
+        {
+            await maintenanceService.StopAsync(CancellationToken.None);
+            startedHostedServices.Remove(maintenanceService);
+        }
 
         // Assert - If GMVV included ReplicaC, GMVV would be 0 and no operations would trim.
         // Because the TopologyProvider explicitly limits the causal matrix to expected peers (ReplicaB and Local),
         // the GMVV evaluates trimming the journal matching limits.
         var opsAfterCheckpoint = await sharedStorage.GetAllJournaledOperationsAsync(CancellationToken.None).ToListAsync();
-        
+
         opsAfterCheckpoint.Count.ShouldBeLessThan(opsBeforeCheckpoint.Count);
-        
+
         // Ensure the data operations were collected
         opsAfterCheckpoint.Any(o => o.DocumentId == "topo-doc").ShouldBeFalse();
     }
@@ -686,10 +677,17 @@ public sealed class ScopeTopologyProviderIntegrationTests
         {
             var services = new ServiceCollection();
             services.AddLogging();
+            services.AddMetrics();
             services.AddDistributedCrdtCore(opt =>
             {
                 opt.ActiveSyncEnabled = true;
                 opt.ActiveSyncDebounceMilliseconds = 0;
+                opt.EnableGracefulShutdown = false;
+                opt.WatchAzureWebJobsShutdownFile = false;
+                opt.ThrowOnCrossStripeSynchronousWait = true;
+                opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+                opt.EnableStripeWatchdog = false;
+                opt.CommandStripeCount = 8;
             });
             services.AddCrdt()
                 .AddCrdtAotContext(new TopologyTestAotContext())
@@ -736,6 +734,7 @@ public sealed class ScopeTopologyProviderIntegrationTests
             services.Replace(ServiceDescriptor.Singleton(Mock.Of<IP2pAlgorithm>()));
 
             var sp = services.BuildServiceProvider();
+            serviceProviders.Add(sp);
             nodesByPeerId[localPeerId.Value] = sp;
             return sp;
         }
@@ -828,10 +827,17 @@ public sealed class ScopeTopologyProviderIntegrationTests
         {
             var services = new ServiceCollection();
             services.AddLogging();
+            services.AddMetrics();
             services.AddDistributedCrdtCore(opt =>
             {
                 opt.ActiveSyncEnabled = true;
                 opt.ActiveSyncDebounceMilliseconds = 0;
+                opt.EnableGracefulShutdown = false;
+                opt.WatchAzureWebJobsShutdownFile = false;
+                opt.ThrowOnCrossStripeSynchronousWait = true;
+                opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+                opt.EnableStripeWatchdog = false;
+                opt.CommandStripeCount = 8;
             });
             services.AddCrdt()
                 .AddCrdtAotContext(new TopologyTestAotContext())
@@ -872,6 +878,7 @@ public sealed class ScopeTopologyProviderIntegrationTests
             services.Replace(ServiceDescriptor.Singleton(Mock.Of<IP2pAlgorithm>()));
 
             var sp = services.BuildServiceProvider();
+            serviceProviders.Add(sp);
             nodesByPeerId[localPeerId.Value] = sp;
             return sp;
         }
@@ -909,5 +916,108 @@ public sealed class ScopeTopologyProviderIntegrationTests
         (await scopeC.Orchestrator.DocumentExistsAsync("default-doc", CancellationToken.None)).ShouldBeTrue();
         var docC = await scopeC.Orchestrator.GetDocumentStateAsync<TopologyTestState>("default-doc", CancellationToken.None);
         docC.Data.DataMap.ShouldContainKeyAndValue("k1", "v1");
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        for (int i = startedHostedServices.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                await startedHostedServices[i].StopAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
+        }
+
+        startedHostedServices.Clear();
+
+        for (int i = serviceProviders.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                await serviceProviders[i].DisposeAsync();
+            }
+            catch
+            {
+            }
+        }
+
+        serviceProviders.Clear();
+    }
+
+    private IServiceProvider BuildNode(string replicaId, TestTopologyProvider topologyProvider, Action<IServiceCollection>? configureExtra = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+        ArgumentNullException.ThrowIfNull(topologyProvider);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddMetrics();
+
+        services.AddDistributedCrdtCore(opt =>
+        {
+            opt.CheckpointIntervalSeconds = 1; // Fast for testing
+            opt.MaintenanceIntervalSeconds = 1; // Fast for testing
+            opt.AntiEntropyIntervalSeconds = 15;
+            opt.ActiveSyncEnabled = true;
+            opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
+        });
+
+        services.AddCrdt()
+                .AddCrdtAotContext(new TopologyTestAotContext())
+                .AddCrdtJsonTypeInfoResolver(TopologyTestJsonContext.Default);
+
+        services.AddDistributedDocumentType<TopologyTestState>("topo-doc");
+        services.AddDistributedCrdtReplica(replicaId, TestMeshId);
+
+        services.Replace(ServiceDescriptor.Scoped<IScopeTopologyProvider>(_ => topologyProvider));
+
+        // Mock P2P Outbound
+        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
+        services.AddSingleton(Mock.Of<IDirectMessageSender>());
+
+        // Mock and construct explicit internal registries resolving localized targeted multi-mesh orchestrations
+        services.AddSingleton<IPeerRegistry, InMemoryPeerRegistry>();
+        services.AddSingleton(new P2pMeshMetadata(TestMeshId));
+
+        configureExtra?.Invoke(services);
+
+        var sp = services.BuildServiceProvider();
+        serviceProviders.Add(sp);
+        return sp;
+    }
+
+    private static async Task WaitUntilAsync(
+        Func<Task<bool>> condition,
+        TimeSpan timeout,
+        int pollIntervalMs = 15,
+        string? timeoutMessage = null)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < timeout)
+        {
+            if (await condition().ConfigureAwait(false))
+            {
+                return;
+            }
+
+            await Task.Delay(pollIntervalMs).ConfigureAwait(false);
+        }
+
+        if (await condition().ConfigureAwait(false))
+        {
+            return;
+        }
+
+        throw new TimeoutException(timeoutMessage ?? $"Condition was not satisfied within {timeout.TotalMilliseconds:F0}ms.");
     }
 }

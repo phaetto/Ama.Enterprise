@@ -17,11 +17,19 @@ using Ama.Enterprise.P2p.Models.Core;
 ///         Console.WriteLine($"Received message {message.MessageId} on mesh {message.MeshId}.");
 ///         return Task.CompletedTask;
 ///     }, cancellationToken);
+///
+///     Console.WriteLine($"Listener bound on local port {listener.LocalPort}.");
 /// }
 /// </code>
 /// </example>
 public interface ITransportListener
 {
+    /// <summary>
+    /// Gets the actual local network port bound by the listener after <see cref="StartListeningAsync"/> completes,
+    /// or <c>0</c> when the listener is stopped or does not bind a local network port.
+    /// </summary>
+    int LocalPort => 0;
+
     /// <summary>
     /// Starts accepting inbound messages and invokes the callback for each valid message received.
     /// </summary>

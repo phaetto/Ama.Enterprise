@@ -27,6 +27,7 @@ using System.Linq;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Collections.Generic;
 
 [CrdtAotType(typeof(DocumentOrchestratorIntegrationTests.DynamicTestState))]
 [CrdtAotType(typeof(DocumentOrchestratorIntegrationTests.AlternateTestState))]
@@ -42,42 +43,60 @@ public sealed partial class DynamicTestJsonContext : JsonSerializerContext
 {
 }
 
-public sealed class DocumentOrchestratorIntegrationTests
+public sealed class DocumentOrchestratorIntegrationTests : IAsyncDisposable
 {
-    public sealed class DynamicTestState
+    private readonly IList<ServiceProvider> serviceProviders = new List<ServiceProvider>();
+    private readonly IList<IHostedService> startedHostedServices = new List<IHostedService>();
+
+    public sealed class DynamicTestState : IEquatable<DynamicTestState>
     {
         public string Id { get; set; } = "default";
         public int Value { get; set; }
+
+        public bool Equals(DynamicTestState? other)
+        {
+            if (other is null)
+            {
+                return false;
+            }
+
+            if (ReferenceEquals(this, other))
+            {
+                return true;
+            }
+
+            return string.Equals(Id, other.Id, StringComparison.Ordinal) && Value == other.Value;
+        }
+
+        public override bool Equals(object? obj) => Equals(obj as DynamicTestState);
+
+        public override int GetHashCode() => HashCode.Combine(Id, Value);
     }
 
-    public sealed class AlternateTestState
+    public sealed class AlternateTestState : IEquatable<AlternateTestState>
     {
         public string Id { get; set; } = "default";
         public string Label { get; set; } = string.Empty;
-    }
 
-    private IServiceProvider BuildNode(Action<IServiceCollection>? configureExtra = null)
-    {
-        var services = new ServiceCollection();
-        services.AddLogging();
+        public bool Equals(AlternateTestState? other)
+        {
+            if (other is null)
+            {
+                return false;
+            }
 
-        services.AddDistributedCrdtCore();
-        services.AddDistributedCrdtReplica("ReplicaA");
+            if (ReferenceEquals(this, other))
+            {
+                return true;
+            }
 
-        services.AddCrdt()
-                .AddCrdtAotContext(new DynamicTestAotContext())
-                .AddCrdtJsonTypeInfoResolver(DynamicTestJsonContext.Default);
+            return string.Equals(Id, other.Id, StringComparison.Ordinal) &&
+                   string.Equals(Label, other.Label, StringComparison.Ordinal);
+        }
 
-        services.AddDistributedDocumentType<DynamicTestState>("dynamic-type");
-        services.AddDistributedDocumentType<AlternateTestState>("alternate-type");
+        public override bool Equals(object? obj) => Equals(obj as AlternateTestState);
 
-        var mockP2p = new Mock<IP2pAlgorithm>();
-        mockP2p.SetReturnsDefault(Task.CompletedTask);
-        services.AddSingleton(mockP2p.Object);
-
-        configureExtra?.Invoke(services);
-
-        return services.BuildServiceProvider();
+        public override int GetHashCode() => HashCode.Combine(Id, Label);
     }
 
     [IntegrationFact]
@@ -485,7 +504,7 @@ public sealed class DocumentOrchestratorIntegrationTests
 
         var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
         var scope = scopeManager.GetOrCreateScope("ReplicaA");
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
+        var initService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single());
 
         // Act
         await initService.StartAsync(CancellationToken.None);
@@ -523,7 +542,7 @@ public sealed class DocumentOrchestratorIntegrationTests
 
         var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
         var scope = scopeManager.GetOrCreateScope("ReplicaA");
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
+        var initService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single());
 
         // Act & Assert
         await Should.ThrowAsync<InvalidOperationException>(() => initService.StartAsync(CancellationToken.None));
@@ -822,6 +841,101 @@ public sealed class DocumentOrchestratorIntegrationTests
         var afterOversizedPatch = observer.GetRecordedBatchSizes(docId);
         afterOversizedPatch.Count.ShouldBe(4);
         afterOversizedPatch[3].ShouldBe(12);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        for (var i = startedHostedServices.Count - 1; i >= 0; i--)
+        {
+            var hostedService = startedHostedServices[i];
+            try
+            {
+                await hostedService.StopAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
+
+            if (hostedService is IAsyncDisposable asyncDisposableService)
+            {
+                try
+                {
+                    await asyncDisposableService.DisposeAsync();
+                }
+                catch
+                {
+                }
+            }
+            else if (hostedService is IDisposable disposableService)
+            {
+                try
+                {
+                    disposableService.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        startedHostedServices.Clear();
+
+        for (var i = serviceProviders.Count - 1; i >= 0; i--)
+        {
+            var provider = serviceProviders[i];
+            try
+            {
+                await provider.DisposeAsync();
+            }
+            catch
+            {
+            }
+        }
+
+        serviceProviders.Clear();
+    }
+
+    private ServiceProvider BuildNode(Action<IServiceCollection>? configureExtra = null)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddMetrics();
+
+        services.AddDistributedCrdtCore(opt =>
+        {
+            opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
+        });
+        services.AddDistributedCrdtReplica("ReplicaA");
+
+        services.AddCrdt()
+                .AddCrdtAotContext(new DynamicTestAotContext())
+                .AddCrdtJsonTypeInfoResolver(DynamicTestJsonContext.Default);
+
+        services.AddDistributedDocumentType<DynamicTestState>("dynamic-type");
+        services.AddDistributedDocumentType<AlternateTestState>("alternate-type");
+
+        var mockP2p = new Mock<IP2pAlgorithm>();
+        mockP2p.SetReturnsDefault(Task.CompletedTask);
+        services.AddSingleton(mockP2p.Object);
+
+        configureExtra?.Invoke(services);
+
+        var provider = services.BuildServiceProvider();
+        serviceProviders.Add(provider);
+        return provider;
+    }
+
+    private THostedService TrackHostedService<THostedService>(THostedService hostedService)
+        where THostedService : class, IHostedService
+    {
+        ArgumentNullException.ThrowIfNull(hostedService);
+        startedHostedServices.Add(hostedService);
+        return hostedService;
     }
 
     private sealed class RecordingPatchObserver : IDocumentPatchObserver

@@ -15,9 +15,11 @@ using Ama.Enterprise.CRDT.Distributed.Models;
 using Ama.Enterprise.CRDT.Distributed.Services;
 using Ama.Enterprise.CRDT.Distributed.Services.Commands;
 using Ama.Enterprise.CRDT.Distributed.Services.Documents;
+using Ama.Enterprise.CRDT.Distributed.Services.Lifecycle;
 using Ama.Enterprise.CRDT.Distributed.Services.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Shouldly;
 using Xunit;
@@ -53,6 +55,7 @@ public sealed class DistributedCrdtOptionsPresetsTests
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
         services.AddDistributedCrdtCore(configure);
 
         using var provider = services.BuildServiceProvider();
@@ -94,6 +97,10 @@ public sealed class DistributedCrdtOptionsPresetsTests
         // Stripe guardrail and watchdog thresholds must always be positive across every preset
         options.MaxCommandSpawnDepth.ShouldBeGreaterThan(0);
         options.StripeWatchdogStallThresholdMilliseconds.ShouldBeGreaterThan(0);
+        if (options.CommandStripeCount.HasValue)
+        {
+            options.CommandStripeCount.Value.ShouldBeGreaterThan(0);
+        }
     }
 
     [Fact]
@@ -276,6 +283,20 @@ public sealed class DistributedCrdtOptionsPresetsTests
             options.StripeWatchdogStallThresholdMilliseconds = -250;
             options.ValidateConfiguration();
         });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.CommandStripeCount = 0;
+            options.ValidateConfiguration();
+        });
+
+        Should.Throw<OptionsValidationException>(() =>
+        {
+            var options = new DistributedCrdtOptions().UseCommonUsage();
+            options.CommandStripeCount = -4;
+            options.ValidateConfiguration();
+        });
     }
 
     [Fact]
@@ -285,6 +306,8 @@ public sealed class DistributedCrdtOptionsPresetsTests
 
         defaults.MaxCommandSpawnDepth.ShouldBe(8);
         defaults.StripeWatchdogStallThresholdMilliseconds.ShouldBe(5_000);
+        defaults.CommandStripeCount.ShouldBeNull();
+        defaults.AzureWebJobsShutdownFilePathOverride.ShouldBeNull();
 #if DEBUG
         defaults.ThrowOnCrossStripeSynchronousWait.ShouldBeTrue();
         defaults.ThrowOnMaxCommandSpawnDepthExceeded.ShouldBeTrue();
@@ -294,6 +317,98 @@ public sealed class DistributedCrdtOptionsPresetsTests
         defaults.ThrowOnMaxCommandSpawnDepthExceeded.ShouldBeFalse();
         defaults.EnableStripeWatchdog.ShouldBeFalse();
 #endif
+    }
+
+    [Fact]
+    public async Task CommandStripeCount_And_AzureWebJobsShutdownFilePathOverride_ShouldValidate_ParticipateInEquality_AndConfigureStripePool()
+    {
+        // 1. Validation & equality for CommandStripeCount and AzureWebJobsShutdownFilePathOverride
+        var baseline = new DistributedCrdtOptions
+        {
+            CommandStripeCount = 6,
+            AzureWebJobsShutdownFilePathOverride = "/var/run/crdt/webjobs.shutdown"
+        }.ValidateConfiguration();
+
+        var identical = new DistributedCrdtOptions
+        {
+            CommandStripeCount = 6,
+            AzureWebJobsShutdownFilePathOverride = "/var/run/crdt/webjobs.shutdown"
+        }.ValidateConfiguration();
+
+        baseline.ShouldBe(identical);
+        baseline.GetHashCode().ShouldBe(identical.GetHashCode());
+
+        var differentStripeCount = new DistributedCrdtOptions
+        {
+            CommandStripeCount = 12,
+            AzureWebJobsShutdownFilePathOverride = "/var/run/crdt/webjobs.shutdown"
+        };
+        baseline.Equals(differentStripeCount).ShouldBeFalse();
+
+        var nullStripeCount = new DistributedCrdtOptions
+        {
+            CommandStripeCount = null,
+            AzureWebJobsShutdownFilePathOverride = "/var/run/crdt/webjobs.shutdown"
+        };
+        baseline.Equals(nullStripeCount).ShouldBeFalse();
+
+        var differentShutdownPath = new DistributedCrdtOptions
+        {
+            CommandStripeCount = 6,
+            AzureWebJobsShutdownFilePathOverride = "/var/run/crdt/other.shutdown"
+        };
+        baseline.Equals(differentShutdownPath).ShouldBeFalse();
+
+        var nullShutdownPath = new DistributedCrdtOptions
+        {
+            CommandStripeCount = 6,
+            AzureWebJobsShutdownFilePathOverride = null
+        };
+        baseline.Equals(nullShutdownPath).ShouldBeFalse();
+
+        // 2. Explicit CommandStripeCount configures DocumentCommandStripePool.StripeCount, while null falls back to ProcessorCount * 2 (min 4)
+        var pinnedServices = new ServiceCollection();
+        pinnedServices.AddLogging();
+        pinnedServices.AddMetrics();
+        pinnedServices.AddDistributedCrdtCore(opt =>
+        {
+            opt.CommandStripeCount = 6;
+            opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.EnableStripeWatchdog = false;
+        });
+
+        await using (var pinnedProvider = pinnedServices.BuildServiceProvider())
+        {
+            var pinnedPool = pinnedProvider.GetRequiredService<IDocumentCommandStripePool>();
+            pinnedPool.StripeCount.ShouldBe(6);
+
+            // Direct constructor guard also rejects unvalidated non-positive CommandStripeCount
+            var telemetry = pinnedProvider.GetRequiredService<IDistributedCrdtTelemetry>();
+            var poolLogger = pinnedProvider.GetRequiredService<ILogger<DocumentCommandStripePool>>();
+            Should.Throw<ArgumentOutOfRangeException>(() =>
+                new DocumentCommandStripePool(
+                    Options.Create(new DistributedCrdtOptions { CommandStripeCount = 0, EnableStripeWatchdog = false }),
+                    telemetry,
+                    poolLogger));
+        }
+
+        var defaultCountServices = new ServiceCollection();
+        defaultCountServices.AddLogging();
+        defaultCountServices.AddMetrics();
+        defaultCountServices.AddDistributedCrdtCore(opt =>
+        {
+            opt.CommandStripeCount = null;
+            opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.EnableStripeWatchdog = false;
+        });
+
+        await using (var defaultProvider = defaultCountServices.BuildServiceProvider())
+        {
+            var defaultPool = defaultProvider.GetRequiredService<IDocumentCommandStripePool>();
+            defaultPool.StripeCount.ShouldBe(Math.Max(4, Environment.ProcessorCount * 2));
+        }
     }
 
     [Fact]
@@ -327,13 +442,20 @@ public sealed class DistributedCrdtOptionsPresetsTests
     }
 
     [Fact]
-    public void SnapshotPullWireModels_And_ExtendedStateSyncMessage_ShouldRoundTripThroughAotSerializers()
+    public async Task SnapshotPullWireModels_And_ExtendedStateSyncMessage_ShouldRoundTripThroughAotSerializers()
     {
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddDistributedCrdtCore();
+        services.AddMetrics();
+        services.AddDistributedCrdtCore(opt =>
+        {
+            opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
+        });
 
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
         var serializer = provider.GetRequiredService<ICrdtSerializer>();
 
         var pullReq = new CrdtSnapshotPullRequestDto
@@ -440,14 +562,22 @@ public sealed class DistributedCrdtOptionsPresetsTests
     }
 
     [Fact]
-    public void CrdtDocumentOrchestrator_InDiScope_ShouldShareSingleScopedDocumentCommandPipeline()
+    public async Task CrdtDocumentOrchestrator_InDiScope_ShouldShareSingleScopedDocumentCommandPipeline()
     {
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddDistributedCrdtCore(o => o.UseDevelopment());
+        services.AddMetrics();
+        services.AddDistributedCrdtCore(o =>
+        {
+            o.UseDevelopment();
+            o.EnableGracefulShutdown = false;
+            o.WatchAzureWebJobsShutdownFile = false;
+            o.EnableStripeWatchdog = false;
+            o.CommandStripeCount = 8;
+        });
         services.AddDistributedCrdtReplica("replica-unified-pipeline");
 
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
         var crdtScopeFactory = provider.GetRequiredService<Ama.CRDT.Services.ICrdtScopeFactory>();
         using var scope = crdtScopeFactory.CreateScope("replica-unified-pipeline");
 
@@ -477,9 +607,17 @@ public sealed class DistributedCrdtOptionsPresetsTests
         // Case 1: Strict custom providers registered BEFORE AddDistributedCrdtCore
         var beforeServices = new ServiceCollection();
         beforeServices.AddLogging();
+        beforeServices.AddMetrics();
         beforeServices.AddSingleton<IDocumentIdProvider, StrictCustomDocumentIdProvider>();
         beforeServices.AddSingleton<IShardIdProvider>(new StrictScopedShardIdProvider("before-shard"));
-        beforeServices.AddDistributedCrdtCore(o => o.UseDevelopment());
+        beforeServices.AddDistributedCrdtCore(o =>
+        {
+            o.UseDevelopment();
+            o.EnableGracefulShutdown = false;
+            o.WatchAzureWebJobsShutdownFile = false;
+            o.EnableStripeWatchdog = false;
+            o.CommandStripeCount = 8;
+        });
         beforeServices.AddDistributedCrdtReplica("replica-before");
         beforeServices.AddCrdt()
             .AddCrdtAotContext(new DynamicTestAotContext())
@@ -489,7 +627,7 @@ public sealed class DistributedCrdtOptionsPresetsTests
         beforeServices.Any(d => d.ImplementationInstance is SystemRegistryShardIdProviderDecorator).ShouldBeFalse();
         beforeServices.Any(d => d.ImplementationInstance is SystemRegistryDocumentIdProviderDecorator).ShouldBeFalse();
 
-        using (var beforeProvider = beforeServices.BuildServiceProvider())
+        await using (var beforeProvider = beforeServices.BuildServiceProvider())
         {
             var scopeManager = beforeProvider.GetRequiredService<DistributedCrdtScopeManager>();
             var scope = scopeManager.GetOrCreateScope("replica-before");
@@ -515,7 +653,15 @@ public sealed class DistributedCrdtOptionsPresetsTests
         var scopedInstancesCreated = 0;
         var afterServices = new ServiceCollection();
         afterServices.AddLogging();
-        afterServices.AddDistributedCrdtCore(o => o.UseDevelopment());
+        afterServices.AddMetrics();
+        afterServices.AddDistributedCrdtCore(o =>
+        {
+            o.UseDevelopment();
+            o.EnableGracefulShutdown = false;
+            o.WatchAzureWebJobsShutdownFile = false;
+            o.EnableStripeWatchdog = false;
+            o.CommandStripeCount = 8;
+        });
         afterServices.AddDistributedCrdtReplica("replica-after-1");
         afterServices.AddDistributedCrdtReplica("replica-after-2");
         afterServices.AddCrdt()
@@ -532,7 +678,7 @@ public sealed class DistributedCrdtOptionsPresetsTests
         afterServices.Any(d => d.ImplementationInstance is SystemRegistryShardIdProviderDecorator).ShouldBeFalse();
         afterServices.Any(d => d.ImplementationInstance is SystemRegistryDocumentIdProviderDecorator).ShouldBeFalse();
 
-        using (var afterProvider = afterServices.BuildServiceProvider())
+        await using (var afterProvider = afterServices.BuildServiceProvider())
         {
             var scopeManager = afterProvider.GetRequiredService<DistributedCrdtScopeManager>();
             var scope1 = scopeManager.GetOrCreateScope("replica-after-1");

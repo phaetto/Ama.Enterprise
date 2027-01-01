@@ -141,10 +141,6 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
         var queueDepth = GetScopePendingCommandCount(orchestrator, commandPipeline) + inboundNetworkDepth;
         var busyThreshold = options.AntiEntropyBusyQueueThreshold;
         var isPipelineOverloaded = (busyThreshold > 0 && queueDepth >= busyThreshold) || inboundNetworkDepth > 0;
-        if (!isPipelineOverloaded)
-        {
-            pullCoordinator?.TriggerBackgroundPullEvaluation(orchestrator);
-        }
 
         var activePullLeases = pullCoordinator?.ActivePullLeaseCount ?? 0;
         var remainingPullItems = pullCoordinator?.EstimatedRemainingPullItems ?? 0;
@@ -176,6 +172,11 @@ public sealed class CrdtAntiEntropyCoordinator : ICrdtAntiEntropyCoordinator
             globalRemainingDocs > totalRemainingSnapshotDocs)
         {
             totalRemainingSnapshotDocs = globalRemainingDocs;
+        }
+
+        if (!isPipelineOverloaded && totalRemainingSnapshotDocs == 0)
+        {
+            pullCoordinator?.TriggerBackgroundPullEvaluation(orchestrator);
         }
 
         var isGlobalLockHeld = Volatile.Read(ref activeAntiEntropyCount) > 0 || isRegistryPullInProgress;

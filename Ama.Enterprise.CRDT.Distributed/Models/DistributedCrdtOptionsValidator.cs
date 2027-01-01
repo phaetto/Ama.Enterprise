@@ -267,6 +267,11 @@ public sealed class DistributedCrdtOptionsValidator : IValidateOptions<Distribut
             AddFailure(ref failures, "StripeWatchdogStallThresholdMilliseconds must be greater than zero.");
         }
 
+        if (options.CommandStripeCount.HasValue && options.CommandStripeCount.Value <= 0)
+        {
+            AddFailure(ref failures, "CommandStripeCount must be greater than zero.");
+        }
+
         return failures is { Count: > 0 }
             ? ValidateOptionsResult.Fail(failures)
             : ValidateOptionsResult.Success;

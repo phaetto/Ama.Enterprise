@@ -126,7 +126,7 @@ public static class ServiceCollectionExtensions
             new PeerHandshakeCoordinator(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<P2pNodeOptions>>(),
-                sp.GetRequiredKeyedService<PeerEndpoint>(key),
+                () => sp.GetRequiredKeyedService<PeerEndpoint>(key),
                 () => sp.GetRequiredKeyedService<IPeerHandshaker>(key),
                 sp.GetRequiredKeyedService<IPeerAuthenticator>(key),
                 sp.GetRequiredKeyedService<IFailureDetector>(key),

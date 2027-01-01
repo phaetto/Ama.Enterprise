@@ -66,7 +66,8 @@ public sealed class AntiEntropyAndPullDecompositionTests
     {
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddDistributedCrdtCore();
+        services.AddMetrics();
+        services.AddDistributedCrdtCore(ConfigureDeterministicTestOptions);
         services.AddDistributedCrdtReplica("node-di");
 
         await using var provider = services.BuildServiceProvider(validateScopes: true);
@@ -89,7 +90,8 @@ public sealed class AntiEntropyAndPullDecompositionTests
     {
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddDistributedCrdtCore();
+        services.AddMetrics();
+        services.AddDistributedCrdtCore(ConfigureDeterministicTestOptions);
         services.AddDistributedCrdtReplica("node-local");
 
         await using var provider = services.BuildServiceProvider();
@@ -135,8 +137,10 @@ public sealed class AntiEntropyAndPullDecompositionTests
     {
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
         services.AddDistributedCrdtCore(opts =>
         {
+            ConfigureDeterministicTestOptions(opts);
             opts.EnableSharding = false;
             opts.RpcRetryDelayMilliseconds = 5;
         });
@@ -195,7 +199,12 @@ public sealed class AntiEntropyAndPullDecompositionTests
 
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddDistributedCrdtCore(opts => opts.JournalMode = CrdtJournalMode.Direct);
+        services.AddMetrics();
+        services.AddDistributedCrdtCore(opts =>
+        {
+            ConfigureDeterministicTestOptions(opts);
+            opts.JournalMode = CrdtJournalMode.Direct;
+        });
         services.RemoveAll<IDistributedCrdtStorage>();
         services.AddScoped(_ => durableStorageMock.Object);
         services.AddDistributedCrdtReplica("node-durable");
@@ -249,7 +258,12 @@ public sealed class AntiEntropyAndPullDecompositionTests
 
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddDistributedCrdtCore(opts => opts.EnableSharding = false);
+        services.AddMetrics();
+        services.AddDistributedCrdtCore(opts =>
+        {
+            ConfigureDeterministicTestOptions(opts);
+            opts.EnableSharding = false;
+        });
         services.AddCrdt()
             .AddCrdtAotContext(new PullDecompositionTestCrdtAotContext())
             .AddCrdtJsonTypeInfoResolver(PullDecompositionTestJsonContext.Default);
@@ -303,5 +317,17 @@ public sealed class AntiEntropyAndPullDecompositionTests
         pullRes.Status.ShouldBe(CrdtSnapshotPullStatus.Ok);
         pullRes.Documents.ShouldNotBeNull();
         pullRes.Documents.ShouldContain(d => d.DocumentId == "doc-pull-1" && d.TypeAlias == "pull-doc");
+    }
+
+    private static void ConfigureDeterministicTestOptions(DistributedCrdtOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        options.EnableGracefulShutdown = false;
+        options.WatchAzureWebJobsShutdownFile = false;
+        options.ThrowOnCrossStripeSynchronousWait = true;
+        options.ThrowOnMaxCommandSpawnDepthExceeded = true;
+        options.EnableStripeWatchdog = false;
+        options.CommandStripeCount = 8;
     }
 }

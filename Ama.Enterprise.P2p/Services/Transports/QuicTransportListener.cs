@@ -35,6 +35,7 @@ public sealed class QuicTransportListener : ITransportListener, IAsyncDisposable
     private CancellationTokenSource? listenerCts;
     private Task? listeningTask;
     private int disposedState;
+    private int localPort;
 
     private readonly Meter meter;
     private readonly Counter<long> messagesReceivedCounter;
@@ -71,6 +72,9 @@ public sealed class QuicTransportListener : ITransportListener, IAsyncDisposable
             "bytes", 
             "Size of inbound QUIC payload in bytes");
     }
+
+    /// <inheritdoc />
+    public int LocalPort => Volatile.Read(ref localPort);
 
     /// <inheritdoc />
     public async Task StartListeningAsync(Func<IMeshMessage, Task> onMessageReceived, CancellationToken cancellationToken)
@@ -125,10 +129,12 @@ public sealed class QuicTransportListener : ITransportListener, IAsyncDisposable
             };
 
             quicListener = await QuicListener.ListenAsync(listenerOptions, listenerCts.Token).ConfigureAwait(false);
+            Volatile.Write(ref localPort, quicListener.LocalEndPoint.Port);
             logger.LogInformation("[{MeshId}] Listening for QUIC TLS 1.3 P2P traffic on {EndPoint}", meshId, quicListener.LocalEndPoint);
         }
         catch (Exception ex) when (ex is QuicException or SocketException)
         {
+            Volatile.Write(ref localPort, 0);
             listenerCts.Dispose();
             listenerCts = null;
             logger.LogError(ex, "[{MeshId}] Failed to bind QUIC listener on {Host}:{Port}.", meshId, options.ListenHost, options.ListenPort);
@@ -161,6 +167,7 @@ public sealed class QuicTransportListener : ITransportListener, IAsyncDisposable
         }
 
         var listener = Interlocked.Exchange(ref quicListener, null);
+        Volatile.Write(ref localPort, 0);
         if (listener is not null)
         {
             await SafeDisposeListenerAsync(listener).ConfigureAwait(false);
@@ -197,6 +204,7 @@ public sealed class QuicTransportListener : ITransportListener, IAsyncDisposable
         }
 
         var listener = Interlocked.Exchange(ref quicListener, null);
+        Volatile.Write(ref localPort, 0);
         if (listener is not null)
         {
             await SafeDisposeListenerAsync(listener).ConfigureAwait(false);
@@ -230,6 +238,7 @@ public sealed class QuicTransportListener : ITransportListener, IAsyncDisposable
         Interlocked.Exchange(ref listeningTask, null);
 
         var listener = Interlocked.Exchange(ref quicListener, null);
+        Volatile.Write(ref localPort, 0);
         if (listener is not null)
         {
             _ = SafeDisposeListenerAsync(listener);

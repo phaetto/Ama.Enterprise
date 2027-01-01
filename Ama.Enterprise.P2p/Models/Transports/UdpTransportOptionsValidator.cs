@@ -5,7 +5,7 @@ using System.Net;
 using Microsoft.Extensions.Options;
 
 /// <summary>
-/// Validates <see cref="UdpTransportOptions"/> to ensure valid host bindings, port ranges, concurrency bounds, and send timeouts.
+/// Validates <see cref="UdpTransportOptions"/> to ensure valid host bindings, port ranges (including <c>0</c> for OS-assigned ephemeral ports), concurrency bounds, and send timeouts.
 /// </summary>
 public sealed class UdpTransportOptionsValidator : IValidateOptions<UdpTransportOptions>
 {
@@ -22,9 +22,9 @@ public sealed class UdpTransportOptionsValidator : IValidateOptions<UdpTransport
             return ValidateOptionsResult.Fail($"{nameof(options.ListenHost)} cannot be null or whitespace.");
         }
 
-        if (options.ListenPort < IPEndPoint.MinPort || options.ListenPort > IPEndPoint.MaxPort)
+        if (options.ListenPort < 0 || options.ListenPort > IPEndPoint.MaxPort)
         {
-            return ValidateOptionsResult.Fail($"{nameof(options.ListenPort)} must be between {IPEndPoint.MinPort} and {IPEndPoint.MaxPort}.");
+            return ValidateOptionsResult.Fail($"{nameof(options.ListenPort)} must be between 0 (OS-assigned ephemeral port) and {IPEndPoint.MaxPort}.");
         }
 
         if (options.SendTimeout <= TimeSpan.Zero)

@@ -47,14 +47,17 @@ public static class QuicTransportServiceCollectionExtensions
 
         builder.Services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<QuicTransportOptions>, QuicTransportOptionsValidator>());
 
-        builder.Services.AddKeyedSingleton<PeerEndpoint>(meshId, (sp, key) =>
+        builder.Services.AddKeyedTransient<PeerEndpoint>(meshId, (sp, key) =>
         {
             var options = sp.GetRequiredService<IOptionsMonitor<QuicTransportOptions>>().Get((string)key!);
             var host = string.Equals(options.ListenHost, "+", StringComparison.OrdinalIgnoreCase)
                 ? "localhost"
                 : options.ListenHost;
+            var port = options.ListenPort > 0
+                ? options.ListenPort
+                : (sp.GetKeyedService<QuicTransportListener>(key)?.LocalPort ?? 0);
 
-            return new QuicPeerEndpoint(CrdtStringPool.Shared.GetOrAdd(host), options.ListenPort);
+            return new QuicPeerEndpoint(CrdtStringPool.Shared.GetOrAdd(host), port);
         });
 
         builder.Services.AddKeyedSingleton<ITransport>(meshId, (sp, key) =>
@@ -70,12 +73,16 @@ public static class QuicTransportServiceCollectionExtensions
             return transport;
         });
 
-        builder.Services.AddKeyedSingleton<ITransportListener>(meshId, (sp, key) =>
+        builder.Services.AddKeyedSingleton<QuicTransportListener>(meshId, (sp, key) =>
             new QuicTransportListener(
                 CrdtStringPool.Shared.GetOrAdd((string)key!),
                 sp.GetRequiredService<IOptionsMonitor<QuicTransportOptions>>(),
                 sp.GetRequiredKeyedService<IMeshWireEncoder>(key),
-                sp.GetRequiredService<ILogger<QuicTransportListener>>()));
+                sp.GetRequiredService<ILogger<QuicTransportListener>>(),
+                sp.GetService<System.Diagnostics.Metrics.IMeterFactory>()));
+
+        builder.Services.AddKeyedSingleton<ITransportListener>(meshId, (sp, key) =>
+            sp.GetRequiredKeyedService<QuicTransportListener>(key));
 
         return builder;
     }

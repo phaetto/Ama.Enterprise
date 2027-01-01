@@ -34,6 +34,7 @@ public sealed class UdpTransportListener : ITransportListener, IDisposable
     private Task? listeningTask;
     private long nextDatagramTaskId;
     private int disposedState;
+    private int localPort;
 
     private readonly Meter meter;
     private readonly Counter<long> messagesReceivedCounter;
@@ -72,6 +73,9 @@ public sealed class UdpTransportListener : ITransportListener, IDisposable
     }
 
     /// <inheritdoc />
+    public int LocalPort => Volatile.Read(ref localPort);
+
+    /// <inheritdoc />
     public async Task StartListeningAsync(Func<IMeshMessage, Task> onMessageReceived, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposedState) != 0, this);
@@ -97,10 +101,16 @@ public sealed class UdpTransportListener : ITransportListener, IDisposable
                 udpClient = new UdpClient(new IPEndPoint(address, options.ListenPort));
             }
 
-            logger.LogInformation("[{MeshId}] Listening for UDP P2P traffic on {Host}:{Port}", meshId, options.ListenHost, options.ListenPort);
+            var boundPort = (udpClient.Client.LocalEndPoint as IPEndPoint)?.Port ?? options.ListenPort;
+            Volatile.Write(ref localPort, boundPort);
+
+            logger.LogInformation("[{MeshId}] Listening for UDP P2P traffic on {Host}:{Port}", meshId, options.ListenHost, boundPort);
         }
         catch (SocketException ex)
         {
+            Volatile.Write(ref localPort, 0);
+            udpClient?.Close();
+            udpClient = null;
             listenerCts.Dispose();
             listenerCts = null;
             datagramConcurrencyGate = null;
@@ -126,6 +136,7 @@ public sealed class UdpTransportListener : ITransportListener, IDisposable
 
         var client = Interlocked.Exchange(ref udpClient, null);
         client?.Close();
+        Volatile.Write(ref localPort, 0);
 
         var task = Interlocked.Exchange(ref listeningTask, null);
         if (task is not null)
@@ -179,6 +190,7 @@ public sealed class UdpTransportListener : ITransportListener, IDisposable
 
         var client = Interlocked.Exchange(ref udpClient, null);
         client?.Close();
+        Volatile.Write(ref localPort, 0);
 
         meter.Dispose();
     }

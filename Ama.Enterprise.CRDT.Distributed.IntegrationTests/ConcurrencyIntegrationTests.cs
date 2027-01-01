@@ -25,6 +25,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Moq;
 using Shouldly;
+using Microsoft.Extensions.Hosting;
 
 [CrdtAotType(typeof(ConcurrencyIntegrationTests.ConcurrencyTestState))]
 public sealed partial class ConcurrencyTestAotContext : CrdtAotContext
@@ -37,8 +38,11 @@ public sealed partial class ConcurrencyTestJsonContext : JsonSerializerContext
 {
 }
 
-public sealed class ConcurrencyIntegrationTests
+public sealed class ConcurrencyIntegrationTests : IAsyncDisposable
 {
+    private readonly IList<ServiceProvider> serviceProviders = new List<ServiceProvider>();
+    private readonly IList<IHostedService> startedHostedServices = new List<IHostedService>();
+
     public sealed class ConcurrencyTestState : IEquatable<ConcurrencyTestState>
     {
         public string Id { get; set; } = "concurrent-doc";
@@ -53,36 +57,6 @@ public sealed class ConcurrencyIntegrationTests
 
         public override bool Equals(object? obj) => Equals(obj as ConcurrencyTestState);
         public override int GetHashCode() => HashCode.Combine(Id, Data);
-    }
-
-    private IServiceProvider BuildNode(string replicaId, Action<IServiceCollection>? configureExtra = null)
-    {
-        var services = new ServiceCollection();
-        services.AddLogging();
-
-        services.AddDistributedCrdtCore(opt =>
-        {
-            opt.CheckpointIntervalSeconds = 30;
-            opt.AntiEntropyIntervalSeconds = 15;
-            opt.ActiveSyncEnabled = true;
-            opt.ActiveSyncDebounceMilliseconds = 0; // Disable debouncing for immediate observer broadcast tracking in tests
-        });
-
-        services.AddDistributedCrdtReplica(replicaId);
-
-        services.AddCrdt()
-                .AddCrdtAotContext(new ConcurrencyTestAotContext())
-                .AddCrdtJsonTypeInfoResolver(ConcurrencyTestJsonContext.Default);
-
-        services.AddDistributedDocumentType<ConcurrencyTestState>("concurrent-doc");
-        services.AddDistributedCrdtReplica(replicaId, "TestMesh");
-        
-        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
-        services.AddSingleton(Mock.Of<IDirectMessageSender>());
-
-        configureExtra?.Invoke(services);
-
-        return services.BuildServiceProvider();
     }
 
     [IntegrationFact]
@@ -908,6 +882,99 @@ public sealed class ConcurrencyIntegrationTests
             dvvSnapshot[shardId].Versions["Replica1"].ShouldBe(ExpectedOpsPerShard);
             (dvvSnapshot[shardId].Dots.TryGetValue("Replica1", out var dots) ? dots.Count : 0).ShouldBe(0);
         }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        for (var i = startedHostedServices.Count - 1; i >= 0; i--)
+        {
+            var hostedService = startedHostedServices[i];
+            try
+            {
+                await hostedService.StopAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
+
+            if (hostedService is IAsyncDisposable asyncDisposableService)
+            {
+                try
+                {
+                    await asyncDisposableService.DisposeAsync();
+                }
+                catch
+                {
+                }
+            }
+            else if (hostedService is IDisposable disposableService)
+            {
+                try
+                {
+                    disposableService.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        startedHostedServices.Clear();
+
+        for (var i = serviceProviders.Count - 1; i >= 0; i--)
+        {
+            var provider = serviceProviders[i];
+            try
+            {
+                await provider.DisposeAsync();
+            }
+            catch
+            {
+            }
+        }
+
+        serviceProviders.Clear();
+    }
+
+    private ServiceProvider BuildNode(string replicaId, Action<IServiceCollection>? configureExtra = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddMetrics();
+
+        services.AddDistributedCrdtCore(opt =>
+        {
+            opt.CheckpointIntervalSeconds = 30;
+            opt.AntiEntropyIntervalSeconds = 15;
+            opt.ActiveSyncEnabled = true;
+            opt.ActiveSyncDebounceMilliseconds = 0; // Disable debouncing for immediate observer broadcast tracking in tests
+            opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
+        });
+
+        services.AddDistributedCrdtReplica(replicaId);
+
+        services.AddCrdt()
+                .AddCrdtAotContext(new ConcurrencyTestAotContext())
+                .AddCrdtJsonTypeInfoResolver(ConcurrencyTestJsonContext.Default);
+
+        services.AddDistributedDocumentType<ConcurrencyTestState>("concurrent-doc");
+        services.AddDistributedCrdtReplica(replicaId, "TestMesh");
+
+        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
+        services.AddSingleton(Mock.Of<IDirectMessageSender>());
+
+        configureExtra?.Invoke(services);
+
+        var provider = services.BuildServiceProvider();
+        serviceProviders.Add(provider);
+        return provider;
     }
 
     private sealed class PriorityPreemptionProbeTarget : IDocumentCommandTarget

@@ -42,6 +42,7 @@
     <File Path="README.md" />
   </Folder>
   <Folder Name="/Tooling/">
+    <Project Path="Ama.Enterprise.Project.Tests.Common.UnitTests/Ama.Enterprise.Project.Tests.Common.UnitTests.csproj" />
     <Project Path="Ama.Enterprise.Project.Tests.Common/Ama.Enterprise.Project.Tests.Common.csproj" Id="9bf82d30-d760-4e80-976f-f0e53086c9bd" />
   </Folder>
   <Project Path="Ama.Enterprise.CRDT.Distributed.IntegrationTests/Ama.Enterprise.CRDT.Distributed.IntegrationTests.csproj" Id="723052c7-e569-4f76-a331-cb2c00551502" />

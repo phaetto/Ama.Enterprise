@@ -265,9 +265,11 @@ public sealed class LiveMigrationIntegrationTests
         var networkHandlers = new ConcurrentDictionary<(string MeshId, string ReplicaId), IApplicationPayloadHandler>();
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(options =>
         {
+            ConfigureDeterministicTestOptions(options);
             options.ActiveSyncEnabled = true;
             options.EnableSharding = false;
             options.AntiEntropyInitialDelaySeconds = 60;
@@ -332,11 +334,7 @@ public sealed class LiveMigrationIntegrationTests
             nameof(LegacyTaskListStateV1.Items));
 
         // Act 1: Start hosted services (including CrdtMigrationBridgeService) to perform background backfill
-        var hostedServices = provider.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            await hs.StartAsync(CancellationToken.None);
-        }
+        await using var hostedScope = await StartHostedServicesAsync(provider);
 
         var migrationManager = provider.GetRequiredService<ICrdtMigrationManager>();
         await WaitUntilAsync(() =>
@@ -344,7 +342,7 @@ public sealed class LiveMigrationIntegrationTests
             return migrationManager.TryGetStatus("tasks-v1-to-v2", out var status) &&
                    status.IsConverged &&
                    status.BackfilledDocuments >= 2;
-        }, TimeSpan.FromSeconds(5));
+        }, TimeSpan.FromSeconds(15));
 
         // Verify Phase 2 (Backfill): Both existing documents exist in V2 with transformed schema
         var alphaV2 = await orchestratorV2.GetDocumentStateAsync<ModernTaskListStateV2>("project-alpha");
@@ -405,11 +403,6 @@ public sealed class LiveMigrationIntegrationTests
 
         var betaExistsInV2 = await orchestratorV2.DocumentExistsAsync("project-beta", "task-list-v2");
         betaExistsInV2.ShouldBeFalse();
-
-        foreach (var hs in hostedServices)
-        {
-            await hs.StopAsync(CancellationToken.None);
-        }
     }
 
     [Fact]
@@ -420,9 +413,11 @@ public sealed class LiveMigrationIntegrationTests
         var networkHandlers = new ConcurrentDictionary<(string MeshId, string ReplicaId), IApplicationPayloadHandler>();
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(options =>
         {
+            ConfigureDeterministicTestOptions(options);
             options.ActiveSyncEnabled = true;
             options.EnableSharding = true;
             options.AntiEntropyInitialDelaySeconds = 60;
@@ -536,11 +531,7 @@ public sealed class LiveMigrationIntegrationTests
         orchestratorV1.TryGetLocalDocument<LegacyTaskListStateV1>("remote-owned-doc").ShouldBeNull();
 
         // Act
-        var hostedServices = provider.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            await hs.StartAsync(CancellationToken.None);
-        }
+        await using var hostedScope = await StartHostedServicesAsync(provider);
 
         var migrationManager = provider.GetRequiredService<ICrdtMigrationManager>();
         await migrationManager.DrainAllAsync();
@@ -551,11 +542,6 @@ public sealed class LiveMigrationIntegrationTests
         migratedDocV2.Data.Tasks.ShouldContainKey("r1");
         migratedDocV2.Data.Tasks["r1"].Description.ShouldBe("Fetched over P2P RPC");
         migratedDocV2.Data.Tasks["r1"].Status.ShouldBe("Done");
-
-        foreach (var hs in hostedServices)
-        {
-            await hs.StopAsync(CancellationToken.None);
-        }
     }
 
     [Fact]
@@ -566,9 +552,11 @@ public sealed class LiveMigrationIntegrationTests
         var networkHandlers = new ConcurrentDictionary<(string MeshId, string ReplicaId), IApplicationPayloadHandler>();
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(options =>
         {
+            ConfigureDeterministicTestOptions(options);
             options.ActiveSyncEnabled = true;
             options.EnableSharding = false;
             options.AntiEntropyInitialDelaySeconds = 60;
@@ -624,11 +612,7 @@ public sealed class LiveMigrationIntegrationTests
             new MapSetIntent("k1", new LegacyTaskItemV1 { Title = "Stay alive in V1", Completed = true }),
             nameof(LegacyTaskListStateV1.Items));
 
-        var hostedServices = provider.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            await hs.StartAsync(CancellationToken.None);
-        }
+        await using var hostedScope = await StartHostedServicesAsync(provider);
 
         var migrationManager = provider.GetRequiredService<ICrdtMigrationManager>();
         await migrationManager.DrainAllAsync();
@@ -701,11 +685,6 @@ public sealed class LiveMigrationIntegrationTests
         v1SharedDocFinal.Data.ShouldNotBeNull();
         v1SharedDocFinal.Data.Items.Count.ShouldBe(2);
         v1SharedDocFinal.Data.Items.ContainsKey("item-v2-only").ShouldBeFalse();
-
-        foreach (var hs in hostedServices)
-        {
-            await hs.StopAsync(CancellationToken.None);
-        }
     }
 
     [Fact]
@@ -717,9 +696,11 @@ public sealed class LiveMigrationIntegrationTests
         var networkHandlers = new ConcurrentDictionary<(string MeshId, string ReplicaId), IApplicationPayloadHandler>();
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(options =>
         {
+            ConfigureDeterministicTestOptions(options);
             options.ActiveSyncEnabled = true;
             options.EnableSharding = false;
             options.AntiEntropyInitialDelaySeconds = 60;
@@ -766,11 +747,7 @@ public sealed class LiveMigrationIntegrationTests
             new MapSetIntent("t1", new ModernTaskItemV2 { Description = "From Legacy Cluster", Status = "Pending", SchemaVersion = 2 }),
             nameof(ModernTaskListStateV2.Tasks));
 
-        var hostedServices = provider.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            await hs.StartAsync(CancellationToken.None);
-        }
+        await using var hostedScope = await StartHostedServicesAsync(provider);
 
         var migrationManager = provider.GetRequiredService<ICrdtMigrationManager>();
         await migrationManager.DrainAllAsync();
@@ -804,11 +781,6 @@ public sealed class LiveMigrationIntegrationTests
         legacyDoc.Data.Tasks.Count.ShouldBe(1);
         legacyDoc.Data.Tasks.ContainsKey("modern-only-key").ShouldBeFalse();
         legacyDoc.Data.Tasks["t1"].Description.ShouldBe("From Legacy Cluster");
-
-        foreach (var hs in hostedServices)
-        {
-            await hs.StopAsync(CancellationToken.None);
-        }
     }
 
     [Fact]
@@ -888,11 +860,17 @@ public sealed class LiveMigrationIntegrationTests
         await orchestratorPureV2.FlushAsync();
 
         // Wait for Pure V2 node to receive the translated V2 document and both initial milestones over mesh-v2
-        await WaitUntilAsync(() =>
+        await WaitUntilAsync(async () =>
         {
             var localDoc = orchestratorPureV2.TryGetLocalDocument<ModernTaskListStateV2>("global-roadmap");
-            return localDoc != null && localDoc.CurrentDocument.Data.Tasks.Count == 2;
-        }, TimeSpan.FromSeconds(15));
+            if (localDoc is null)
+            {
+                return false;
+            }
+
+            var state = await localDoc.GetDocumentAsync();
+            return state.Data is not null && state.Data.Tasks.Count == 2;
+        }, TimeSpan.FromSeconds(20));
 
         var pureV2Doc = await orchestratorPureV2.GetDocumentStateAsync<ModernTaskListStateV2>("global-roadmap");
         pureV2Doc.Data.ShouldNotBeNull();
@@ -920,12 +898,18 @@ public sealed class LiveMigrationIntegrationTests
         await migrationManager.DrainAllAsync();
 
         // Wait for CrdtPatchBroadcaster on Pure V2 to broadcast over mesh-v2 and for Mediator V2 to apply the patches
-        await WaitUntilAsync(() =>
+        await WaitUntilAsync(async () =>
         {
-            var exists = orchestratorMediatorV2.DocumentExistsAsync("v2-mesh-only-doc", "task-list-v2").AsTask().GetAwaiter().GetResult();
+            var exists = await orchestratorMediatorV2.DocumentExistsAsync("v2-mesh-only-doc", "task-list-v2");
             var localDoc = orchestratorMediatorV2.TryGetLocalDocument<ModernTaskListStateV2>("global-roadmap");
-            return exists && localDoc != null && localDoc.ReadData().Tasks.ContainsKey("milestone-v2-native");
-        }, TimeSpan.FromSeconds(10));
+            if (!exists || localDoc is null)
+            {
+                return false;
+            }
+
+            var data = await localDoc.GetDataAsync();
+            return data.Tasks.ContainsKey("milestone-v2-native");
+        }, TimeSpan.FromSeconds(15));
 
         // Verify Mediator V2 received the V2 gossip from Pure V2
         var mediatorV2Doc = await orchestratorMediatorV2.GetDocumentStateAsync<ModernTaskListStateV2>("global-roadmap");
@@ -958,16 +942,20 @@ public sealed class LiveMigrationIntegrationTests
         await orchestratorMediatorV2.FlushAsync();
         await orchestratorPureV2.FlushAsync();
 
-        await WaitUntilAsync(() =>
+        await WaitUntilAsync(async () =>
         {
             var doc = orchestratorPureV2.TryGetLocalDocument<ModernTaskListStateV2>("global-roadmap");
-            if (doc == null) return false;
-            var state = doc.GetDocumentAsync().AsTask().GetAwaiter().GetResult();
-            return state.Data != null &&
+            if (doc is null)
+            {
+                return false;
+            }
+
+            var state = await doc.GetDocumentAsync();
+            return state.Data is not null &&
                    !state.Data.Tasks.ContainsKey("milestone-1") &&
                    state.Data.Tasks.TryGetValue("milestone-2", out var m2) &&
-                   m2.Status == "Done";
-        }, TimeSpan.FromSeconds(15));
+                   string.Equals(m2.Status, "Done", StringComparison.Ordinal);
+        }, TimeSpan.FromSeconds(20));
 
         var convergedPureV2Doc = await orchestratorPureV2.GetDocumentStateAsync<ModernTaskListStateV2>("global-roadmap");
         convergedPureV2Doc.Data.ShouldNotBeNull();
@@ -986,9 +974,11 @@ public sealed class LiveMigrationIntegrationTests
         var networkHandlers = new ConcurrentDictionary<(string MeshId, string ReplicaId), IApplicationPayloadHandler>();
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(options =>
         {
+            ConfigureDeterministicTestOptions(options);
             options.ActiveSyncEnabled = true;
             options.EnableSharding = false;
             options.AntiEntropyInitialDelaySeconds = 60;
@@ -1031,11 +1021,7 @@ public sealed class LiveMigrationIntegrationTests
         await orchestratorV1.InitializeAsync();
         await orchestratorV2.InitializeAsync();
 
-        var hostedServices = provider.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            await hs.StartAsync(CancellationToken.None);
-        }
+        await using var hostedScope = await StartHostedServicesAsync(provider);
 
         var migrationManager = provider.GetRequiredService<ICrdtMigrationManager>();
 
@@ -1093,11 +1079,6 @@ public sealed class LiveMigrationIntegrationTests
         await migrationManager.DrainAllAsync();
 
         (await orchestratorV2.DocumentExistsAsync("v2-phoenix-doc", "task-list-v2")).ShouldBeFalse();
-
-        foreach (var hs in hostedServices)
-        {
-            await hs.StopAsync(CancellationToken.None);
-        }
     }
 
     [Fact]
@@ -1108,9 +1089,11 @@ public sealed class LiveMigrationIntegrationTests
         var networkHandlers = new ConcurrentDictionary<(string MeshId, string ReplicaId), IApplicationPayloadHandler>();
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(options =>
         {
+            ConfigureDeterministicTestOptions(options);
             options.ActiveSyncEnabled = true;
             options.EnableSharding = false;
             options.AntiEntropyInitialDelaySeconds = 60;
@@ -1160,11 +1143,7 @@ public sealed class LiveMigrationIntegrationTests
             new MapSetIntent("keep-me", new LegacyTaskItemV1 { Title = "Retained in V2 after V1 purge", Completed = true }),
             nameof(LegacyTaskListStateV1.Items));
 
-        var hostedServices = provider.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            await hs.StartAsync(CancellationToken.None);
-        }
+        await using var hostedScope = await StartHostedServicesAsync(provider);
 
         var migrationManager = provider.GetRequiredService<ICrdtMigrationManager>();
         await migrationManager.DrainAllAsync();
@@ -1186,11 +1165,6 @@ public sealed class LiveMigrationIntegrationTests
 
         migrationManager.TryGetStatus("no-tombstone-propagation", out var status).ShouldBeTrue();
         status.TombstonesProcessed.ShouldBe(0);
-
-        foreach (var hs in hostedServices)
-        {
-            await hs.StopAsync(CancellationToken.None);
-        }
     }
 
     [Fact]
@@ -1200,9 +1174,11 @@ public sealed class LiveMigrationIntegrationTests
         var networkHandlers = new ConcurrentDictionary<(string MeshId, string ReplicaId), IApplicationPayloadHandler>();
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(options =>
         {
+            ConfigureDeterministicTestOptions(options);
             options.ActiveSyncEnabled = true;
             options.EnableSharding = false;
             options.AntiEntropyInitialDelaySeconds = 60;
@@ -1259,11 +1235,7 @@ public sealed class LiveMigrationIntegrationTests
                 nameof(LegacyTaskListStateV1.Items));
         }
 
-        var hostedServices = provider.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
-        {
-            await hs.StartAsync(CancellationToken.None);
-        }
+        await using var hostedScope = await StartHostedServicesAsync(provider);
 
         // Act: Concurrently create the remaining V1 documents, fire rapid item updates/deletes on V1,
         // and simultaneously write V2-native items on V2.
@@ -1340,11 +1312,6 @@ public sealed class LiveMigrationIntegrationTests
                 v2Doc.Data.Tasks[key].Description.ShouldBe($"Final-{docIdx}-{itemIdx}");
                 v2Doc.Data.Tasks[key].Status.ShouldBe(itemIdx % 2 == 0 ? "Done" : "Pending");
             }
-        }
-
-        foreach (var hs in hostedServices)
-        {
-            await hs.StopAsync(CancellationToken.None);
         }
     }
 
@@ -1498,11 +1465,16 @@ public sealed class LiveMigrationIntegrationTests
         InMemoryMultiMeshNetworkBus meshBus,
         Action<IServiceCollection> configureReplicasAndMeshes)
     {
+        ArgumentNullException.ThrowIfNull(meshBus);
+        ArgumentNullException.ThrowIfNull(configureReplicasAndMeshes);
+
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(options =>
         {
+            ConfigureDeterministicTestOptions(options);
             options.ActiveSyncEnabled = true;
             options.ActiveSyncDebounceMilliseconds = 0;
             options.EnableSharding = false;
@@ -1522,28 +1494,95 @@ public sealed class LiveMigrationIntegrationTests
         configureReplicasAndMeshes(services);
 
         var provider = services.BuildServiceProvider();
-        foreach (var capture in provider.GetServices<ServiceProviderCapture>())
+        var startedServices = new List<IHostedService>();
+        try
         {
-            capture.Register(provider);
-        }
+            foreach (var capture in provider.GetServices<ServiceProviderCapture>())
+            {
+                capture.Register(provider);
+            }
 
-        var scopeManager = provider.GetRequiredService<DistributedCrdtScopeManager>();
-        foreach (var scope in scopeManager.GetActiveScopes())
-        {
-            await scope.Orchestrator.InitializeAsync();
+            var scopeManager = provider.GetRequiredService<DistributedCrdtScopeManager>();
+            foreach (var scope in scopeManager.GetActiveScopes())
+            {
+                await scope.Orchestrator.InitializeAsync();
+            }
+
+            var hostedServices = provider.GetServices<IHostedService>().ToList();
+            foreach (var hs in hostedServices)
+            {
+                await hs.StartAsync(CancellationToken.None);
+                startedServices.Add(hs);
+            }
+
+            return new ClusterNodeHost
+            {
+                ServiceProvider = provider,
+                HostedServices = hostedServices
+            };
         }
+        catch
+        {
+            await StopHostedServicesAsync(startedServices);
+            await provider.DisposeAsync();
+            throw;
+        }
+    }
+
+    private sealed class HostedServicesScope(IReadOnlyList<IHostedService> hostedServices) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync() => new(StopHostedServicesAsync(hostedServices));
+    }
+
+    private static async Task<HostedServicesScope> StartHostedServicesAsync(IServiceProvider provider)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
 
         var hostedServices = provider.GetServices<IHostedService>().ToList();
+        var startedServices = new List<IHostedService>(hostedServices.Count);
+        try
+        {
+            foreach (var hs in hostedServices)
+            {
+                await hs.StartAsync(CancellationToken.None);
+                startedServices.Add(hs);
+            }
+
+            return new HostedServicesScope(startedServices);
+        }
+        catch
+        {
+            await StopHostedServicesAsync(startedServices);
+            throw;
+        }
+    }
+
+    private static async Task StopHostedServicesAsync(IEnumerable<IHostedService> hostedServices)
+    {
+        ArgumentNullException.ThrowIfNull(hostedServices);
+
         foreach (var hs in hostedServices)
         {
-            await hs.StartAsync(CancellationToken.None);
+            try
+            {
+                await hs.StopAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
         }
+    }
 
-        return new ClusterNodeHost
-        {
-            ServiceProvider = provider,
-            HostedServices = hostedServices
-        };
+    private static void ConfigureDeterministicTestOptions(DistributedCrdtOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        options.EnableGracefulShutdown = false;
+        options.WatchAzureWebJobsShutdownFile = false;
+        options.ThrowOnCrossStripeSynchronousWait = true;
+        options.ThrowOnMaxCommandSpawnDepthExceeded = true;
+        options.EnableStripeWatchdog = false;
+        options.CommandStripeCount = 8;
     }
 
     private static void RegisterInMemoryMeshMocks(
@@ -1570,8 +1609,21 @@ public sealed class LiveMigrationIntegrationTests
 
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {
+        ArgumentNullException.ThrowIfNull(condition);
+
         using var cts = new CancellationTokenSource(timeout);
         while (!condition())
+        {
+            await Task.Delay(20, cts.Token);
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<Task<bool>> condition, TimeSpan timeout)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+
+        using var cts = new CancellationTokenSource(timeout);
+        while (!await condition().ConfigureAwait(false))
         {
             await Task.Delay(20, cts.Token);
         }

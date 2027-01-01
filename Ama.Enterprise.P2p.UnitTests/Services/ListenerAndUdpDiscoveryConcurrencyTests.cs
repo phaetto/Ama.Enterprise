@@ -15,6 +15,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Ama.CRDT.Extensions;
 using Ama.CRDT.Services.Serialization;
+using Ama.Enterprise.P2p.Extensions;
 using Ama.Enterprise.P2p.Models;
 using Ama.Enterprise.P2p.Models.Algorithms;
 using Ama.Enterprise.P2p.Models.Core;
@@ -205,6 +206,194 @@ public sealed class ListenerAndUdpDiscoveryConcurrencyTests
             await quicListener.StartListeningAsync(_ => Task.CompletedTask, CancellationToken.None);
             await quicListener.StopListeningAsync(CancellationToken.None);
         }
+    }
+
+    [Fact]
+    public async Task TcpTransportListener_WithEphemeralPortZero_ShouldExposeBoundLocalPort_AndAdvertiseViaEndpointAndHandshake()
+    {
+        var services = new ServiceCollection();
+        services.AddCrdt();
+        services.AddLogging();
+        services.AddP2pMesh(TestMeshId, o => o.LocalPeerId = Guid.NewGuid())
+            .AddGossipNetwork()
+            .AddTcpTransport(o =>
+            {
+                o.ListenHost = "127.0.0.1";
+                o.ListenPort = 0;
+            });
+
+        await using var provider = services.BuildServiceProvider();
+
+        var coordinator = provider.GetRequiredKeyedService<IPeerHandshakeCoordinator>(TestMeshId);
+        var listener = provider.GetRequiredKeyedService<ITransportListener>(TestMeshId);
+        var concreteListener = provider.GetRequiredKeyedService<TcpTransportListener>(TestMeshId);
+        var transport = provider.GetRequiredKeyedService<ITransport>(TestMeshId);
+
+        listener.ShouldBeSameAs(concreteListener);
+        listener.LocalPort.ShouldBe(0);
+        ((TcpPeerEndpoint)provider.GetRequiredKeyedService<PeerEndpoint>(TestMeshId)).Port.ShouldBe(0);
+
+        var receivedTcs = new TaskCompletionSource<IMeshMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expectedMessage = CreateHeartbeatMessage(TestMeshId);
+
+        await listener.StartListeningAsync(msg =>
+        {
+            receivedTcs.TrySetResult(msg);
+            return Task.CompletedTask;
+        }, CancellationToken.None);
+
+        try
+        {
+            var boundPort = listener.LocalPort;
+            boundPort.ShouldBeGreaterThan(0);
+            boundPort.ShouldBeLessThanOrEqualTo(IPEndPoint.MaxPort);
+            concreteListener.LocalPort.ShouldBe(boundPort);
+
+            var resolvedEndpoint = provider.GetRequiredKeyedService<PeerEndpoint>(TestMeshId).ShouldBeOfType<TcpPeerEndpoint>();
+            resolvedEndpoint.Port.ShouldBe(boundPort);
+
+            var localHandshakePayload = await coordinator.CreateLocalPayloadAsync(CancellationToken.None);
+            localHandshakePayload.Node.Endpoint.ShouldBeOfType<TcpPeerEndpoint>().Port.ShouldBe(boundPort);
+
+            await transport.SendAsync(resolvedEndpoint, expectedMessage, CancellationToken.None);
+            var received = await receivedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            received.MessageId.ShouldBe(expectedMessage.MessageId);
+        }
+        finally
+        {
+            await listener.StopListeningAsync(CancellationToken.None);
+        }
+
+        listener.LocalPort.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task UdpTransportListener_WithEphemeralPortZero_ShouldExposeBoundLocalPort_AndAdvertiseViaEndpointAndHandshake()
+    {
+        var services = new ServiceCollection();
+        services.AddCrdt();
+        services.AddLogging();
+        services.AddP2pMesh(TestMeshId, o => o.LocalPeerId = Guid.NewGuid())
+            .AddGossipNetwork()
+            .AddUdpTransport(o =>
+            {
+                o.ListenHost = "127.0.0.1";
+                o.ListenPort = 0;
+            });
+
+        await using var provider = services.BuildServiceProvider();
+
+        var coordinator = provider.GetRequiredKeyedService<IPeerHandshakeCoordinator>(TestMeshId);
+        var listener = provider.GetRequiredKeyedService<ITransportListener>(TestMeshId);
+        var concreteListener = provider.GetRequiredKeyedService<UdpTransportListener>(TestMeshId);
+        var transport = provider.GetRequiredKeyedService<ITransport>(TestMeshId);
+
+        listener.ShouldBeSameAs(concreteListener);
+        listener.LocalPort.ShouldBe(0);
+        ((UdpPeerEndpoint)provider.GetRequiredKeyedService<PeerEndpoint>(TestMeshId)).Port.ShouldBe(0);
+
+        var receivedTcs = new TaskCompletionSource<IMeshMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expectedMessage = CreateHeartbeatMessage(TestMeshId);
+
+        await listener.StartListeningAsync(msg =>
+        {
+            receivedTcs.TrySetResult(msg);
+            return Task.CompletedTask;
+        }, CancellationToken.None);
+
+        try
+        {
+            var boundPort = listener.LocalPort;
+            boundPort.ShouldBeGreaterThan(0);
+            boundPort.ShouldBeLessThanOrEqualTo(IPEndPoint.MaxPort);
+            concreteListener.LocalPort.ShouldBe(boundPort);
+
+            var resolvedEndpoint = provider.GetRequiredKeyedService<PeerEndpoint>(TestMeshId).ShouldBeOfType<UdpPeerEndpoint>();
+            resolvedEndpoint.Port.ShouldBe(boundPort);
+
+            var localHandshakePayload = await coordinator.CreateLocalPayloadAsync(CancellationToken.None);
+            localHandshakePayload.Node.Endpoint.ShouldBeOfType<UdpPeerEndpoint>().Port.ShouldBe(boundPort);
+
+            await transport.SendAsync(resolvedEndpoint, expectedMessage, CancellationToken.None);
+            var received = await receivedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            received.MessageId.ShouldBe(expectedMessage.MessageId);
+        }
+        finally
+        {
+            await listener.StopListeningAsync(CancellationToken.None);
+        }
+
+        listener.LocalPort.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task QuicTransportListener_WithEphemeralPortZero_ShouldExposeBoundLocalPort_AndAdvertiseViaEndpointAndHandshake()
+    {
+        if (!QuicListener.IsSupported)
+        {
+            return;
+        }
+
+        using var cert = CreateSelfSignedCertificate();
+        var services = new ServiceCollection();
+        services.AddCrdt();
+        services.AddLogging();
+        services.AddP2pMesh(TestMeshId, o => o.LocalPeerId = Guid.NewGuid())
+            .AddGossipNetwork()
+            .AddQuicTransport(o =>
+            {
+                o.ListenHost = "127.0.0.1";
+                o.ListenPort = 0;
+                o.ServerCertificate = cert;
+                o.RemoteCertificateValidationCallback = (_, _, _, _) => true;
+            });
+
+        await using var provider = services.BuildServiceProvider();
+
+        var coordinator = provider.GetRequiredKeyedService<IPeerHandshakeCoordinator>(TestMeshId);
+        var listener = provider.GetRequiredKeyedService<ITransportListener>(TestMeshId);
+        var concreteListener = provider.GetRequiredKeyedService<QuicTransportListener>(TestMeshId);
+        var transport = provider.GetRequiredKeyedService<ITransport>(TestMeshId);
+
+        listener.ShouldBeSameAs(concreteListener);
+        listener.LocalPort.ShouldBe(0);
+        ((QuicPeerEndpoint)provider.GetRequiredKeyedService<PeerEndpoint>(TestMeshId)).Port.ShouldBe(0);
+
+        var receivedTcs = new TaskCompletionSource<IMeshMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expectedMessage = CreateHeartbeatMessage(TestMeshId);
+
+        await listener.StartListeningAsync(msg =>
+        {
+            receivedTcs.TrySetResult(msg);
+            return Task.CompletedTask;
+        }, CancellationToken.None);
+
+        try
+        {
+            var boundPort = listener.LocalPort;
+            boundPort.ShouldBeGreaterThan(0);
+            boundPort.ShouldBeLessThanOrEqualTo(IPEndPoint.MaxPort);
+            concreteListener.LocalPort.ShouldBe(boundPort);
+
+            var resolvedEndpoint = provider.GetRequiredKeyedService<PeerEndpoint>(TestMeshId).ShouldBeOfType<QuicPeerEndpoint>();
+            resolvedEndpoint.Port.ShouldBe(boundPort);
+
+            var localHandshakePayload = await coordinator.CreateLocalPayloadAsync(CancellationToken.None);
+            localHandshakePayload.Node.Endpoint.ShouldBeOfType<QuicPeerEndpoint>().Port.ShouldBe(boundPort);
+
+            if (QuicConnection.IsSupported)
+            {
+                await transport.SendAsync(resolvedEndpoint, expectedMessage, CancellationToken.None);
+                var received = await receivedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                received.MessageId.ShouldBe(expectedMessage.MessageId);
+            }
+        }
+        finally
+        {
+            await listener.StopListeningAsync(CancellationToken.None);
+        }
+
+        listener.LocalPort.ShouldBe(0);
     }
 
     [Fact]

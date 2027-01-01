@@ -37,47 +37,47 @@ public sealed partial class EvictionIntegrationTestJsonContext : JsonSerializerC
 {
 }
 
-public class EvictionIntegrationTests
+public sealed class EvictionIntegrationTests : IAsyncDisposable
 {
-    public class TestState
+    private readonly IList<ServiceProvider> serviceProviders = new List<ServiceProvider>();
+    private readonly IList<IHostedService> startedHostedServices = new List<IHostedService>();
+
+    public sealed class TestState : IEquatable<TestState>
     {
         public string Id { get; set; } = "test-doc";
         public Dictionary<string, string> DataMap { get; set; } = new(StringComparer.Ordinal);
-    }
 
-    private IServiceProvider BuildNode(string replicaId, Action<IServiceCollection>? configureExtra = null)
-    {
-        var services = new ServiceCollection();
-        services.AddLogging();
-        
-        services.AddDistributedCrdtCore(opt =>
+        public bool Equals(TestState? other)
         {
-            opt.CheckpointIntervalSeconds = 30;
-            opt.AntiEntropyIntervalSeconds = 15;
-        });
+            if (other is null)
+            {
+                return false;
+            }
 
-        services.AddDistributedCrdtReplica(replicaId);
+            if (ReferenceEquals(this, other))
+            {
+                return true;
+            }
 
-        services.AddCrdt()
-                .AddCrdtAotContext(new EvictionIntegrationTestAotContext())
-                .AddCrdtJsonTypeInfoResolver(EvictionIntegrationTestJsonContext.Default);
+            if (!string.Equals(Id, other.Id, StringComparison.Ordinal) || DataMap.Count != other.DataMap.Count)
+            {
+                return false;
+            }
 
-        services.AddDistributedDocumentType<TestState>("test-doc");
-        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
+            foreach (var kvp in DataMap)
+            {
+                if (!other.DataMap.TryGetValue(kvp.Key, out var value) || !string.Equals(kvp.Value, value, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
 
-        configureExtra?.Invoke(services);
-
-        var sp = services.BuildServiceProvider();
-        return sp;
-    }
-
-    private async Task StartNodeAsync(IServiceProvider sp)
-    {
-        var hostedServices = sp.GetServices<IHostedService>();
-        foreach (var svc in hostedServices)
-        {
-            await svc.StartAsync(CancellationToken.None);
+            return true;
         }
+
+        public override bool Equals(object? obj) => Equals(obj as TestState);
+
+        public override int GetHashCode() => HashCode.Combine(Id, DataMap.Count);
     }
 
     [IntegrationFact]
@@ -539,5 +539,105 @@ public class EvictionIntegrationTests
         p2pRehydratedScope!.Orchestrator.InitializationStage.ShouldBe(Models.OrchestratorInitializationStage.Initialized);
         var docAfterP2pRehydrate = await p2pRehydratedScope.Orchestrator.GetDocumentStateAsync<TestState>("user-42-doc", CancellationToken.None);
         docAfterP2pRehydrate.Data.DataMap["Theme"].ShouldBe("Dark");
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        for (var i = startedHostedServices.Count - 1; i >= 0; i--)
+        {
+            var hostedService = startedHostedServices[i];
+            try
+            {
+                await hostedService.StopAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
+
+            if (hostedService is IAsyncDisposable asyncDisposableService)
+            {
+                try
+                {
+                    await asyncDisposableService.DisposeAsync();
+                }
+                catch
+                {
+                }
+            }
+            else if (hostedService is IDisposable disposableService)
+            {
+                try
+                {
+                    disposableService.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        startedHostedServices.Clear();
+
+        for (var i = serviceProviders.Count - 1; i >= 0; i--)
+        {
+            var provider = serviceProviders[i];
+            try
+            {
+                await provider.DisposeAsync();
+            }
+            catch
+            {
+            }
+        }
+
+        serviceProviders.Clear();
+    }
+
+    private ServiceProvider BuildNode(string replicaId, Action<IServiceCollection>? configureExtra = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddMetrics();
+
+        services.AddDistributedCrdtCore(opt =>
+        {
+            opt.CheckpointIntervalSeconds = 30;
+            opt.AntiEntropyIntervalSeconds = 15;
+            opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
+        });
+
+        services.AddDistributedCrdtReplica(replicaId);
+
+        services.AddCrdt()
+                .AddCrdtAotContext(new EvictionIntegrationTestAotContext())
+                .AddCrdtJsonTypeInfoResolver(EvictionIntegrationTestJsonContext.Default);
+
+        services.AddDistributedDocumentType<TestState>("test-doc");
+        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
+
+        configureExtra?.Invoke(services);
+
+        var provider = services.BuildServiceProvider();
+        serviceProviders.Add(provider);
+        return provider;
+    }
+
+    private async Task StartNodeAsync(IServiceProvider sp)
+    {
+        ArgumentNullException.ThrowIfNull(sp);
+
+        var hostedServices = sp.GetServices<IHostedService>();
+        foreach (var svc in hostedServices)
+        {
+            await svc.StartAsync(CancellationToken.None);
+            startedHostedServices.Add(svc);
+        }
     }
 }

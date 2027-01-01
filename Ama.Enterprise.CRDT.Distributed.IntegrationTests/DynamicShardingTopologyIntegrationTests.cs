@@ -637,12 +637,12 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
         SharedPersistentCrdtStorage sharedStorage;
 
         {
-            await using var spV1 = await CreateAndStartNodeWithCustomProviderAsync<LegacyBucketShardProvider>(
+            await using var nodeV1 = await CreateAndStartNodeWithCustomProviderAsync<LegacyBucketShardProvider>(
                 ReplicaId,
                 null);
 
-            sharedStorage = spV1.GetRequiredService<SharedPersistentCrdtStorage>();
-            var scopeV1 = spV1.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(ReplicaId);
+            sharedStorage = nodeV1.ServiceProvider.GetRequiredService<SharedPersistentCrdtStorage>();
+            var scopeV1 = nodeV1.ServiceProvider.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(ReplicaId);
             var dvvManagerV1 = scopeV1.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
 
             foreach (var docId in docIds)
@@ -684,11 +684,11 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
 
         // Act - Simulate Deployment V2 where the developer changed IShardIdProvider to DocumentIdShardProvider ("shard-{docId}")
         // running against the existing persisted storage data from V1.
-        await using var spV2 = await CreateAndStartNodeWithCustomProviderAsync<DocumentIdShardProvider>(
+        await using var nodeV2 = await CreateAndStartNodeWithCustomProviderAsync<DocumentIdShardProvider>(
             ReplicaId,
             sharedStorage);
 
-        var scopeV2 = spV2.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(ReplicaId);
+        var scopeV2 = nodeV2.ServiceProvider.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(ReplicaId);
         var dvvManagerV2 = scopeV2.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
 
         // Assert 1 - Every document recovered both its V1 checkpointed state AND its V1 uncheckpointed journaled operations,
@@ -930,32 +930,56 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        foreach (var node in nodes)
+        for (var i = nodes.Count - 1; i >= 0; i--)
         {
-            foreach (var hs in node.HostedServices)
+            var node = nodes[i];
+            for (var j = node.HostedServices.Count - 1; j >= 0; j--)
             {
-                await hs.StopAsync(CancellationToken.None);
+                try
+                {
+                    await node.HostedServices[j].StopAsync(CancellationToken.None);
+                }
+                catch
+                {
+                }
             }
 
             if (node.ServiceProvider is IAsyncDisposable asyncDisposable)
             {
-                await asyncDisposable.DisposeAsync();
+                try
+                {
+                    await asyncDisposable.DisposeAsync();
+                }
+                catch
+                {
+                }
             }
             else if (node.ServiceProvider is IDisposable disposable)
             {
-                disposable.Dispose();
+                try
+                {
+                    disposable.Dispose();
+                }
+                catch
+                {
+                }
             }
         }
+
+        nodes.Clear();
     }
 
     private async Task<ShardedTestNode> CreateAndStartNodeAsync(string replicaId, int replicationFactor)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
         var senderMock = new Mock<IDirectMessageSender>();
         var gossipMock = new Mock<IP2pAlgorithm>();
         var peerId = new PeerId(Guid.NewGuid());
 
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(opt =>
         {
@@ -976,6 +1000,11 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
             opt.RpcRetryDelayMilliseconds = 20;
             opt.SnapshotPullTimeoutMilliseconds = 3000;
             opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
         });
 
         services.AddCrdt()
@@ -993,40 +1022,64 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
         services.AddSingleton(new P2pMeshMetadata(MeshId));
 
         var sp = services.BuildServiceProvider();
-        var hostedServices = sp.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
+        var startedServices = new List<IHostedService>();
+        try
         {
-            await hs.StartAsync(CancellationToken.None);
+            var hostedServices = sp.GetServices<IHostedService>().ToList();
+            foreach (var hs in hostedServices)
+            {
+                await hs.StartAsync(CancellationToken.None);
+                startedServices.Add(hs);
+            }
+
+            var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
+            await scope.Orchestrator.InitializeAsync(CancellationToken.None);
+
+            var node = new ShardedTestNode(
+                replicaId,
+                peerId,
+                sp,
+                scope,
+                scope.Orchestrator,
+                scope.ServiceProvider.GetRequiredService<IShardDistributionManager>(),
+                scope.ClusterTracker,
+                sp.GetRequiredService<IPeerRegistry>(),
+                sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
+                senderMock,
+                gossipMock,
+                hostedServices);
+
+            nodes.Add(node);
+            return node;
         }
+        catch
+        {
+            for (var i = startedServices.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    await startedServices[i].StopAsync(CancellationToken.None);
+                }
+                catch
+                {
+                }
+            }
 
-        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
-        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
-
-        var node = new ShardedTestNode(
-            replicaId,
-            peerId,
-            sp,
-            scope,
-            scope.Orchestrator,
-            scope.ServiceProvider.GetRequiredService<IShardDistributionManager>(),
-            scope.ClusterTracker,
-            sp.GetRequiredService<IPeerRegistry>(),
-            sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
-            senderMock,
-            gossipMock,
-            hostedServices);
-
-        nodes.Add(node);
-        return node;
+            await sp.DisposeAsync();
+            throw;
+        }
     }
 
-    private static async Task<ServiceProvider> CreateAndStartNodeWithCustomProviderAsync<TShardProvider>(
+    private static async Task<CustomProviderNodeHost> CreateAndStartNodeWithCustomProviderAsync<TShardProvider>(
         string replicaId,
         SharedPersistentCrdtStorage? sharedStorage)
         where TShardProvider : class, IShardIdProvider
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(opt =>
         {
@@ -1040,6 +1093,11 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
             opt.CheckpointIntervalSeconds = 3600;
             opt.MaintenanceIntervalSeconds = 3600;
             opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
         });
 
         services.AddCrdt()
@@ -1066,9 +1124,35 @@ public sealed class DynamicShardingTopologyIntegrationTests : IAsyncDisposable
         services.AddSingleton(new P2pMeshMetadata(MeshId));
 
         var sp = services.BuildServiceProvider();
-        var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
-        await initService.StartAsync(CancellationToken.None);
-        return sp;
+        try
+        {
+            var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
+            await initService.StartAsync(CancellationToken.None);
+            return new CustomProviderNodeHost(sp, initService);
+        }
+        catch
+        {
+            await sp.DisposeAsync();
+            throw;
+        }
+    }
+
+    private sealed class CustomProviderNodeHost(ServiceProvider serviceProvider, CrdtInitializationService initializationService) : IAsyncDisposable
+    {
+        public ServiceProvider ServiceProvider { get; } = serviceProvider;
+
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await initializationService.StopAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
+
+            await ServiceProvider.DisposeAsync();
+        }
     }
 
     private static async Task SyncAllNodesAsync(DynamicMeshFabric fabric)

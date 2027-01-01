@@ -1043,22 +1043,43 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        foreach (var node in nodes)
+        for (var i = nodes.Count - 1; i >= 0; i--)
         {
-            foreach (var hs in node.HostedServices)
+            var node = nodes[i];
+            for (var j = node.HostedServices.Count - 1; j >= 0; j--)
             {
-                await hs.StopAsync(CancellationToken.None);
+                try
+                {
+                    await node.HostedServices[j].StopAsync(CancellationToken.None);
+                }
+                catch
+                {
+                }
             }
 
             if (node.ServiceProvider is IAsyncDisposable asyncDisposable)
             {
-                await asyncDisposable.DisposeAsync();
+                try
+                {
+                    await asyncDisposable.DisposeAsync();
+                }
+                catch
+                {
+                }
             }
             else if (node.ServiceProvider is IDisposable disposable)
             {
-                disposable.Dispose();
+                try
+                {
+                    disposable.Dispose();
+                }
+                catch
+                {
+                }
             }
         }
+
+        nodes.Clear();
     }
 
     private async Task<TestClusterNode> CreateAndStartNodeAsync(
@@ -1067,6 +1088,8 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
         Action<DistributedCrdtOptions>? configureExtra = null,
         ILoggerProvider? extraLoggerProvider = null)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
         var senderMock = new Mock<IDirectMessageSender>();
         var gossipMock = new Mock<IP2pAlgorithm>();
         var peerId = new PeerId(Guid.NewGuid());
@@ -1079,6 +1102,7 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
                 b.AddProvider(extraLoggerProvider);
             }
         });
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(opt =>
         {
@@ -1097,6 +1121,11 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
             opt.RpcMaxRetries = 3;
             opt.RpcRetryDelayMilliseconds = 25;
             opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
 
             configureExtra?.Invoke(opt);
         });
@@ -1123,29 +1152,50 @@ public sealed class ClusterMapReduceIntegrationTests : IAsyncDisposable
         services.AddSingleton(new P2pMeshMetadata(MeshId));
 
         var sp = services.BuildServiceProvider();
-        var hostedServices = sp.GetServices<IHostedService>().ToList();
-        foreach (var hs in hostedServices)
+        var startedServices = new List<IHostedService>();
+        try
         {
-            await hs.StartAsync(CancellationToken.None);
+            var hostedServices = sp.GetServices<IHostedService>().ToList();
+            foreach (var hs in hostedServices)
+            {
+                await hs.StartAsync(CancellationToken.None);
+                startedServices.Add(hs);
+            }
+
+            var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
+            await scope.Orchestrator.InitializeAsync(CancellationToken.None);
+
+            var node = new TestClusterNode(
+                replicaId,
+                peerId,
+                sp,
+                scope.Orchestrator,
+                scope.ClusterTracker,
+                sp.GetRequiredService<IPeerRegistry>(),
+                sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
+                senderMock,
+                gossipMock,
+                hostedServices);
+
+            nodes.Add(node);
+            return node;
         }
+        catch
+        {
+            for (var i = startedServices.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    await startedServices[i].StopAsync(CancellationToken.None);
+                }
+                catch
+                {
+                }
+            }
 
-        var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
-        await scope.Orchestrator.InitializeAsync(CancellationToken.None);
-
-        var node = new TestClusterNode(
-            replicaId,
-            peerId,
-            sp,
-            scope.Orchestrator,
-            scope.ClusterTracker,
-            sp.GetRequiredService<IPeerRegistry>(),
-            sp.GetRequiredKeyedService<IApplicationPayloadHandler>(MeshId),
-            senderMock,
-            gossipMock,
-            hostedServices);
-
-        nodes.Add(node);
-        return node;
+            await sp.DisposeAsync();
+            throw;
+        }
     }
 
     private static async Task SyncAllNodesAsync(TestMeshFabric fabric)

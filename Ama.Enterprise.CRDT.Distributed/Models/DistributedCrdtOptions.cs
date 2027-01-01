@@ -344,6 +344,14 @@ public sealed class DistributedCrdtOptions : IEquatable<DistributedCrdtOptions>
     public bool WatchAzureWebJobsShutdownFile { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets an optional explicit file path override for the Azure WebJobs / App Service shutdown sentinel file.
+    /// When configured with a non-empty path, the shutdown service monitors this file path before falling back
+    /// to the process-wide <c>WEBJOBS_SHUTDOWN_FILE</c> environment variable.
+    /// Defaults to <see langword="null"/>.
+    /// </summary>
+    public string? AzureWebJobsShutdownFilePathOverride { get; set; }
+
+    /// <summary>
     /// Gets or sets the routine (soft) garbage collection mode executed at the end of every background maintenance cycle,
     /// or when the managed heap fragmentation percentage exceeds <see cref="MaintenanceSoftGcFragmentationPercent"/>.
     /// Defaults to <see cref="CrdtMaintenanceGcMode.None"/>.
@@ -420,6 +428,13 @@ public sealed class DistributedCrdtOptions : IEquatable<DistributedCrdtOptions>
     /// </summary>
     public int StripeWatchdogStallThresholdMilliseconds { get; set; } = 5_000;
 
+    /// <summary>
+    /// Gets or sets an optional explicit number of background worker stripes for the document command stripe pool.
+    /// When <see langword="null"/>, defaults to <c>Math.Max(4, Environment.ProcessorCount * 2)</c>.
+    /// When specified, must be greater than 0.
+    /// </summary>
+    public int? CommandStripeCount { get; set; }
+
     /// <inheritdoc />
     public bool Equals(DistributedCrdtOptions? other)
     {
@@ -481,6 +496,7 @@ public sealed class DistributedCrdtOptions : IEquatable<DistributedCrdtOptions>
                FlushModeOnShutdown == other.FlushModeOnShutdown &&
                AreStringListsEqual(ShutdownPosixSignals, other.ShutdownPosixSignals) &&
                WatchAzureWebJobsShutdownFile == other.WatchAzureWebJobsShutdownFile &&
+               string.Equals(AzureWebJobsShutdownFilePathOverride, other.AzureWebJobsShutdownFilePathOverride, StringComparison.Ordinal) &&
                MaintenanceSoftGcMode == other.MaintenanceSoftGcMode &&
                MaintenanceSoftGcFragmentationPercent == other.MaintenanceSoftGcFragmentationPercent &&
                MaintenanceHardGcFragmentationPercent == other.MaintenanceHardGcFragmentationPercent &&
@@ -489,7 +505,8 @@ public sealed class DistributedCrdtOptions : IEquatable<DistributedCrdtOptions>
                MaxCommandSpawnDepth == other.MaxCommandSpawnDepth &&
                ThrowOnMaxCommandSpawnDepthExceeded == other.ThrowOnMaxCommandSpawnDepthExceeded &&
                EnableStripeWatchdog == other.EnableStripeWatchdog &&
-               StripeWatchdogStallThresholdMilliseconds == other.StripeWatchdogStallThresholdMilliseconds;
+               StripeWatchdogStallThresholdMilliseconds == other.StripeWatchdogStallThresholdMilliseconds &&
+               CommandStripeCount == other.CommandStripeCount;
     }
 
     /// <inheritdoc />
@@ -560,6 +577,7 @@ public sealed class DistributedCrdtOptions : IEquatable<DistributedCrdtOptions>
         }
 
         hash.Add(WatchAzureWebJobsShutdownFile);
+        hash.Add(AzureWebJobsShutdownFilePathOverride, StringComparer.Ordinal);
         hash.Add(MaintenanceSoftGcMode);
         hash.Add(MaintenanceSoftGcFragmentationPercent);
         hash.Add(MaintenanceHardGcFragmentationPercent);
@@ -569,6 +587,7 @@ public sealed class DistributedCrdtOptions : IEquatable<DistributedCrdtOptions>
         hash.Add(ThrowOnMaxCommandSpawnDepthExceeded);
         hash.Add(EnableStripeWatchdog);
         hash.Add(StripeWatchdogStallThresholdMilliseconds);
+        hash.Add(CommandStripeCount);
         return hash.ToHashCode();
     }
 

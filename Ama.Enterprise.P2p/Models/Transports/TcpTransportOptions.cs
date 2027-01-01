@@ -15,6 +15,7 @@ public sealed class TcpTransportOptions : IEquatable<TcpTransportOptions>
     
     /// <summary>
     /// Gets or sets the local listening port bounding incoming decentralized P2P payload allocations.
+    /// Specify <c>0</c> to bind an OS-assigned ephemeral port.
     /// </summary>
     public int ListenPort { get; set; } = 0;
     

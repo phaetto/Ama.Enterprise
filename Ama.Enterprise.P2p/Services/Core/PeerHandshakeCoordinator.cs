@@ -18,7 +18,7 @@ public sealed class PeerHandshakeCoordinator : IPeerHandshakeCoordinator
 {
     private readonly string meshId;
     private readonly IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor;
-    private readonly PeerEndpoint localEndpoint;
+    private readonly Func<PeerEndpoint> localEndpointFactory;
     private readonly Func<IPeerHandshaker> handshakerFactory;
     private readonly IPeerAuthenticator authenticator;
     private readonly IFailureDetector failureDetector;
@@ -81,6 +81,39 @@ public sealed class PeerHandshakeCoordinator : IPeerHandshakeCoordinator
         IFailureDetector failureDetector,
         IPeerRegistry peerRegistry,
         ILogger<PeerHandshakeCoordinator> logger)
+        : this(
+            meshId,
+            nodeOptionsMonitor,
+            localEndpoint is not null ? () => localEndpoint : throw new ArgumentNullException(nameof(localEndpoint)),
+            handshakerFactory,
+            authenticator,
+            failureDetector,
+            peerRegistry,
+            logger)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="PeerHandshakeCoordinator"/> class with deferred <see cref="PeerEndpoint"/>
+    /// and <see cref="IPeerHandshaker"/> factories so OS-assigned ephemeral listener ports bound during startup are advertised dynamically.
+    /// </summary>
+    /// <param name="meshId">The mesh identifier this coordinator belongs to.</param>
+    /// <param name="nodeOptionsMonitor">The options monitor providing the local node identity.</param>
+    /// <param name="localEndpointFactory">The factory resolving the local data-plane endpoint advertised during handshakes.</param>
+    /// <param name="handshakerFactory">The factory resolving the mesh's <see cref="IPeerHandshaker"/> on demand.</param>
+    /// <param name="authenticator">The peer authenticator used to generate and validate credentials.</param>
+    /// <param name="failureDetector">The failure detector used to record peer heartbeats.</param>
+    /// <param name="peerRegistry">The peer registry used when <c>registerPeer</c> is enabled.</param>
+    /// <param name="logger">The logger instance.</param>
+    public PeerHandshakeCoordinator(
+        string meshId,
+        IOptionsMonitor<P2pNodeOptions> nodeOptionsMonitor,
+        Func<PeerEndpoint> localEndpointFactory,
+        Func<IPeerHandshaker> handshakerFactory,
+        IPeerAuthenticator authenticator,
+        IFailureDetector failureDetector,
+        IPeerRegistry peerRegistry,
+        ILogger<PeerHandshakeCoordinator> logger)
     {
         if (string.IsNullOrWhiteSpace(meshId))
         {
@@ -88,7 +121,7 @@ public sealed class PeerHandshakeCoordinator : IPeerHandshakeCoordinator
         }
 
         ArgumentNullException.ThrowIfNull(nodeOptionsMonitor);
-        ArgumentNullException.ThrowIfNull(localEndpoint);
+        ArgumentNullException.ThrowIfNull(localEndpointFactory);
         ArgumentNullException.ThrowIfNull(handshakerFactory);
         ArgumentNullException.ThrowIfNull(authenticator);
         ArgumentNullException.ThrowIfNull(failureDetector);
@@ -97,7 +130,7 @@ public sealed class PeerHandshakeCoordinator : IPeerHandshakeCoordinator
 
         this.meshId = CrdtStringPool.Shared.GetOrAdd(meshId);
         this.nodeOptionsMonitor = nodeOptionsMonitor;
-        this.localEndpoint = localEndpoint;
+        this.localEndpointFactory = localEndpointFactory;
         this.handshakerFactory = handshakerFactory;
         this.authenticator = authenticator;
         this.failureDetector = failureDetector;
@@ -112,7 +145,9 @@ public sealed class PeerHandshakeCoordinator : IPeerHandshakeCoordinator
     public async Task<PeerHandshakePayload> CreateLocalPayloadAsync(CancellationToken cancellationToken = default)
     {
         var nodeOptions = nodeOptionsMonitor.Get(meshId);
-        var localNode = new PeerNode(new PeerId(nodeOptions.LocalPeerId), localEndpoint);
+        var endpoint = localEndpointFactory()
+            ?? throw new InvalidOperationException($"No PeerEndpoint is registered for mesh '{meshId}'.");
+        var localNode = new PeerNode(new PeerId(nodeOptions.LocalPeerId), endpoint);
         var localHandshakeData = await authenticator.GetLocalHandshakeDataAsync(cancellationToken).ConfigureAwait(false);
 
         return new PeerHandshakePayload

@@ -31,6 +31,7 @@ public sealed class CrdtShutdownService : IHostedLifecycleService, IDisposable
     private bool consoleCancelRegistered;
     private int isInitialized;
     private int isDisposed;
+    private int azureShutdownTriggered;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CrdtShutdownService"/> class.
@@ -116,7 +117,7 @@ public sealed class CrdtShutdownService : IHostedLifecycleService, IDisposable
         }
 
         signalRegistrations.Clear();
-        azureShutdownWatcher?.Dispose();
+        Interlocked.Exchange(ref azureShutdownWatcher, null)?.Dispose();
     }
 
     private void EnsureInitialized()
@@ -254,7 +255,9 @@ public sealed class CrdtShutdownService : IHostedLifecycleService, IDisposable
 
     private void RegisterAzureWebJobsShutdownWatcher()
     {
-        var shutdownFilePath = Environment.GetEnvironmentVariable(AzureWebJobsShutdownFileEnvVar);
+        var shutdownFilePath = !string.IsNullOrWhiteSpace(options.Value.AzureWebJobsShutdownFilePathOverride)
+            ? options.Value.AzureWebJobsShutdownFilePathOverride
+            : Environment.GetEnvironmentVariable(AzureWebJobsShutdownFileEnvVar);
         if (string.IsNullOrWhiteSpace(shutdownFilePath))
         {
             return;
@@ -275,14 +278,21 @@ public sealed class CrdtShutdownService : IHostedLifecycleService, IDisposable
                 return;
             }
 
-            azureShutdownWatcher = new FileSystemWatcher(directory, fileName)
+            var watcher = new FileSystemWatcher(directory, fileName)
             {
                 NotifyFilter = NotifyFilters.CreationTime | NotifyFilters.FileName | NotifyFilters.LastWrite
             };
 
-            azureShutdownWatcher.Created += (_, _) => TriggerAzureShutdownFileDetected();
-            azureShutdownWatcher.Changed += (_, _) => TriggerAzureShutdownFileDetected();
-            azureShutdownWatcher.EnableRaisingEvents = true;
+            watcher.Created += (_, _) => TriggerAzureShutdownFileDetected();
+            watcher.Changed += (_, _) => TriggerAzureShutdownFileDetected();
+            azureShutdownWatcher = watcher;
+            watcher.EnableRaisingEvents = true;
+
+            if (File.Exists(shutdownFilePath))
+            {
+                TriggerAzureShutdownFileDetected();
+                return;
+            }
 
             logger.LogDebug("Monitoring Azure WebJobs shutdown sentinel file at '{ShutdownFilePath}'.", shutdownFilePath);
         }
@@ -294,6 +304,23 @@ public sealed class CrdtShutdownService : IHostedLifecycleService, IDisposable
 
     private void TriggerAzureShutdownFileDetected()
     {
+        if (Volatile.Read(ref isDisposed) == 1 || Interlocked.Exchange(ref azureShutdownTriggered, 1) == 1)
+        {
+            return;
+        }
+
+        var watcher = Volatile.Read(ref azureShutdownWatcher);
+        if (watcher != null)
+        {
+            try
+            {
+                watcher.EnableRaisingEvents = false;
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
         logger.LogInformation("Detected Azure WebJobs shutdown sentinel file. Initiating CRDT flush and shutdown.");
         _ = Task.Run(async () =>
         {

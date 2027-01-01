@@ -2,6 +2,8 @@ namespace Ama.Enterprise.CRDT.Distributed.IntegrationTests;
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Linq;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -45,41 +47,15 @@ public sealed partial class JournalTestJsonContext : JsonSerializerContext
 {
 }
 
-public sealed class JournalingAndSnapshottingIntegrationTests
+public sealed class JournalingAndSnapshottingIntegrationTests : IAsyncDisposable
 {
+    private readonly IList<ServiceProvider> serviceProviders = new List<ServiceProvider>();
+    private readonly IList<IHostedService> startedHostedServices = new List<IHostedService>();
+
     public sealed class JournalTestState
     {
         public string Id { get; set; } = "journal-doc";
         public Dictionary<string, string> DataMap { get; set; } = new(StringComparer.Ordinal);
-    }
-
-    private IServiceProvider BuildNode(string replicaId, Action<IServiceCollection>? configureExtra = null)
-    {
-        var services = new ServiceCollection();
-        services.AddLogging();
-
-        services.AddDistributedCrdtCore(opt =>
-        {
-            opt.CheckpointIntervalSeconds = 30;
-            opt.AntiEntropyIntervalSeconds = 15;
-            opt.ActiveSyncEnabled = true;
-            opt.ActiveSyncDebounceMilliseconds = 0;
-            opt.MaintenanceIntervalSeconds = 120;
-        });
-
-        services.AddDistributedCrdtReplica(replicaId);
-
-        services.AddCrdt()
-                .AddCrdtAotContext(new JournalTestAotContext())
-                .AddCrdtJsonTypeInfoResolver(JournalTestJsonContext.Default);
-
-        services.AddDistributedDocumentType<JournalTestState>("journal-doc");
-        services.AddDistributedCrdtReplica(replicaId, "TestMesh");
-        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
-
-        configureExtra?.Invoke(services);
-
-        return services.BuildServiceProvider();
     }
 
     [IntegrationFact]
@@ -87,7 +63,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
     {
         // Arrange
         var sp = BuildNode("ReplicaA");
-        var storage = ActivatorUtilities.CreateInstance<MemoryCrdtStorage>(sp);
+        using var storage = ActivatorUtilities.CreateInstance<MemoryCrdtStorage>(sp);
         var op1Id = Guid.NewGuid();
         var op2Id = Guid.NewGuid();
         var op3Id = Guid.NewGuid();
@@ -126,7 +102,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
     {
         // Arrange
         var sp = BuildNode("ReplicaA");
-        var storage = ActivatorUtilities.CreateInstance<MemoryCrdtStorage>(sp);
+        using var storage = ActivatorUtilities.CreateInstance<MemoryCrdtStorage>(sp);
         var op1Id = Guid.NewGuid();
         var op2Id = Guid.NewGuid();
 
@@ -151,7 +127,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         // Assert
         var allOps = await storage.GetAllJournaledOperationsAsync(CancellationToken.None).ToListAsync();
         allOps.Count.ShouldBe(1);
-        
+
         allOps.Any(o => o.Operation.Id == op1Id).ShouldBeFalse(); // Trimmed
         allOps.Any(o => o.Operation.Id == op2Id).ShouldBeTrue();  // Intact ensuring generic target bounds are safely mapped correctly
     }
@@ -161,6 +137,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
     {
         // Arrange
         var savedDocumentIds = new List<string>();
+        var dvvSaveCount = 0;
         var mockStorage = new Mock<IDistributedCrdtStorage>();
         mockStorage.Setup(s => s.SaveSerializedDocumentBatchAsync(It.IsAny<IReadOnlyList<SerializedDocumentCheckpointDto>>(), It.IsAny<CancellationToken>()))
             .Callback<IReadOnlyList<SerializedDocumentCheckpointDto>, CancellationToken>((items, _) =>
@@ -173,6 +150,9 @@ public sealed class JournalingAndSnapshottingIntegrationTests
                     }
                 }
             })
+            .Returns(Task.CompletedTask);
+        mockStorage.Setup(s => s.SaveShardVersionVectorMapAsync(It.IsAny<string>(), It.IsAny<ShardVersionVectorMap>(), It.IsAny<CancellationToken>()))
+            .Callback(() => Interlocked.Increment(ref dvvSaveCount))
             .Returns(Task.CompletedTask);
 
         var sp = BuildNode("Replica1", services =>
@@ -187,7 +167,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         var scopeManager = sp.GetRequiredService<DistributedCrdtScopeManager>();
         var scope = scopeManager.GetOrCreateScope("Replica1");
         var orchestrator = scope.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
-        
+
         await orchestrator.InitializeAsync(CancellationToken.None);
         await orchestrator.CreateDocumentAsync("journal-doc", "journal-doc", CancellationToken.None);
 
@@ -197,8 +177,21 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         var checkpointService = sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().First();
 
         // Act
-        await checkpointService.StartAsync(CancellationToken.None);
-        await Task.Delay(1500);
+        await StartHostedServiceAsync(checkpointService);
+        await WaitUntilAsync(
+            () =>
+            {
+                if (Volatile.Read(ref dvvSaveCount) == 0)
+                {
+                    return false;
+                }
+
+                lock (savedDocumentIds)
+                {
+                    return savedDocumentIds.Any(id => id.Contains("journal-doc", StringComparison.Ordinal));
+                }
+            },
+            TimeSpan.FromSeconds(5));
         await checkpointService.StopAsync(CancellationToken.None);
 
         // Assert
@@ -206,7 +199,10 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         mockStorage.Verify(s => s.SaveSerializedDocumentBatchAsync(
             It.IsAny<IReadOnlyList<SerializedDocumentCheckpointDto>>(),
             It.IsAny<CancellationToken>()), Times.AtLeastOnce);
-        savedDocumentIds.Any(id => id.Contains("journal-doc", StringComparison.Ordinal)).ShouldBeTrue();
+        lock (savedDocumentIds)
+        {
+            savedDocumentIds.Any(id => id.Contains("journal-doc", StringComparison.Ordinal)).ShouldBeTrue();
+        }
     }
 
     [IntegrationFact]
@@ -432,7 +428,8 @@ public sealed class JournalingAndSnapshottingIntegrationTests
 
         // Act
         await docA.MergeSnapshotAsync(snapshotBytes, globalMap, CancellationToken.None);
-        await Task.Delay(500);
+        await docA.FlushAsync(CancellationToken.None);
+        await orchestrator.FlushAsync(CancellationToken.None);
 
         // Assert
         // In a true state CRDT merge, it shouldn't generate diff patches as it directly merges state in place natively
@@ -442,7 +439,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         var crdtDocAAfter = await orchestrator.GetDocumentStateAsync<JournalTestState>("journal-doc", CancellationToken.None);
         crdtDocAAfter.Data.DataMap.ShouldContainKeyAndValue("LocalKey", "LocalValue");
         crdtDocAAfter.Data.DataMap.ShouldContainKeyAndValue("RemoteKey", "RemoteValue");
-        
+
         var replicaContext = scope.ServiceProvider.GetRequiredService<ReplicaContext>();
         replicaContext.ShardVersionVectors["default"].Versions["ReplicaB"].ShouldBe(15);
     }
@@ -479,13 +476,13 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         });
 
         var initService = sp2.GetServices<IHostedService>().OfType<CrdtInitializationService>().First();
-        await initService.StartAsync(CancellationToken.None);
+        await StartHostedServiceAsync(initService);
 
         // Assert
         var scopeManager2 = sp2.GetRequiredService<DistributedCrdtScopeManager>();
         var scope2 = scopeManager2.GetOrCreateScope("Replica1");
         var orchestrator2 = scope2.ServiceProvider.GetRequiredService<ICrdtDocumentOrchestrator>();
-        
+
         var doc2 = orchestrator2.TryGetLocalDocument<JournalTestState>("test-replayed-doc");
 
         doc2.ShouldNotBeNull();
@@ -536,15 +533,21 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         options.JournalSoftTrimThreshold = 5;
 
         var maintenanceService = sp.GetServices<IHostedService>().OfType<CrdtMaintenanceService>().First();
-        
+
         // Act
-        await maintenanceService.StartAsync(CancellationToken.None);
-        await Task.Delay(1500);
+        await StartHostedServiceAsync(maintenanceService);
+        await WaitUntilAsync(
+            async () =>
+            {
+                var currentOps = await sharedStorage.GetAllJournaledOperationsAsync(CancellationToken.None).ToListAsync();
+                return currentOps.Count <= 5;
+            },
+            TimeSpan.FromSeconds(5));
         await maintenanceService.StopAsync(CancellationToken.None);
 
         // Assert
         var trimmedJournalOps = await sharedStorage.GetAllJournaledOperationsAsync(CancellationToken.None).ToListAsync();
-        
+
         trimmedJournalOps.Count.ShouldBeLessThan(initialJournalOps.Count);
         trimmedJournalOps.Count.ShouldBeLessThanOrEqualTo(5);
     }
@@ -694,7 +697,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         });
 
         var initService = sp2.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
-        await initService.StartAsync(CancellationToken.None);
+        await StartHostedServiceAsync(initService);
 
         // Assert - Registry WAL ops were replayed first, child document was promoted, and child WAL ops were replayed onto it
         var scope2 = sp2.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("ReplicaWal");
@@ -748,17 +751,11 @@ public sealed class JournalingAndSnapshottingIntegrationTests
 
         // Act - Start CrdtJournalFlushService and wait for background flush
         var flushService = sp.GetServices<IHostedService>().OfType<CrdtJournalFlushService>().Single();
-        await flushService.StartAsync(CancellationToken.None);
+        await StartHostedServiceAsync(flushService);
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        while (!cts.Token.IsCancellationRequested)
-        {
-            if (await innerStorage.GetJournalCountAsync("default", CancellationToken.None) > 0)
-            {
-                break;
-            }
-            await Task.Delay(25);
-        }
+        await WaitUntilAsync(
+            async () => await innerStorage.GetJournalCountAsync("default", CancellationToken.None) > 0,
+            TimeSpan.FromSeconds(5));
 
         await flushService.StopAsync(CancellationToken.None);
 
@@ -812,7 +809,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
 
         try
         {
-            var sp1 = BuildNode("ReplicaDiskWal", services =>
+            await using var sp1 = BuildNode("ReplicaDiskWal", services =>
             {
                 services.Configure<DistributedCrdtOptions>(opt =>
                 {
@@ -841,7 +838,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
             await ((IAsyncDisposable)scope1.Storage).DisposeAsync();
 
             // Act - Boot Node 2 pointing to the same WAL directory and an empty recoveredInnerStorage
-            var sp2 = BuildNode("ReplicaDiskWal", services =>
+            await using var sp2 = BuildNode("ReplicaDiskWal", services =>
             {
                 services.Configure<DistributedCrdtOptions>(opt =>
                 {
@@ -858,7 +855,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
             var recoveredInnerStorage = sp2.GetRequiredService<MemoryCrdtStorage>();
 
             var initService = sp2.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
-            await initService.StartAsync(CancellationToken.None);
+            await StartHostedServiceAsync(initService);
 
             // Assert - WAL segments were recovered into recoveredInnerStorage and replayed to reconstruct document state
             var recoveredOps = await recoveredInnerStorage.GetAllJournaledOperationsAsync(CancellationToken.None).ToListAsync();
@@ -871,6 +868,8 @@ public sealed class JournalingAndSnapshottingIntegrationTests
 
             var state2 = await doc2!.GetDocumentAsync(CancellationToken.None);
             state2.Data.DataMap.ShouldContainKeyAndValue("DiskKey", "DiskValue");
+
+            await initService.StopAsync(CancellationToken.None);
         }
         finally
         {
@@ -893,11 +892,12 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         var docsSavedCountBeforeTrim = 0;
 
         var helperSp = BuildNode("ReplicaOrderHelper");
-        var innerStorage = ActivatorUtilities.CreateInstance<MemoryCrdtStorage>(helperSp);
+        using var innerStorage = ActivatorUtilities.CreateInstance<MemoryCrdtStorage>(helperSp);
         var mockStorage = new Mock<IDistributedCrdtStorage>();
+        mockStorage.SetReturnsDefault(Task.CompletedTask);
 
-        mockStorage.Setup(s => s.AppendAsync(It.IsAny<string>(), It.IsAny<IReadOnlyList<CrdtOperation>>(), It.IsAny<CancellationToken>()))
-            .Returns((string docId, IReadOnlyList<CrdtOperation> ops, CancellationToken ct) => innerStorage.AppendAsync(docId, ops, ct));
+        mockStorage.Setup(s => s.AppendAsync(It.IsAny<IComparable>(), It.IsAny<IReadOnlyList<CrdtOperation>>(), It.IsAny<CancellationToken>()))
+            .Returns((IComparable docId, IReadOnlyList<CrdtOperation> ops, CancellationToken ct) => innerStorage.AppendAsync(docId, ops, ct));
 
         mockStorage.Setup(s => s.GetJournalCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .Returns((string shardId, CancellationToken ct) => innerStorage.GetJournalCountAsync(shardId, ct));
@@ -930,22 +930,30 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         mockStorage.Setup(s => s.SaveShardVersionVectorMapAsync(It.IsAny<string>(), It.IsAny<ShardVersionVectorMap>(), It.IsAny<CancellationToken>()))
             .Callback<string, ShardVersionVectorMap, CancellationToken>((_, map, _) =>
             {
-                savedDvvBeforeTrim = map;
+                Volatile.Write(ref savedDvvBeforeTrim, map);
             })
             .Returns((string repId, ShardVersionVectorMap map, CancellationToken ct) =>
                 innerStorage.SaveShardVersionVectorMapAsync(repId, map, ct));
+
+        mockStorage.Setup(s => s.TrimAsync(It.Is<string>(id => id != "default"), It.IsAny<IReadOnlyDictionary<string, long>>(), It.IsAny<CancellationToken>()))
+            .Returns((string shardId, IReadOnlyDictionary<string, long> gmvv, CancellationToken ct) =>
+                innerStorage.TrimAsync(shardId, gmvv, ct));
 
         mockStorage.Setup(s => s.TrimAsync("default", It.IsAny<IReadOnlyDictionary<string, long>>(), It.IsAny<CancellationToken>()))
             .Callback(() =>
             {
                 lock (savedDocumentKeys)
                 {
-                    docsSavedCountBeforeTrim = savedDocumentKeys.Count;
+                    Volatile.Write(ref docsSavedCountBeforeTrim, savedDocumentKeys.Count);
                 }
-                dvvSavedBeforeTrim = savedDvvBeforeTrim != null &&
-                                     savedDvvBeforeTrim.TryGetValue("default", out var dvv) &&
-                                     dvv.Versions.TryGetValue("ReplicaOrder", out var v) &&
-                                     v >= 5;
+
+                var latestSavedDvv = Volatile.Read(ref savedDvvBeforeTrim);
+                Volatile.Write(
+                    ref dvvSavedBeforeTrim,
+                    latestSavedDvv != null &&
+                    latestSavedDvv.TryGetValue("default", out var dvv) &&
+                    dvv.Versions.TryGetValue("ReplicaOrder", out var v) &&
+                    v >= 5);
             })
             .Returns((string shardId, IReadOnlyDictionary<string, long> gmvv, CancellationToken ct) =>
                 innerStorage.TrimAsync(shardId, gmvv, ct));
@@ -954,7 +962,8 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         {
             services.Configure<DistributedCrdtOptions>(opt =>
             {
-                opt.JournalHardTrimThreshold = 5;
+                // 2 registry creation ops + 6 "default" shard ops = 8 journaled operations
+                opt.JournalHardTrimThreshold = 8;
                 opt.CheckpointIntervalSeconds = 3600;
                 opt.MaintenanceIntervalSeconds = 3600;
             });
@@ -975,21 +984,19 @@ public sealed class JournalingAndSnapshottingIntegrationTests
             await orch.ApplyIntentAsync<JournalTestState>("shared-shard-doc-2", new MapSetIntent($"K2_{i}", $"V2_{i}"), nameof(JournalTestState.DataMap), CancellationToken.None);
         }
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        while (!cts.Token.IsCancellationRequested)
-        {
-            if (await innerStorage.GetJournalCountAsync("default", CancellationToken.None) == 0 && dvvSavedBeforeTrim)
-            {
-                break;
-            }
-            await Task.Delay(30);
-        }
+        await WaitUntilAsync(
+            async () => await innerStorage.GetJournalCountAsync("default", CancellationToken.None) == 0 &&
+                        Volatile.Read(ref dvvSavedBeforeTrim),
+            TimeSpan.FromSeconds(5));
 
         // Assert - Both documents in the "default" shard were checkpointed and the up-to-date DVV was persisted BEFORE TrimAsync executed
-        dvvSavedBeforeTrim.ShouldBeTrue();
-        docsSavedCountBeforeTrim.ShouldBeGreaterThanOrEqualTo(2);
-        savedDocumentKeys.ShouldContain(CrdtRegistryEntry.GetRegistryKey("journal-doc", "shared-shard-doc-1"));
-        savedDocumentKeys.ShouldContain(CrdtRegistryEntry.GetRegistryKey("journal-doc", "shared-shard-doc-2"));
+        Volatile.Read(ref dvvSavedBeforeTrim).ShouldBeTrue();
+        Volatile.Read(ref docsSavedCountBeforeTrim).ShouldBeGreaterThanOrEqualTo(2);
+        lock (savedDocumentKeys)
+        {
+            savedDocumentKeys.ShouldContain(CrdtRegistryEntry.GetRegistryKey("journal-doc", "shared-shard-doc-1"));
+            savedDocumentKeys.ShouldContain(CrdtRegistryEntry.GetRegistryKey("journal-doc", "shared-shard-doc-2"));
+        }
     }
 
     [IntegrationFact]
@@ -1000,12 +1007,12 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         const string sharedShardId = "default";
 
         var serializerSp = BuildNode(replicaId);
-        var sharedStorage = ActivatorUtilities.CreateInstance<MemoryCrdtStorage>(serializerSp);
+        using var sharedStorage = ActivatorUtilities.CreateInstance<MemoryCrdtStorage>(serializerSp);
 
         // Phase 1: Boot node, create 2 documents in the same shard, apply 3 intents to each (ShardClock 1..6, DocA Clock 1..3, DocB Clock 1..3),
         // and gracefully shut down (persisting checkpoints and GlobalDvv while leaving journal operations intact).
         {
-            using var sp1 = (ServiceProvider)BuildNode(replicaId, services =>
+            await using var sp1 = BuildNode(replicaId, services =>
             {
                 services.Configure<DistributedCrdtOptions>(o =>
                 {
@@ -1018,7 +1025,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
             var init1 = sp1.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
             var shutdown1 = sp1.GetRequiredService<ICrdtShutdownCoordinator>();
 
-            await init1.StartAsync(CancellationToken.None);
+            await StartHostedServiceAsync(init1);
 
             var scope1 = sp1.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
             await scope1.Orchestrator.CreateDocumentAsync("doc-a", "journal-doc", CancellationToken.None);
@@ -1040,7 +1047,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
 
         // Phase 2: Reboot node from the same storage. CrdtInitializationService loads checkpoints and replays the journal.
         {
-            using var sp2 = (ServiceProvider)BuildNode(replicaId, services =>
+            await using var sp2 = BuildNode(replicaId, services =>
             {
                 services.Configure<DistributedCrdtOptions>(o =>
                 {
@@ -1050,7 +1057,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
             });
 
             var init2 = sp2.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
-            await init2.StartAsync(CancellationToken.None);
+            await StartHostedServiceAsync(init2);
 
             var scope2 = sp2.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope(replicaId);
             var vvm2 = scope2.ServiceProvider.GetRequiredService<IShardVersionVectorManager>();
@@ -1093,7 +1100,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
 
         try
         {
-            var sp = BuildNode("HostWalNode", services =>
+            await using var sp = BuildNode("HostWalNode", services =>
             {
                 services.Configure<DistributedCrdtOptions>(opt =>
                 {
@@ -1128,9 +1135,14 @@ public sealed class JournalingAndSnapshottingIntegrationTests
                     ct);
             });
 
-            // Act 2 - Wait past the idle TTL and trigger dynamic scope eviction (which drains pending WAL batches before disposal)
-            await Task.Delay(150);
-            var evictedCount = await scopeManager.EvictIdleDynamicScopesAsync(TimeSpan.FromMilliseconds(50), CancellationToken.None);
+            // Act 2 - Poll deterministically until all dynamic scopes exceed the idle TTL, then trigger eviction
+            var idleTtl = TimeSpan.FromMilliseconds(50);
+            await WaitUntilAsync(
+                () => scopeManager.GetActiveScopes()
+                    .Where(s => !s.IsPinnedHostScope)
+                    .All(s => Stopwatch.GetElapsedTime(s.LastActivityTimestamp) > idleTtl),
+                TimeSpan.FromSeconds(5));
+            var evictedCount = await scopeManager.EvictIdleDynamicScopesAsync(idleTtl, CancellationToken.None);
 
             // Assert - All 10 dynamic user scopes were evicted, their WAL buffers were flushed to backing storage, and WAL segment files were cleaned up
             evictedCount.ShouldBe(10);
@@ -1151,6 +1163,11 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         }
         finally
         {
+            foreach (var backing in persistentBackings.Values)
+            {
+                backing.Dispose();
+            }
+
             if (Directory.Exists(walDir))
             {
                 try { Directory.Delete(walDir, recursive: true); } catch { }
@@ -1170,7 +1187,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
 
         try
         {
-            using var sp = (ServiceProvider)BuildNode("HotNodeA", services =>
+            await using var sp = BuildNode("HotNodeA", services =>
             {
                 services.Configure<DistributedCrdtOptions>(opt =>
                 {
@@ -1205,7 +1222,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
             scope.ClusterTracker.UpdatePeerState("LaggingPeerNetId", "LaggingNodeB", laggingPeerMap);
 
             var flushService = sp.GetServices<IHostedService>().OfType<CrdtJournalFlushService>().Single();
-            await flushService.StartAsync(CancellationToken.None);
+            await StartHostedServiceAsync(flushService);
 
             await orchestrator.CreateDocumentAsync("hot-burst-doc", "journal-doc", IntentDeliveryMode.FireAndForget, CancellationToken.None);
             await orchestrator.FlushAsync(CancellationToken.None);
@@ -1228,19 +1245,14 @@ public sealed class JournalingAndSnapshottingIntegrationTests
             await orchestrator.FlushAsync(CancellationToken.None);
 
             // Wait for StorageJournalForwarder's background trim and WAL flush to settle
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            long currentJournalCount = long.MaxValue;
-            while (!cts.Token.IsCancellationRequested)
-            {
-                currentJournalCount = await scope.Storage.GetJournalCountAsync("default", CancellationToken.None);
-                var backingCount = await backingStorage.GetJournalCountAsync("default", CancellationToken.None);
-                if (currentJournalCount < 50 && backingCount < 50)
+            await WaitUntilAsync(
+                async () =>
                 {
-                    break;
-                }
-
-                await Task.Delay(30);
-            }
+                    var currentJournalCount = await scope.Storage.GetJournalCountAsync("default", CancellationToken.None);
+                    var backingCount = await backingStorage.GetJournalCountAsync("default", CancellationToken.None);
+                    return currentJournalCount < 50 && backingCount < 50;
+                },
+                TimeSpan.FromSeconds(10));
 
             await flushService.StopAsync(CancellationToken.None);
 
@@ -1781,7 +1793,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         });
 
         var initService = newNodeSp.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
-        await initService.StartAsync(CancellationToken.None);
+        await StartHostedServiceAsync(initService);
 
         var newScope = newNodeSp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("NewReplica");
         newPrimaryStorage = newScope.ServiceProvider.GetRequiredService<MemoryCrdtStorage>();
@@ -1824,7 +1836,7 @@ public sealed class JournalingAndSnapshottingIntegrationTests
     public async Task DistributedCrdtStorageExtensions_IsPureMemoryStorage_UnwrapsAllDecorators_AndCheckpointServiceSkipsSeededMemoryStorage()
     {
         // Arrange
-        using var sp = (ServiceProvider)BuildNode("SeededMemNode", services =>
+        await using var sp = BuildNode("SeededMemNode", services =>
         {
             services.Configure<DistributedCrdtOptions>(opt =>
             {
@@ -1836,14 +1848,14 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         });
 
         var serializer = sp.GetRequiredService<ICrdtSerializer>();
-        var rawMemory = new MemoryCrdtStorage(serializer);
+        using var rawMemory = new MemoryCrdtStorage(serializer);
         var seedAdapter = new ReadOnlyEmptySeedStorage();
-        var seededMemory = new SeedFallbackDistributedCrdtStorageDecorator(rawMemory, seedAdapter);
+        using var seededMemory = new SeedFallbackDistributedCrdtStorageDecorator(rawMemory, seedAdapter);
         using var walBuffer = new InMemoryWriteAheadBuffer(
             Microsoft.Extensions.Options.Options.Create(new DistributedCrdtOptions()));
-        var bufferedSeededMemory = new BufferedDistributedCrdtStorageDecorator(seededMemory, walBuffer);
+        using var bufferedSeededMemory = new BufferedDistributedCrdtStorageDecorator(seededMemory, walBuffer);
         var mockDurable = Mock.Of<IDistributedCrdtStorage>();
-        var seededDurable = new SeedFallbackDistributedCrdtStorageDecorator(mockDurable, seedAdapter);
+        using var seededDurable = new SeedFallbackDistributedCrdtStorageDecorator(mockDurable, seedAdapter);
 
         // Assert - Extension unwraps every combination of Buffered and SeedFallback decorators accurately
         ((IDistributedCrdtStorage?)null).IsPureMemoryStorage().ShouldBeFalse();
@@ -1853,9 +1865,32 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         mockDurable.IsPureMemoryStorage().ShouldBeFalse();
         seededDurable.IsPureMemoryStorage().ShouldBeFalse();
 
+        var observedCheckpointCycles = 0;
+        using var meterListener = new MeterListener();
+        meterListener.InstrumentPublished = (instrument, listener) =>
+        {
+            if (string.Equals(instrument.Meter.Name, "Ama.Enterprise.CRDT.Distributed.CrdtCheckpointService", StringComparison.Ordinal) &&
+                string.Equals(instrument.Name, "crdt.checkpoint.cycles", StringComparison.Ordinal))
+            {
+                listener.EnableMeasurementEvents(instrument);
+            }
+        };
+        meterListener.SetMeasurementEventCallback<long>((_, measurement, tags, _) =>
+        {
+            for (int i = 0; i < tags.Length; i++)
+            {
+                if (string.Equals(tags[i].Key, "replica_id", StringComparison.Ordinal) &&
+                    string.Equals(tags[i].Value as string, "SeededMemNode", StringComparison.Ordinal))
+                {
+                    Interlocked.Add(ref observedCheckpointCycles, (int)measurement);
+                }
+            }
+        });
+        meterListener.Start();
+
         // Act - Boot a node using MemoryCrdtStorage paired with read-only seed storage and run CrdtCheckpointService
         var initService = sp.GetServices<IHostedService>().OfType<CrdtInitializationService>().Single();
-        await initService.StartAsync(CancellationToken.None);
+        await StartHostedServiceAsync(initService);
 
         var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("SeededMemNode");
         scope.Storage.IsPureMemoryStorage().ShouldBeTrue();
@@ -1868,8 +1903,8 @@ public sealed class JournalingAndSnapshottingIntegrationTests
             CancellationToken.None);
 
         var checkpointService = sp.GetServices<IHostedService>().OfType<CrdtCheckpointService>().Single();
-        await checkpointService.StartAsync(CancellationToken.None);
-        await Task.Delay(1300);
+        await StartHostedServiceAsync(checkpointService);
+        await WaitUntilAsync(() => Volatile.Read(ref observedCheckpointCycles) >= 1, TimeSpan.FromSeconds(5));
         await checkpointService.StopAsync(CancellationToken.None);
 
         // Assert - Checkpoint service recognized the seeded MemoryCrdtStorage as ephemeral RAM and did not serialize duplicate checkpoints into it
@@ -2111,6 +2146,173 @@ public sealed class JournalingAndSnapshottingIntegrationTests
         survivingShard1Ops.Select(o => o.Operation.ShardClock).ShouldBe([105L, 128L]);
         (await storage.GetJournalCountAsync("shard-1", CancellationToken.None)).ShouldBe(2L);
         (await storage.GetJournalCountAsync("shard-2", CancellationToken.None)).ShouldBe(1L);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        List<IHostedService> servicesToStop;
+        lock (startedHostedServices)
+        {
+            servicesToStop = startedHostedServices.ToList();
+            startedHostedServices.Clear();
+        }
+
+        for (var i = servicesToStop.Count - 1; i >= 0; i--)
+        {
+            var hostedService = servicesToStop[i];
+            try
+            {
+                await hostedService.StopAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
+
+            if (hostedService is IAsyncDisposable asyncDisposableService)
+            {
+                try
+                {
+                    await asyncDisposableService.DisposeAsync();
+                }
+                catch
+                {
+                }
+            }
+            else if (hostedService is IDisposable disposableService)
+            {
+                try
+                {
+                    disposableService.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        List<ServiceProvider> providersToDispose;
+        lock (serviceProviders)
+        {
+            providersToDispose = serviceProviders.ToList();
+            serviceProviders.Clear();
+        }
+
+        for (var i = providersToDispose.Count - 1; i >= 0; i--)
+        {
+            var provider = providersToDispose[i];
+            try
+            {
+                await provider.DisposeAsync();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private ServiceProvider BuildNode(string replicaId, Action<IServiceCollection>? configureExtra = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(replicaId);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddMetrics();
+
+        services.AddDistributedCrdtCore(opt =>
+        {
+            opt.CheckpointIntervalSeconds = 30;
+            opt.AntiEntropyIntervalSeconds = 15;
+            opt.ActiveSyncEnabled = true;
+            opt.ActiveSyncDebounceMilliseconds = 0;
+            opt.MaintenanceIntervalSeconds = 120;
+            opt.EnableGracefulShutdown = false;
+            opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
+        });
+
+        services.AddDistributedCrdtReplica(replicaId);
+
+        services.AddCrdt()
+                .AddCrdtAotContext(new JournalTestAotContext())
+                .AddCrdtJsonTypeInfoResolver(JournalTestJsonContext.Default);
+
+        services.AddDistributedDocumentType<JournalTestState>("journal-doc");
+        services.AddDistributedCrdtReplica(replicaId, "TestMesh");
+        services.AddSingleton(Mock.Of<IP2pAlgorithm>());
+
+        configureExtra?.Invoke(services);
+
+        var provider = services.BuildServiceProvider();
+        lock (serviceProviders)
+        {
+            serviceProviders.Add(provider);
+        }
+
+        return provider;
+    }
+
+    private async Task StartHostedServiceAsync(IHostedService hostedService)
+    {
+        ArgumentNullException.ThrowIfNull(hostedService);
+
+        await hostedService.StartAsync(CancellationToken.None);
+        lock (startedHostedServices)
+        {
+            startedHostedServices.Add(hostedService);
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout, int pollIntervalMilliseconds = 15)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+
+        using var cts = new CancellationTokenSource(timeout);
+        while (!cts.IsCancellationRequested)
+        {
+            if (condition())
+            {
+                return;
+            }
+
+            try
+            {
+                await Task.Delay(pollIntervalMilliseconds, cts.Token);
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                break;
+            }
+        }
+
+        condition().ShouldBeTrue($"Condition was not met within {timeout.TotalMilliseconds}ms.");
+    }
+
+    private static async Task WaitUntilAsync(Func<Task<bool>> condition, TimeSpan timeout, int pollIntervalMilliseconds = 15)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+
+        using var cts = new CancellationTokenSource(timeout);
+        while (!cts.IsCancellationRequested)
+        {
+            if (await condition())
+            {
+                return;
+            }
+
+            try
+            {
+                await Task.Delay(pollIntervalMilliseconds, cts.Token);
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                break;
+            }
+        }
+
+        (await condition()).ShouldBeTrue($"Condition was not met within {timeout.TotalMilliseconds}ms.");
     }
 
     private sealed class ReadOnlyEmptySeedStorage : IDistributedCrdtReadOnlyStorage

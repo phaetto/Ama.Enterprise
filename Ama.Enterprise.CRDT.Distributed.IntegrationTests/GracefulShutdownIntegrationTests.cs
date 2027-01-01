@@ -41,10 +41,13 @@ public sealed partial class GracefulShutdownTestJsonContext : JsonSerializerCont
 {
 }
 
-public sealed class GracefulShutdownIntegrationTests
+[Collection("ProcessWideIsolatedTests")]
+public sealed class GracefulShutdownIntegrationTests : IAsyncDisposable
 {
     private const string TestMeshId = "ShutdownMesh";
-    private const string AzureWebJobsShutdownFileEnvVar = "WEBJOBS_SHUTDOWN_FILE";
+
+    private readonly IList<ServiceProvider> serviceProviders = new List<ServiceProvider>();
+    private readonly IList<IHostedService> startedHostedServices = new List<IHostedService>();
 
     public sealed class ShutdownTestState : IEquatable<ShutdownTestState>
     {
@@ -400,7 +403,7 @@ public sealed class GracefulShutdownIntegrationTests
         var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("ReplicaLifecycle");
         await scope.Orchestrator.InitializeAsync(CancellationToken.None);
 
-        var shutdownService = sp.GetServices<IHostedService>().OfType<CrdtShutdownService>().Single();
+        var shutdownService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtShutdownService>().Single());
 
         // Act - Simulate full IHostedLifecycleService lifecycle (StartingAsync -> StartAsync -> StartedAsync -> StoppingAsync -> StopAsync -> StoppedAsync)
         await shutdownService.StartingAsync(CancellationToken.None);
@@ -438,7 +441,7 @@ public sealed class GracefulShutdownIntegrationTests
         var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("ReplicaDisabled");
         await scope.Orchestrator.InitializeAsync(CancellationToken.None);
 
-        var shutdownService = sp.GetServices<IHostedService>().OfType<CrdtShutdownService>().Single();
+        var shutdownService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtShutdownService>().Single());
         var coordinator = sp.GetRequiredService<ICrdtShutdownCoordinator>();
 
         // Act
@@ -481,12 +484,13 @@ public sealed class GracefulShutdownIntegrationTests
         var scope = sp.GetRequiredService<DistributedCrdtScopeManager>().GetOrCreateScope("ReplicaAppStopping");
         await scope.Orchestrator.InitializeAsync(CancellationToken.None);
 
-        var shutdownService = sp.GetServices<IHostedService>().OfType<CrdtShutdownService>().Single();
+        var shutdownService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtShutdownService>().Single());
         await shutdownService.StartAsync(CancellationToken.None);
 
         // Act - Cancel ApplicationStopping token
         await stoppingCts.CancelAsync();
         var completed = await Task.WhenAny(tcsFlushed.Task, Task.Delay(5000));
+        await shutdownService.StopAsync(CancellationToken.None);
         shutdownService.Dispose();
 
         // Assert
@@ -500,20 +504,20 @@ public sealed class GracefulShutdownIntegrationTests
         var tempDir = Path.Combine(Path.GetTempPath(), $"ama-webjobs-shutdown-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
         var sentinelFilePath = Path.Combine(tempDir, "shutdown.sentinel");
-        var previousEnvValue = Environment.GetEnvironmentVariable(AzureWebJobsShutdownFileEnvVar);
+        ServiceProvider? sp = null;
+        CrdtShutdownService? shutdownService = null;
 
         try
         {
-            Environment.SetEnvironmentVariable(AzureWebJobsShutdownFileEnvVar, sentinelFilePath);
-
             var tcsStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var mockLifetime = new Mock<IHostApplicationLifetime>();
             mockLifetime.Setup(l => l.StopApplication()).Callback(() => tcsStopped.TrySetResult());
 
-            var sp = BuildNode("ReplicaAzureSentinel", opt =>
+            sp = BuildNode("ReplicaAzureSentinel", opt =>
             {
                 opt.FlushModeOnShutdown = CrdtShutdownFlushMode.JournalAndCheckpoints;
                 opt.WatchAzureWebJobsShutdownFile = true;
+                opt.AzureWebJobsShutdownFilePathOverride = sentinelFilePath;
                 opt.ShutdownPosixSignals = [];
             }, services =>
             {
@@ -529,13 +533,14 @@ public sealed class GracefulShutdownIntegrationTests
             await scope.Orchestrator.CreateDocumentAsync("azure-doc", "shutdown-doc", CancellationToken.None);
             await scope.Orchestrator.ApplyIntentAsync<ShutdownTestState>("azure-doc", new MapSetIntent("CloudKey", "CloudVal"), nameof(ShutdownTestState.DataMap), CancellationToken.None);
 
-            var shutdownService = sp.GetServices<IHostedService>().OfType<CrdtShutdownService>().Single();
+            shutdownService = TrackHostedService(sp.GetServices<IHostedService>().OfType<CrdtShutdownService>().Single());
             await shutdownService.StartAsync(CancellationToken.None);
 
             // Act - Create the sentinel file watched by FileSystemWatcher
             await File.WriteAllTextAsync(sentinelFilePath, "shutting down");
 
             var completed = await Task.WhenAny(tcsStopped.Task, Task.Delay(5000));
+            await shutdownService.StopAsync(CancellationToken.None);
             shutdownService.Dispose();
 
             // Assert
@@ -545,7 +550,17 @@ public sealed class GracefulShutdownIntegrationTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable(AzureWebJobsShutdownFileEnvVar, previousEnvValue);
+            if (shutdownService is not null)
+            {
+                try { await shutdownService.StopAsync(CancellationToken.None); } catch { }
+                shutdownService.Dispose();
+            }
+
+            if (sp is not null)
+            {
+                await sp.DisposeAsync();
+            }
+
             if (Directory.Exists(tempDir))
             {
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
@@ -799,13 +814,66 @@ public sealed class GracefulShutdownIntegrationTests
         finalState.DataMap.ShouldContainKeyAndValue("Key", "Val-49");
     }
 
-    private static IServiceProvider BuildNode(
+    public async ValueTask DisposeAsync()
+    {
+        for (var i = startedHostedServices.Count - 1; i >= 0; i--)
+        {
+            var hostedService = startedHostedServices[i];
+            try
+            {
+                await hostedService.StopAsync(CancellationToken.None);
+            }
+            catch
+            {
+            }
+
+            if (hostedService is IAsyncDisposable asyncDisposableService)
+            {
+                try
+                {
+                    await asyncDisposableService.DisposeAsync();
+                }
+                catch
+                {
+                }
+            }
+            else if (hostedService is IDisposable disposableService)
+            {
+                try
+                {
+                    disposableService.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        startedHostedServices.Clear();
+
+        for (var i = serviceProviders.Count - 1; i >= 0; i--)
+        {
+            var provider = serviceProviders[i];
+            try
+            {
+                await provider.DisposeAsync();
+            }
+            catch
+            {
+            }
+        }
+
+        serviceProviders.Clear();
+    }
+
+    private ServiceProvider BuildNode(
         string replicaId,
         Action<DistributedCrdtOptions>? configureOptions = null,
         Action<IServiceCollection>? configureExtra = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddMetrics();
 
         services.AddDistributedCrdtCore(opt =>
         {
@@ -816,6 +884,11 @@ public sealed class GracefulShutdownIntegrationTests
             opt.AntiEntropyInitialDelaySeconds = 3600;
             opt.CompactionIntervalSeconds = 3600;
             opt.WatchAzureWebJobsShutdownFile = false;
+            opt.ShutdownPosixSignals = [];
+            opt.ThrowOnCrossStripeSynchronousWait = true;
+            opt.ThrowOnMaxCommandSpawnDepthExceeded = true;
+            opt.EnableStripeWatchdog = false;
+            opt.CommandStripeCount = 8;
 
             configureOptions?.Invoke(opt);
         });
@@ -836,6 +909,16 @@ public sealed class GracefulShutdownIntegrationTests
 
         configureExtra?.Invoke(services);
 
-        return services.BuildServiceProvider();
+        var provider = services.BuildServiceProvider();
+        serviceProviders.Add(provider);
+        return provider;
+    }
+
+    private THostedService TrackHostedService<THostedService>(THostedService hostedService)
+        where THostedService : class, IHostedService
+    {
+        ArgumentNullException.ThrowIfNull(hostedService);
+        startedHostedServices.Add(hostedService);
+        return hostedService;
     }
 }

@@ -905,6 +905,13 @@ public sealed class CrdtSnapshotPullCoordinator : ICrdtSnapshotPullCoordinator, 
         bool isRegistryShard,
         IReadOnlyList<TrackedClusterPeerStateDto>? preloadedTrackedPeers = null)
     {
+        var snapshotActivityWindowMs = Math.Max(2000L, options.AntiEntropyStartupIntervalSeconds * 1500L);
+        if (versionVectorManager.TryGetShardSnapshotReceptionState(shardId, snapshotActivityWindowMs, out var remainingExpectedDocs) &&
+            remainingExpectedDocs > 0)
+        {
+            return false;
+        }
+
         var hasAdvisory = pendingAdvisoryShards.ContainsKey(shardId);
         var isRecentlyPromoted = !isRegistryShard && recentlyPromotedShards.ContainsKey(shardId);
         var localSnap = versionVectorManager.GetShardSnapshot(shardId);
